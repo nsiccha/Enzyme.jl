@@ -7,6 +7,88 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
+  `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
+  a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
+  failed assertion `ty == ty2`. LLVM copies both numbers as one integer, and libEnzyme can give an integer only one number type.
+  Enzyme now cuts the integer into its numbers before.
+  Some programs with such structs still stop with an error: `push!` into an empty vector if the struct has more numbers beside
+  these two, `sort!` and `filter!` on Julia 1.11 and later, `filter` and `reduce` for some structs on Julia 1.13, `@atomicswap`,
+  and on Julia 1.10 others too, such as a swap of two elements or a loop that looks for the greatest one. A loop on Julia 1.10
+  that also carries a `Bool` of the struct can still end the process. Check for `packed_floats` with
+  `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse now gives the right gradient if a function reads a vector and then moves it to new storage with a
+  call that Julia only finds when the program runs, such as `push!(r[], x)` for `r = Ref{Any}(v)`. The derivatives of what the
+  function had read before got lost without an error, and Enzyme wrote to freed memory. That happened in split mode, and in
+  plain Reverse if another function called the one with that call. This needs the libEnzyme build that this version declares.
+  Check for `array_grow_dynamic_shadow_address` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, Reverse no longer changes derivatives of another array when it makes a shadow longer. That happened
+  without an error if a function makes a vector longer and moves it to new memory while its shadow shares memory with another
+  shadow, such as that of `m` for `w = vec(m); pop!(w)` and then `pushfirst!(w, x)` in the function. The longer shadow now
+  stays in its memory only if it has room there and was at the same place after the forward pass, as for `push!(w, x)` with
+  room, or if it has only zeros behind its end. Otherwise it gets new memory. So it never shares memory with another shadow
+  where the arrays do not.
+  - If a function moves such a vector inside its memory, as `popfirst!` does, and `pushfirst!` if there is room in front of the
+    vector, the two shadows can share other elements than the arrays after the call, or none. A second call with the same
+    shadows can then give a wrong gradient without an error. For vectors of numbers, and of structs with only numbers, that is
+    as before. For elements that also hold references it is new, because their shadow now has the elements of the input at
+    their old positions again after the call. Before a second call, make new shadows that share memory as the arrays do.
+    `make_zero` does not do that.
+  Check for `grown_shadow_memory` with `Enzyme.has_dogfood_repair`.
+- Reverse now gives the right gradient if a function changes the length of a vector whose elements hold numbers beside
+  references, such as `Vector{P}` for `struct P; w::Float64; v::Vector{Float64}; end`. The derivatives of the numbers got
+  lost or ended up in another element, often without an error. The numbers must be `Float16`, `Float32` or `Float64`, also
+  in a tuple or a struct inside the element. After the call, the shadow has the elements of the input at their old
+  positions. If the vector has become longer, elements with zeros follow. As before, `v[i] = v[j]` also puts the array of
+  that element into the shadow.
+  - So the shadow fits the vector as it was before the call. You can set the shadow to zero and call Reverse again with a new
+    vector like the first one. Do not go on with the vector that the function has changed: if the function has moved elements,
+    as `popfirst!`, `deleteat!`, `insert!` and `pushfirst!` do, the arrays in the shadow then belong to other elements, and
+    the second gradient is wrong without an error. That is new: the arrays in the shadow used to move with the elements. Make a
+    new shadow for the changed vector, such as `make_zero(v)`.
+  - On Julia 1.11 and later, this holds for `push!`, `append!`, `pop!`, `popfirst!`, `pushfirst!`, `insert!`,
+    `deleteat!`, `resize!` and `sizehint!`.
+  - On Julia 1.10, it holds for `push!`, `append!`, `pop!` and `resize!`. The other functions still stop with an
+    `EnzymeNoDerivativeError`, and the shadow does not get longer. If the shadow holds derivatives before the call, they
+    can get lost or end up in other elements, without an error.
+  - Elements that also hold a `BigFloat`, a `BFloat16` or a number in a small union, such as `Union{Float64, Missing}`,
+    are not covered. Their derivatives can still be wrong without an error. Neither are elements that hold a vector of
+    their own type.
+  - The gradient can still be wrong without an error if another array shares the memory of the vector, and `push!`, `insert!`
+    or a similar function moves only one of the vector and its shadow to new memory. That happens if only one of them has
+    reserved memory.
+
+  This needs the libEnzyme build that this version declares.
+  Check for `number_and_reference_records` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, derivatives no longer end up in the wrong elements when a vector of structs and its shadow start
+  at different places in their memory. That is so after `popfirst!(v)` and `dv = make_zero(v)`. It happened without an error if
+  a loop read a number and an array from each element, as in `s += x.w * x.v[1]` for
+  `struct P; w::Float64; v::Vector{Float64}; end`. Reverse wrote some derivatives in front of or behind the shadow, and Forward
+  read tangents from there. These cases can still give a wrong derivative without an error if the starts differ:
+  - The function asks for the start of the vector itself, with `Base.memoryrefoffset(v.ref)`.
+  - The elements are small unions, such as `Union{Float64, Missing}`. Enzyme can then also write outside the shadow.
+  - You take a second derivative, such as Forward over Reverse. If the starts are the same, it is right.
+  - `push!` or a similar function moves the shadow to new memory, but not the vector, as that has reserved some.
+  - The function moves the start itself, with `setfield!(v, :ref, …)`, after a loop with `eachindex(v)`. That is so for equal
+    starts, too.
+
+  Check for `vector_shadow_starts` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.11 and later, Reverse now gives the right gradient if a function removes or inserts elements of a vector
+  while another array shares its memory, such as `m = reshape(w, 2, :)` and then `popfirst!(w)`. The derivative of
+  `m[1]` ended up in another element of `w`, without an error. The repair is for vectors of floating-point numbers, of
+  complex numbers, and of tuples and structs that hold only floating-point numbers. These cases can still give a wrong
+  gradient without an error:
+  - The shadow of `w` is not zero at that point, for example because it has the gradient of an earlier call.
+  - The vector holds structs with an integer.
+  - `push!` or a similar function moves only one of `w` and its shadow to new memory. That happens if `w` has reserved
+    memory, as after an earlier `push!`, and its shadow is `zeros(length(w))` or `make_zero(w)`, which have none.
+  - The vector grows over elements of the other array whose derivatives were not zero before the call.
+  - The memory in front of the shadow's first element is not zero, and the function inserts elements there. That happens
+    after `popfirst!` on both `w` and its shadow if the derivatives were not zero, and after `pushfirst!` on both, because
+    Julia does not set the new memory in front.
+
+  This needs the libEnzyme build that this version declares.
+  Check for `shared_memory_resize` with `Enzyme.has_dogfood_repair`.
 - Reverse now gives right derivatives when an array of plain structs is copied whose numbers follow an
   integer or have several types, for example `struct S; n::Int; x::Float64; end`. With `w = v[1:end]`, `vcat`,
   `copyto!` or a copy inside one array, the derivative of `x` was lost without an error. For a `Float32` before a
@@ -221,6 +303,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   The derivative can still be lost without an error there.
   Check with `Enzyme.has_dogfood_repair(:caught_error_storage)`.
 
+- On Julia 1.11 and later, Reverse no longer loses derivatives after `sizehint!` with a keyword, as in
+  `sizehint!(v, n; first = true)`, on a vector of complex numbers, or of tuples or structs with numbers. They got lost without
+  an error if the call made the memory smaller, or if the shadow held derivatives before the call and the function then removed
+  one element and added another. Check for `record_size_hints` with `Enzyme.has_dogfood_repair`.
 - The derivatives of LogExpFunctions' `xlog1py(x, y)` and `xexpy(x, y)` by `x` are now right
   at `x = 0`, in Forward and Reverse. They were 0 without an error, where they are `log1p(y)`
   and `exp(y)`. The slope of a `Beta(a, b)` log density by `b` was therefore wrong at `b = 1`.
@@ -299,6 +385,22 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   fields of a `Const` struct. Julia compares them with the C function `memcmp`, and Enzyme took that call
   for a store. A function that does store differentiated values through one of the two names and reads them
   through the other still raises. Check for `compared_const_arrays` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse compiles a loop again in which a function calls another one that returns an array and a number,
+  such as `(zeros(n), x[1])`, and uses only the number. It stopped with "Illegal replace ficticious phi" since the
+  libEnzyme build of 28 December 2026. This needs the libEnzyme build that this version declares.
+  Check for `zeroed_record_buffers` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer ends the Julia process while it compiles a loop such as `for (k, v) in d; r += k * v[1]; end`
+  over a `Dict` whose values are arrays. The error was "undef value upon lcssa". It happened where a loop looks for
+  an array with an inner loop and still needs the array in its next round, so other loops can be affected too, also
+  in C and C++. C and C++ code of this kind could also get a wrong gradient without an error, if the inner loop runs
+  a different number of times in each round and the array is used after the outer loop. No Julia program with a wrong
+  gradient from this is known. This needs the libEnzyme build that this version declares.
+  Check for `filled_slot_loops` with `Enzyme.has_dogfood_repair`.
+- Reverse with several shadows (`BatchDuplicated`) gives the right gradient for a loop that moves an object from one
+  field to another and still uses it in its next round, for example
+  `for _ in 1:n; t = p.a; p.a = p.b; p.b = [3.0 * t[1]]; end`. The derivative went to the wrong object, without an
+  error. With one shadow it was right. This needs the libEnzyme build that this version declares.
+  Check for `batched_moved_objects` with `Enzyme.has_dogfood_repair`.
 - Reverse through a loop could crash Julia 1.12, or return a wrong gradient without an error, when
   one pass makes an object and the next pass needs a number or an address read from it. An
   example is a loop that replaces a vector by a longer copy of `x[2:end]`, with bounds checks on

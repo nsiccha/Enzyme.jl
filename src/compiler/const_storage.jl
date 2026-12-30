@@ -886,7 +886,7 @@ const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE, DISTANCE_FROM_START,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
@@ -1033,7 +1033,7 @@ function comes_from_active(
         end
         # A call that returns the pointer it got makes no memory.
         makes = isa(cur, LLVM.AllocaInst) ||
-            (isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && same_memory(cur) === nothing)
+            (isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && pointer_into(cur) === nothing)
         makes && push!(made, cur)
     end
     return false
@@ -1165,7 +1165,7 @@ function is_constant_source!(
     elseif is_stack_slot(cur) || is_made_memory(cur)
         add_memory!(walk, cur)
     elseif isa(cur, LLVM.CallInst)
-        same = same_memory(cur)
+        same = pointer_into(cur)
         if same !== nothing
             add_source!(walk, same)
         elseif copies_array(cur)
@@ -1201,7 +1201,7 @@ function pointed_memory(@nospecialize(ptr::LLVM.Value))::LLVM.Value
         if isa(ptr, LLVM.BitCastInst) || isa(ptr, LLVM.AddrSpaceCastInst) || isa(ptr, LLVM.GetElementPtrInst)
             ptr = ptr.operands[1]
         else
-            same = isa(ptr, LLVM.CallInst) ? same_memory(ptr) : nothing
+            same = isa(ptr, LLVM.CallInst) ? pointer_into(ptr) : nothing
             same === nothing && return ptr
             ptr = same
         end
@@ -1275,7 +1275,7 @@ function known_call!(walk::ConstantMemory, call::LLVM.CallInst, @nospecialize(pt
     # An error such as a bounds error names the array. What comes before it is seen by nobody if no one goes on.
     throws_error(call) && return true
     !walk.catches && !startswith(nm, "llvm.") && before_throw(call) && return true
-    if same_memory(call) !== nothing
+    if pointer_into(call) !== nothing
         add_memory!(walk, call)
         return true
     elseif startswith(nm, "llvm.memset.") || is_zero_fill(nm)
@@ -1337,7 +1337,7 @@ function only_gets_numbers(walk::ConstantMemory, param::LLVM.Argument, seen::Set
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.CallInst)
-                same_memory(user) !== nothing || only_hands_numbers(walk, user, ptr, seen) || return false
+                pointer_into(user) !== nothing || only_hands_numbers(walk, user, ptr, seen) || return false
             elseif !(
                     isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
                         isa(user, LLVM.GetElementPtrInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
@@ -1464,7 +1464,7 @@ function behind_steps(@nospecialize(ptr::LLVM.Value))::LLVM.Value
                 isa(ptr, LLVM.LoadInst)
             ptr = ptr.operands[1]
         else
-            same = isa(ptr, LLVM.CallInst) ? same_memory(ptr) : nothing
+            same = isa(ptr, LLVM.CallInst) ? pointer_into(ptr) : nothing
             same === nothing && return ptr
             ptr = same
         end
@@ -2303,7 +2303,7 @@ function leading_parameters(
         end
         made = isa(cur, LLVM.AllocaInst) ||
             (
-            isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && same_memory(cur) === nothing &&
+            isa(cur, LLVM.CallInst) && holds_pointer(cur.value_type) && pointer_into(cur) === nothing &&
                 called_function_name(cur) != "julia.get_pgcstack"
         )
         made && add_put_values!(todo, cur)
@@ -2353,7 +2353,7 @@ function add_put_values!(todo::Vector{LLVM.Value}, made::LLVM.Instruction)::Noth
                 end
             elseif isa(user, LLVM.CallInst)
                 nm = called_function_name(user)
-                if same_memory(user) !== nothing
+                if pointer_into(user) !== nothing
                     push!(reached, user)
                 elseif startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
                     user.arguments[1] == ptr && push!(todo, user.arguments[2])
@@ -4309,7 +4309,7 @@ function holds_only_object(
                 ) && continue
             end
             (holds_pointer(stored.value_type) || holds_float(stored.value_type)) && !made_inactive(stored) && return false
-        elseif isa(user, LLVM.CallInst) && same_memory(user) == ptr
+        elseif isa(user, LLVM.CallInst) && pointer_into(user) == ptr
             holds_only_object(user, paths, seen, slots, blocks) || return false
         elseif isa(user, LLVM.CallInst)
             nm = called_function_name(user)
@@ -4508,7 +4508,7 @@ function follow_slots!(
             held = slots[slot]
             loads !== nothing && isa(slot, LLVM.Argument) && follow_field_loads!(loads, paths, todo, slot, held, dl, dead) && continue
             unseen = slot_uses!(
-                paths, todo, receiving, moved, chosen, slot, 0, held, dl, dead, follows_return || (summary && summaries.headers),
+                paths, todo, receiving, moved, chosen, fn, slot, 0, held, dl, dead, follows_return || (summary && summaries.headers),
             )
             for (inst, from) in something(chosen, ())
                 changed |= hold_chosen!(slots, inst, from, held, dl)
@@ -4937,7 +4937,7 @@ function is_only_read(param::LLVM.Argument, seen::Set{LLVM.Argument}, catches::B
             end
             if isa(user, LLVM.CallInst)
                 is_storage_neutral_call(called_function_name(user)) && continue
-                same_memory(user) !== nothing || only_reads(user, ptr, seen, catches) || return false
+                pointer_into(user) !== nothing || only_reads(user, ptr, seen, catches) || return false
             elseif isa(user, LLVM.PtrToIntInst)
                 only_computed_with(user, Set{LLVM.Value}()) || return false
             elseif isa(user, LLVM.InsertValueInst)
@@ -4963,6 +4963,12 @@ function same_memory(call::LLVM.CallInst)::Union{Nothing, LLVM.Value}
     nm == "julia.pointer_from_objref" && return call.arguments[1]
     return nm == "julia.gc_loaded" ? call.arguments[2] : nothing
 end
+
+# The same, and also for a call that returns an address in the same memory at a distance that is only known when the function
+# runs (`separate_data_distances!`), as a `GetElementPtrInst` does.
+pointer_into(call::LLVM.CallInst)::Union{Nothing, LLVM.Value} =
+    called_function_name(call) == DATA_AT_DISTANCE ? call.arguments[2] : same_memory(call)
+is_at_distance(@nospecialize(val::LLVM.Value))::Bool = isa(val, LLVM.CallInst) && called_function_name(val) == DATA_AT_DISTANCE
 
 """
     memory_root(addr, paths)::Tuple{LLVM.Value, Vector{Int}}
@@ -5002,9 +5008,9 @@ function memory_root(
         end
         return root, push!(offsets, off)
     end
-    if isa(base, LLVM.GetElementPtrInst)
+    if isa(base, LLVM.GetElementPtrInst) || is_at_distance(base)
         # An element at a position only known when the function runs.
-        root, offsets = memory_root(base.operands[1], paths, depth + 1)
+        root, offsets = memory_root(base.operands[is_at_distance(base) ? 2 : 1], paths, depth + 1)
         offsets[end] = ANY_OFFSET
         return root, offsets
     elseif isa(base, LLVM.LoadInst)
@@ -5281,7 +5287,7 @@ function stored_pointers(
                 (pointer, length(way)) in found || push!(found, (pointer, length(way)))
             elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst) ||
                     (isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)) ||
-                    (isa(user, LLVM.CallInst) && same_memory(user) == ptr)
+                    (isa(user, LLVM.CallInst) && pointer_into(user) == ptr)
                 user in seen && continue
                 push!(seen, user)
                 first(memory_root(user, paths)) == root && push!(todo, user)
@@ -5384,10 +5390,12 @@ function only_unpacked(load::LLVM.LoadInst)::Bool
 end
 
 """
-    slot_uses!(paths, todo, calls, moved, chosen, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
+    slot_uses!(paths, todo, calls, moved, chosen, fn, ptr, offset, held, dl, dead, to_caller)::Union{Nothing, LLVM.Instruction}
 
-Follow the uses of `ptr`, which points `offset` bytes into memory that holds the
-pointers into the object `held` lists, each at a byte offset. A load of one such
+Follow the uses of `ptr` in `fn`, which points `offset` bytes into memory that holds the
+pointers into the object `held` lists, each at a byte offset. Memory with a constant address,
+such as the empty one with which Julia makes a list, has uses in other functions of the
+module, too, also in a derivative that is not finished. A load of one such
 pointer gives it back (`reach!`). A load that reads one as a number that never
 becomes an address again (`never_pointer_again`), a store into the memory, a
 comparison, and a call that clears the memory or does not touch it read none of
@@ -5406,6 +5414,7 @@ function slot_uses!(
         calls::Vector{LLVM.CallInst},
         moved::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
         chosen::Union{Nothing, Vector{Tuple{LLVM.Instruction, Int}}},
+        fn::LLVM.Function,
         @nospecialize(ptr::LLVM.Value),
         offset::Int,
         held::Vector{Tuple{Int, StoragePath}},
@@ -5417,21 +5426,21 @@ function slot_uses!(
     unseen = nothing
     for u in ptr.uses
         user = u.user
-        isa(user, LLVM.Instruction) || continue
+        (isa(user, LLVM.Instruction) && user.parent.parent == fn) || continue
         user.parent in dead && continue
         found = nothing
         if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
-            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, to_caller, stride)
-        elseif isa(user, LLVM.GetElementPtrInst)
-            off, step = user.operands[1] == ptr ? gep_position(user, dl) : (0, 1)
-            if step != 0 && (moved === nothing || user.operands[1] != ptr)
+            found = slot_uses!(paths, todo, calls, moved, chosen, fn, user, offset, held, dl, dead, to_caller, stride)
+        elseif isa(user, LLVM.GetElementPtrInst) || (is_at_distance(user) && user.arguments[2] == ptr)
+            off, step = !is_at_distance(user) && user.operands[1] == ptr ? gep_position(user, dl) : (0, 1)
+            if step != 0 && (moved === nothing || !(is_at_distance(user) || user.operands[1] == ptr))
                 found = user
             else
                 # An element at a position only known when the function runs may be any of them, but
                 # the field in it is known.
-                reached = step == 0 || stride != 0 ? held : held_in_tuple(held, user, offset, dl)
+                reached = isa(user, LLVM.GetElementPtrInst) && step != 0 && stride == 0 ? held_in_tuple(held, user, offset, dl) : held
                 found = isempty(reached) ? nothing : slot_uses!(
-                        paths, todo, calls, moved, chosen, user, offset + off, reached, dl, dead, to_caller, gcd(stride, step),
+                        paths, todo, calls, moved, chosen, fn, user, offset + off, reached, dl, dead, to_caller, gcd(stride, step),
                 )
             end
         elseif stride != 0 && moved !== nothing && isa(user, LLVM.CallInst) && copies_elements(user)
@@ -5449,7 +5458,7 @@ function slot_uses!(
         elseif moved !== nothing && stride == 0 && isa(user, LLVM.LoadInst) && read_plan_is_aggregate(user.value_type) &&
                 only_unpacked(user)
             # A copy of a struct, field by field or at once.
-            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, false, stride)
+            found = slot_uses!(paths, todo, calls, moved, chosen, fn, user, offset, held, dl, dead, false, stride)
         elseif isa(user, LLVM.LoadInst)
             ty = user.value_type
             len = Int(LLVM.storage_size(dl, ty))
@@ -5473,7 +5482,7 @@ function slot_uses!(
                 push!(moved, (user, offset))
             end
         elseif isa(user, LLVM.FreezeInst) && !isa(ptr.value_type, LLVM.PointerType)
-            found = slot_uses!(paths, todo, calls, moved, chosen, user, offset, held, dl, dead, to_caller, stride)
+            found = slot_uses!(paths, todo, calls, moved, chosen, fn, user, offset, held, dl, dead, to_caller, stride)
         elseif isa(user, LLVM.ExtractValueInst)
             # `ptr` is a tuple or an object passed by value.
             off, ty = read_plan_aggregate_offset(dl, ptr.value_type, read_plan_extract_indices(user))
@@ -5485,7 +5494,7 @@ function slot_uses!(
                     push!(moved, (user, offset + off))
                 elseif at != ANY_OFFSET && read_plan_is_aggregate(ty)
                     inner = slot_uses!(
-                        paths, todo, calls, moved, chosen, user, offset + off, held, dl, dead, to_caller, stride,
+                        paths, todo, calls, moved, chosen, fn, user, offset + off, held, dl, dead, to_caller, stride,
                     )
                     inner === nothing || (found = inner)
                 else
@@ -7025,6 +7034,11 @@ function call_storage_use!(
         reach!(paths, todo, user, path)
         return nothing
     end
+    if nm == DATA_AT_DISTANCE
+        # An element of the memory that begins at the second argument, at a distance only known when the function runs.
+        user.arguments[2] == cur && reach!(paths, todo, user, whole_block(path))
+        return nothing
+    end
     if summaries.choices && public_runtime_name(nm) in ELEMENT_CALLS
         first(user.arguments) == cur && reach!(paths, todo, user, element_path(path))
         return nothing
@@ -7589,7 +7603,7 @@ function constant_data_argument(@nospecialize(cur::LLVM.Value))::Union{Nothing, 
         elseif isa(cur, LLVM.PHIInst)
             isempty(cur.incoming) && return nothing
             cur = first(cur.incoming)[1]
-        elseif isa(cur, LLVM.SelectInst) || called_function_name(cur) == "julia.gc_loaded" ||
+        elseif isa(cur, LLVM.SelectInst) || called_function_name(cur) in ("julia.gc_loaded", DATA_AT_DISTANCE) ||
                 called_function_name(cur) in ("jl_reshape_array", "ijl_reshape_array")
             cur = cur.operands[2]
         else

@@ -4,12 +4,17 @@
 # Julia copies the elements of an array with such a call. Copy each field with its own type
 # instead if the elements hold data of several types.
 
-# The types of the plain data in a `T`, each once.
+# The types of the plain data in a `T`, each once. What a reference in the `T` points to does not count.
 function data_types!(types::Vector{DataType}, @nospecialize(T))
     if isprimitivetype(T)
         T in types || push!(types, T)
         return types
     end
+    if T isa Union
+        data_types!(types, T.a)
+        return data_types!(types, T.b)
+    end
+    Base.allocatedinline(T) || return types
     for i in 1:fieldcount(T)
         i > 1 && fieldtype(T, i) === fieldtype(T, i - 1) && continue
         data_types!(types, fieldtype(T, i))
@@ -37,7 +42,7 @@ function holds_mixed_numbers(@nospecialize(T))::Bool
     return numbers > 0
 end
 
-# Whether the plain data `T` holds a raw pointer.
+# Whether a `T` holds a raw pointer beside its references, if it has any.
 function holds_raw_pointer(@nospecialize(T))::Bool
     for F in data_types!(DataType[], T)
         F <: Ptr && return true

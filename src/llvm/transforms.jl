@@ -1302,22 +1302,50 @@ function storage_change_callers(mod::LLVM.Module)
             end
             F isa Type && F <: Union{Enzyme.ArrayStorageChange, Interpreter.RecordStorage} && push!(work, f)
         end
-        while !isempty(work)
-            for inst in pop!(work).users
-                inst isa LLVM.CallInst || continue
-                caller = inst.parent.parent
-                caller in callers && continue
-                push!(callers, caller)
-                push!(work, caller)
-            end
-        end
+        add_callers!(callers, work)
     end
     return callers
 end
 
+# Adds the functions that call one of `work`, directly or through others.
+function add_callers!(callers::Set{LLVM.Function}, work::Vector{LLVM.Function})::Nothing
+    while !isempty(work)
+        for inst in pop!(work).users
+            inst isa LLVM.CallInst || continue
+            caller = inst.parent.parent
+            caller in callers && continue
+            push!(callers, caller)
+            push!(work, caller)
+        end
+    end
+    return nothing
+end
+
+# Run the forward part of each function that can reach a storage-changing rule where the call is. Otherwise the shadow
+# already holds derivatives of what comes later, and the rule would take them for seeds. A call that Julia resolves when
+# the program runs can reach one, too, unless it only makes an exception.
+function split_storage_changes!(mod::LLVM.Module, callers::Set{LLVM.Function})::Set{LLVM.Function}
+    functions = copy(callers)
+    @static if VERSION >= v"1.11-"
+        for name in ("julia.call", "julia.call2")
+            haskey(mod.functions, name) || continue
+            for inst in mod.functions[name].users
+                inst isa LLVM.CallInst && dynamic_call_operands(inst) !== nothing || continue
+                inst.parent.terminator isa LLVM.UnreachableInst || push!(functions, inst.parent.parent)
+            end
+        end
+        add_callers!(functions, collect(functions))
+        for f in functions
+            push!(f.function_attributes, StringAttribute("enzyme_split_reverse"))
+        end
+    end
+    return functions
+end
+
 function force_recompute!(mod::LLVM.Module)
     intptr = LLVM.intptr(mod.datalayout, 13)
-    changes = storage_change_callers(mod)
+    # A call that Julia resolves when the program runs can change an array, too.
+    changes = split_storage_changes!(mod, storage_change_callers(mod))
     for f in mod.functions, bb in f.blocks
         iter = LLVM.API.LLVMGetFirstInstruction(bb)
         while iter != C_NULL
@@ -2197,6 +2225,49 @@ struct NoDecayedPhiState
     nextvs::Dict{LLVM.PHIInst, LLVM.PHIInst}
     goffsets::Dict{LLVM.PHIInst, LLVM.PHIInst}
     phicache::Dict{LLVM.PHIInst, Tuple{LLVM.PHIInst, LLVM.PHIInst}}
+    distances::Dict{LLVM.PHIInst, LLVM.PHIInst}
+end
+
+# What `nodecayed_getparent` returns: the parent, the byte offset, `hasload`, and for a pointer into a `Memory` the distance of the
+# data pointer that the offset counts from (`data_distance!`), `nothing` for the start of the parent's memory.
+const NoDecayedParent = Tuple{LLVM.Value, LLVM.Value, Bool, Union{Nothing, LLVM.Value}}
+
+no_distance() = LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Int)), 0)
+
+# Marks the distance of a data pointer from the start of its `Memory`, for `separate_data_distances!`.
+const DATA_DISTANCE = "enzymejl_data_distance"
+
+# The distance in bytes of the data pointer `data` from the start of the `Memory` `root`.
+function data_distance!(b::LLVM.IRBuilder, @nospecialize(root::LLVM.Value), @nospecialize(data::LLVM.Value))::LLVM.Value
+    word = LLVM.IntType(8 * sizeof(Int))
+    pointer, integer = TypeTree(API.DT_Pointer, data.context), TypeTree(API.DT_Integer, data.context)
+    only!(pointer, -1)
+    only!(integer, -1)
+    start = ptrtoint!(b, get_memory_data(b, root), word)
+    start.metadata["enzyme_type"] = to_md(pointer, data.context)
+    address = ptrtoint!(b, data, word)
+    if isa(address, LLVM.Instruction)
+        address.metadata["enzyme_type"] = to_md(pointer, data.context)
+    end
+    distance = nuwsub!(b, address, start)
+    distance.metadata["enzyme_type"] = to_md(integer, data.context)
+    distance.metadata[DATA_DISTANCE] = MDNode(LLVM.Metadata[])
+    return distance
+end
+
+# Whether `data` is the address of the first element of the `Memory` `root`: a load of its data field, or the address behind its
+# header, which LLVM can forward from the store into that field if a small `Memory` holds its elements itself.
+function is_memory_start(@nospecialize(root::LLVM.Value), @nospecialize(data::LLVM.Value))::Bool
+    root_base, root_offset = get_base_and_offset(root)
+    loaded, _ = get_base_and_offset(data; offsetAllowed = false)
+    if isa(loaded, LLVM.LoadInst) && isa(loaded.value_type, LLVM.PointerType)
+        base, offset = get_base_and_offset(loaded.operands[1])
+        return base == root_base && offset == root_offset + sizeof(Int)
+    end
+    address, header = get_base_and_offset(data)
+    called_function_name(address) == "julia.pointer_from_objref" || return false
+    base, offset = get_base_and_offset(address.operands[1])
+    return base == root_base && offset + header == root_offset + 2 * sizeof(Int)
 end
 
 # Whether `v`, the owner of an address, is null or a merge with null: the owner of memory that LLVM moved to the stack.
@@ -2222,23 +2293,23 @@ function can_be_null(@nospecialize(v::LLVM.Value))::Bool
     return false
 end
 
-# Walk `v` back to its addrspace-10 parent, returning (parent, byte offset, hasload).
-function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(offset::LLVM.Value), hasload::Bool)::Tuple{LLVM.Value, LLVM.Value, Bool}
+# Walk `v` back to its addrspace-10 parent.
+function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecialize(v::LLVM.Value), @nospecialize(offset::LLVM.Value), hasload::Bool)::NoDecayedParent
     v_pt = LLVM.value_type(v)::LLVM.PointerType
     if st.addr == 11 && v_pt.addrspace == 10
-        return v, offset, hasload
+        return v, offset, hasload, nothing
     end
     if st.addr == 13 && hasload && v_pt.addrspace == 10
-        return v, offset, hasload
+        return v, offset, hasload, nothing
     end
 
     if st.addr == 13  && !hasload
         if isa(v, LLVM.LoadInst)
-            v2, o2, hl2 = nodecayed_getparent(st, b, v.operands[1], LLVM.ConstantInt(st.offty, 0), true)
+            v2, o2, hl2, _ = nodecayed_getparent(st, b, v.operands[1], LLVM.ConstantInt(st.offty, 0), true)
             @static if VERSION < v"1.11-"
             else
                 @assert offset == LLVM.ConstantInt(st.offty, 0)
-                return v2, o2, true
+                return v2, o2, true, nothing
             end
 
             rhs = LLVM.ConstantInt(st.offty, 0)
@@ -2257,43 +2328,15 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 end
                 throw(AssertionError(msg))
             end
-            return v2, offset, true
+            return v2, offset, true, nothing
         end
         if isa(v, LLVM.CallInst)
             cf = v.called_operand
             # `null` has no data to take an offset from (see `merge_unowned_addresses!`).
             if isa(cf, LLVM.Function) && cf.name == "julia.gc_loaded" && !can_be_null(v.operands[1])
                 root, data = v.operands[1], v.operands[2]
-                # gc_loaded already gives us the root. Only a load from its data field
-                # proves the offset is zero. LLVM can forward the store of a fresh
-                # Memory's inline address (pointer_from_objref plus the header size),
-                # so the data operand need not itself have a traceable GC parent.
-                loaded, _ = get_base_and_offset(data; offsetAllowed = false)
-                if isa(loaded, LLVM.LoadInst) && isa(loaded.value_type, LLVM.PointerType)
-                    field_base, field_offset = get_base_and_offset(loaded.operands[1])
-                    root_base, root_offset = get_base_and_offset(root)
-                    if field_base == root_base && field_offset == root_offset + sizeof(Int)
-                        return root, offset, true
-                    end
-                end
-
-                # Otherwise compute the byte offset relative to the root's data pointer.
-                pty = TypeTree(API.DT_Pointer, data.context)
-                only!(pty, -1)
-                rhs = ptrtoint!(b, get_memory_data(b, root), st.offty)
-                rhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
-                lhs = ptrtoint!(b, data, st.offty)
-                if isa(lhs, LLVM.Instruction)
-                    lhs.metadata["enzyme_type"] = to_md(pty, st.ctx)
-                end
-                off2 = nuwsub!(b, lhs, rhs)
-                ity = TypeTree(API.DT_Integer, data.context)
-                only!(ity, -1)
-                off2.metadata["enzyme_type"] = to_md(ity, st.ctx)
-                # `offset` can be negative. Thus the sum must not have the `nuw` flag.
-                add = add!(b, offset, off2)
-                add.metadata["enzyme_type"] = to_md(ity, st.ctx)
-                return root, add, true
+                # gc_loaded already gives us the root.
+                return root, offset, true, is_memory_start(root, data) ? nothing : data_distance!(b, root, data)
             end
         end
     end
@@ -2312,7 +2355,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                         v.operands[1],
                         PT
                     )
-                    return v2, offset, hasload
+                    return v2, offset, hasload, nothing
                 end
             end
         end
@@ -2323,7 +2366,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             v2 = v.operands[1]
             v2_as = (LLVM.value_type(v2)::LLVM.PointerType).addrspace
             if v2_as == 10
-                return v2, offset, hasload
+                return v2, offset, hasload, nothing
             end
             if v2_as == 0
                 if st.addr == 11
@@ -2336,7 +2379,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                         v2,
                         PT
                     )
-                    return v2, offset, hasload
+                    return v2, offset, hasload, nothing
                 end
             end
             if LLVM.isnull(v2)
@@ -2349,7 +2392,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                     v2,
                     PT
                 )
-                return v2, offset, hasload
+                return v2, offset, hasload, nothing
             end
         end
         if v.opcode == LLVM.Opcode.BitCast
@@ -2357,7 +2400,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             while isa(preop, LLVM.ConstantExpr) && preop.opcode == LLVM.Opcode.BitCast
                 preop = preop.operands[1]
             end
-            v2, off, skipload =
+            v2, off, skipload, distance =
                 nodecayed_getparent(st, b, preop, offset, hasload)
             v2 = const_bitcast(
                 v2,
@@ -2367,11 +2410,11 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 ),
             )
             @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
-            return v2, off, skipload
+            return v2, off, skipload, distance
         end
 
         if v.opcode == LLVM.Opcode.GetElementPtr
-            v2, off, skipload =
+            v2, off, skipload, distance =
                 nodecayed_getparent(st, b, v.operands[1], offset, hasload)
             off = const_add(
                 off,
@@ -2387,7 +2430,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 )
                 @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
             end
-            return v2, off, skipload
+            return v2, off, skipload, distance
         end
 
     end
@@ -2404,9 +2447,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 v.operands[1],
                 PT
             )
-            return v2, offset, hasload
+            return v2, offset, hasload, nothing
         end
-        nv, noffset, nhasload =
+        nv, noffset, nhasload, distance =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
         nv_pt = LLVM.value_type(nv)::LLVM.PointerType
         if !isopaque(nv_pt) && nv_pt.element_type != v_pt.element_type
@@ -2419,7 +2462,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 ),
             )
         end
-        return nv, noffset, nhasload
+        return nv, noffset, nhasload, distance
     end
 
     if isa(v, LLVM.BitCastInst)
@@ -2427,7 +2470,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         while isa(preop, LLVM.BitCastInst)
             preop = preop.operands[1]
         end
-        v2, off, skipload =
+        v2, off, skipload, distance =
             nodecayed_getparent(st, b, preop, offset, hasload)
         v2 = bitcast!(
             b,
@@ -2438,14 +2481,14 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             ),
         )
         @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
-        return v2, off, skipload
+        return v2, off, skipload, distance
     end
 
     if isa(v, LLVM.GetElementPtrInst) && all(
             x -> (isa(x, LLVM.ConstantInt) && LLVM.isnull(x)),
             v.operands[2:end],
         )
-        v2, off, skipload =
+        v2, off, skipload, distance =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
         if !LLVM.isopaque(v_pt)
             v2 = bitcast!(
@@ -2458,11 +2501,11 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             )
         end
         @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
-        return v2, off, skipload
+        return v2, off, skipload, distance
     end
 
     if isa(v, LLVM.GetElementPtrInst)
-        v2, off, skipload =
+        v2, off, skipload, distance =
             nodecayed_getparent(st, b, v.operands[1], offset, hasload)
         # The byte offset of a GEP can be negative. Julia 1.14 emits such GEPs for the next
         # element of an iteration (`getelementptr i8, ptr %p, i64 -8`). An `add nuw` of a
@@ -2484,7 +2527,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             )
             @assert (LLVM.value_type(v2)::LLVM.PointerType).element_type == v_pt.element_type
         end
-        return v2, off, skipload
+        return v2, off, skipload, distance
     end
 
     undeforpoison = isa(v, LLVM.UndefValue)
@@ -2495,7 +2538,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         else
             LLVM.PointerType(v_pt.element_type, 10)
         end
-        return LLVM.UndefValue(PT), offset, st.addr == 13
+        return LLVM.UndefValue(PT), offset, st.addr == 13, nothing
     end
 
     # A null pointer derives from no object: its base is null. Such a phi arm appears where
@@ -2507,13 +2550,13 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         else
             LLVM.PointerType(v_pt.element_type, 10)
         end
-        return LLVM.null(PT), offset, st.addr == 13
+        return LLVM.null(PT), offset, st.addr == 13, nothing
     end
 
     if isa(v, LLVM.PHIInst) && !hasload && haskey(st.goffsets, v)
         offset = add!(b, offset, st.goffsets[v])
         nv = st.nextvs[v]
-        return nv, offset, st.addr == 13
+        return nv, offset, st.addr == 13, get(st.distances, v, nothing)
     end
 
     @static if VERSION < v"1.11-"
@@ -2521,7 +2564,7 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         if st.addr == 13 && isa(v, LLVM.PHIInst)
             if haskey(st.phicache, v)
                 vphi_cached, ophi_cached = st.phicache[v]
-                return (vphi_cached, ophi_cached, hasload)
+                return (vphi_cached, ophi_cached, hasload, nothing)
             end
             vs = Tuple{LLVM.Value, LLVM.BasicBlock}[]
             offs = Tuple{LLVM.Value, LLVM.BasicBlock}[]
@@ -2547,7 +2590,10 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
                 v2, o2 = (
                     @dispose b2 = IRBuilder() begin
                         position!(b2, LLVM.before(bb.terminator))
-                        v2, o2, hl2 = nodecayed_getparent(st, b2, vt, offset, hasload)
+                        v2, o2, hl2, distance = nodecayed_getparent(st, b2, vt, offset, hasload)
+                        # All phis of pointers into a `Memory` are in `goffsets`. This one is of addresses that such a pointer
+                        # is loaded from.
+                        @assert distance === nothing
                         if LLVM.value_type(v2) != sPT
                             if haskey(bbcache, bb)
                                 v2 = bbcache[bb]
@@ -2569,14 +2615,14 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
             append!(ophi.incoming, offs)
             append!(vphi.incoming, vs)
 
-            return vphi, ophi, hasload
+            return vphi, ophi, hasload, nothing
         end
     end
 
     if isa(v, LLVM.SelectInst)
-        lhs_v, lhs_offset, lhs_skipload =
+        lhs_v, lhs_offset, lhs_skipload, lhs_distance =
             nodecayed_getparent(st, b, v.operands[2], offset, hasload)
-        rhs_v, rhs_offset, rhs_skipload =
+        rhs_v, rhs_offset, rhs_skipload, rhs_distance =
             nodecayed_getparent(st, b, v.operands[3], offset, hasload)
         if LLVM.value_type(lhs_v) != LLVM.value_type(rhs_v) ||
                 LLVM.value_type(lhs_offset) != LLVM.value_type(rhs_offset) ||
@@ -2608,7 +2654,9 @@ function nodecayed_getparent(st::NoDecayedPhiState, b::LLVM.IRBuilder, @nospecia
         end
         return select!(b, v.operands[1], lhs_v, rhs_v),
             select!(b, v.operands[1], lhs_offset, rhs_offset),
-            lhs_skipload
+            lhs_skipload,
+            lhs_distance === nothing && rhs_distance === nothing ? nothing :
+            select!(b, v.operands[1], something(lhs_distance, no_distance()), something(rhs_distance, no_distance()))
     end
 
     msg = sprint() do io
@@ -3317,6 +3365,208 @@ function unfold_field_phi_loads!(builder::LLVM.IRBuilder, phi::LLVM.PHIInst, loa
     return
 end
 
+# The distance that the offset of the phi `inst` of pointers into a `Memory` counts from, or `nothing` for the start of the memory.
+# `incoming` holds those of the incoming pointers, as `nodecayed_getparent` returns them.
+function join_data_distances!(
+        distances::Dict{LLVM.PHIInst, LLVM.PHIInst}, created::Set{LLVM.PHIInst}, inst::LLVM.PHIInst,
+        incoming::Vector{Tuple{Union{Nothing, LLVM.Value}, LLVM.BasicBlock}}
+    )::Union{Nothing, LLVM.PHIInst}
+    haskey(distances, inst) || return nothing
+    phi = distances[inst]
+    at_start = true
+    for (distance, _) in incoming
+        at_start &= distance === nothing || distance == phi
+    end
+    if at_start
+        replace_uses!(phi, no_distance())
+        delete!(created, phi)
+        delete!(distances, inst)
+        LLVM.API.LLVMInstructionEraseFromParent(phi)
+        return nothing
+    end
+    values = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+    for (distance, bb) in incoming
+        push!(values, (something(distance, no_distance()), bb))
+    end
+    append!(phi.incoming, values)
+    return phi
+end
+
+function data_distance_function!(mod::LLVM.Module, name::String)::Tuple{LLVM.Function, LLVM.FunctionType}
+    pointer = LLVM.PointerType(LLVM.IntType(8))
+    FT = LLVM.FunctionType(pointer, LLVM.LLVMType[pointer, pointer])
+    f, _ = get_function!(mod, name, FT)
+    isempty(collect(f.function_attributes)) || return f, FT
+    attributes = f.function_attributes
+    for kind in (:nounwind, :willreturn, :nosync, :nofree)
+        push!(attributes, EnumAttribute(kind))
+    end
+    if name == DATA_AT_DISTANCE
+        f.memory_effects = LLVM.MemoryEffects(:none)
+        push!(attributes, StringAttribute("enzyme_math", "julia.gc_loaded"))
+        # The reverse pass needs the address in the `Memory` it finds in the array, so the forward pass keeps the distance.
+        push!(attributes, StringAttribute("enzyme_shouldrecompute"))
+        push!(attributes, StringAttribute("enzyme_nocache"))
+    else
+        # It reads nothing. But the reverse pass must not compute it again, after the array got another start.
+        f.memory_effects = LLVM.MemoryEffects(argmem = :read)
+        type = TypeTree(API.DT_Pointer, mod.context)
+        only!(type, -1)
+        push!(f.return_attributes, StringAttribute("enzyme_type", string(type)))
+    end
+    return f, FT
+end
+
+function call_data_distance!(b::LLVM.IRBuilder, name::String, @nospecialize(first::LLVM.Value), @nospecialize(second::LLVM.Value))::LLVM.Value
+    f, FT = data_distance_function!(b.insert_block.parent.parent, name)
+    pointer = FT.return_type
+    first.value_type == pointer || (first = pointercast!(b, first, pointer))
+    second.value_type == pointer || (second = pointercast!(b, second, pointer))
+    return call!(b, FT, f, LLVM.Value[first, second])
+end
+
+"""
+    separate_data_distances!(mod)
+
+Give each shadow distances of its own from the start of its memory to its first element.
+
+A vector can start behind the start of its `Memory`, for instance after a `popfirst!`, and its shadow can start elsewhere in its
+own. `nodecayed_phis!` splits the address of an element into the `Memory`, the distance of the vector's first element from the
+start of that memory (`data_distance!`), and an offset. The distance is a number, so libEnzyme would use that of the vector for the
+shadow, too. As the result of `DISTANCE_FROM_START`, it is a value with a shadow, which `distance_from_start_augfwd` computes from
+the shadow's two addresses. The forward pass keeps it for the reverse pass, which may find another start or another `Memory` in the
+array.
+
+The other analyses before differentiation know the subtraction, but not the calls, so `enzyme!` runs this pass after them. The
+check for late reads runs again during the differentiation, and knows both.
+`lower_data_distances!` replaces the calls after the differentiation.
+"""
+function separate_data_distances!(mod::LLVM.Module)::Nothing
+    marked = LLVM.Instruction[]
+    for f in mod.functions, bb in f.blocks, inst in bb.instructions
+        isa(inst, LLVM.SubInst) && haskey(inst.metadata, DATA_DISTANCE) || continue
+        isa(inst.operands[1], LLVM.PtrToIntInst) && isa(inst.operands[2], LLVM.PtrToIntInst) && push!(marked, inst)
+    end
+    isempty(marked) && return nothing
+    pointer = LLVM.PointerType(LLVM.IntType(8))
+    # The distances and the choices between them, each with its replacement.
+    separate = Dict{LLVM.Value, LLVM.Value}()
+    @dispose b = IRBuilder() begin
+        for distance in marked
+            position!(b, LLVM.before(distance))
+            data, start = distance.operands[1].operands[1], distance.operands[2].operands[1]
+            separate[distance] = call_data_distance!(b, DISTANCE_FROM_START, start, data)
+        end
+        choices = LLVM.Instruction[]
+        todo = copy(marked)
+        while !isempty(todo)
+            for user in collect(pop!(todo).users)
+                (isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)) && !haskey(separate, user) || continue
+                position!(b, LLVM.before(user))
+                separate[user] = isa(user, LLVM.PHIInst) ? phi!(b, pointer, user.name) :
+                    select!(b, user.operands[1], LLVM.UndefValue(pointer), LLVM.null(pointer))
+                push!(choices, user)
+                push!(todo, user)
+            end
+        end
+        for choice in choices
+            new = separate[choice]
+            if isa(choice, LLVM.PHIInst)
+                incoming = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+                for (value, bb) in choice.incoming
+                    position!(b, LLVM.before(bb.terminator))
+                    push!(incoming, (@something(value_from(incoming, bb), separate_distance!(b, separate, value)), bb))
+                end
+                append!((new::LLVM.PHIInst).incoming, incoming)
+            else
+                position!(b, LLVM.before(choice))
+                for i in 2:3
+                    new.operands[i] = separate_distance!(b, separate, choice.operands[i])
+                end
+            end
+        end
+        old = vcat(marked, choices)
+        for distance in old, user in collect(distance.users)
+            haskey(separate, user) && continue
+            position!(b, LLVM.before(user))
+            if is_address_at_distance(user, distance)
+                base = user.operands[1]
+                owner, start = base.operands[1], base.operands[2]
+                data = call_data_distance!(b, DATA_AT_DISTANCE, separate[distance], start)
+                data.value_type == start.value_type || (data = bitcast!(b, data, start.value_type))
+                address = call!(b, base.called_type, base.called_operand, LLVM.Value[owner, data])
+                address.value_type == user.value_type || (address = bitcast!(b, address, user.value_type))
+                copy_metadata!(address, user)
+                replace_uses!(user, address)
+                LLVM.erase!(user)
+            else
+                # Not an address: the number itself.
+                number = ptrtoint!(b, separate[distance], distance.value_type)
+                for (i, op) in enumerate(collect(user.operands))
+                    op == distance && (user.operands[i] = number)
+                end
+            end
+        end
+        for distance in old
+            replace_uses!(distance, LLVM.UndefValue(distance.value_type))
+        end
+        for distance in old
+            addresses = isa(distance, LLVM.SubInst) ? collect(distance.operands) : LLVM.Value[]
+            LLVM.erase!(distance)
+            for address in addresses
+                isempty(address.uses) && LLVM.erase!(address)
+            end
+        end
+    end
+    return nothing
+end
+
+# A block that comes into a phi twice brings the same value both times.
+function value_from(incoming::Vector{Tuple{LLVM.Value, LLVM.BasicBlock}}, bb::LLVM.BasicBlock)::Union{Nothing, LLVM.Value}
+    for (value, from) in incoming
+        from == bb && return value
+    end
+    return nothing
+end
+
+function separate_distance!(b::LLVM.IRBuilder, separate::Dict{LLVM.Value, LLVM.Value}, @nospecialize(distance::LLVM.Value))::LLVM.Value
+    haskey(separate, distance) && return separate[distance]
+    pointer = LLVM.PointerType(LLVM.IntType(8))
+    nodecayed_undef_or_poison(distance) && return LLVM.UndefValue(pointer)
+    isa(distance, LLVM.ConstantInt) && LLVM.isnull(distance) && return LLVM.null(pointer)
+    return inttoptr!(b, distance, pointer)
+end
+
+# Whether `user` is the address at `distance` bytes from an address of `julia.gc_loaded`.
+is_address_at_distance(@nospecialize(user::LLVM.Value), @nospecialize(distance::LLVM.Value))::Bool =
+    isa(user, LLVM.GetElementPtrInst) && length(user.operands) == 2 && user.operands[2] == distance &&
+    user.source_element_type == LLVM.Int8Type() && called_function_name(user.operands[1]) == "julia.gc_loaded"
+
+# After differentiation, replace the calls of `separate_data_distances!` by what they compute.
+function lower_data_distances!(mod::LLVM.Module)::Nothing
+    word = LLVM.IntType(8 * sizeof(Int))
+    for name in (DISTANCE_FROM_START, DATA_AT_DISTANCE)
+        haskey(mod.functions, name) || continue
+        f = mod.functions[name]
+        for use in collect(f.uses)
+            call = use.user::LLVM.CallInst
+            @dispose b = IRBuilder() begin
+                position!(b, LLVM.before(call))
+                first, second = call.operands[1], call.operands[2]
+                result = if name == DATA_AT_DISTANCE
+                    gep!(b, LLVM.IntType(8), second, LLVM.Value[ptrtoint!(b, first, word)])
+                else
+                    inttoptr!(b, sub!(b, ptrtoint!(b, second, word), ptrtoint!(b, first, word)), call.value_type)
+                end
+                replace_uses!(call, result)
+            end
+            LLVM.erase!(call)
+        end
+        LLVM.erase!(f)
+    end
+    return nothing
+end
+
 # Select between objects instead of between the addrspace(11) pointers derived from them.
 #
 # LLVM turns the merge after a short branch into a `select`. If the two pointers were derived
@@ -3606,6 +3856,8 @@ function nodecayed_phis!(mod::LLVM.Module)
             created = Set{LLVM.PHIInst}()
             mtodo = Vector{LLVM.PHIInst}[]
             goffsets = Dict{LLVM.PHIInst, LLVM.PHIInst}()
+            # For each phi of pointers into a `Memory`, the distance of the data pointer that its offset counts from.
+            distances = Dict{LLVM.PHIInst, LLVM.PHIInst}()
             nonphis = LLVM.Instruction[]
             anyV = false
             for bb in f.blocks
@@ -3646,6 +3898,11 @@ function nodecayed_phis!(mod::LLVM.Module)
 
                     goffsets[inst] = phi!(nb, offty, "nodecayedoff." * inst.name)
                     push!(created, goffsets[inst])
+
+                    if VERSION >= v"1.11-" && addr == 13
+                        distances[inst] = phi!(nb, offty, "nodecayeddistance." * inst.name)
+                        push!(created, distances[inst])
+                    end
                 end
                 push!(mtodo, todo)
                 push!(nonphis, nonphi)
@@ -3661,13 +3918,15 @@ function nodecayed_phis!(mod::LLVM.Module)
                     end
                     nvs = Tuple{LLVM.Value, LLVM.BasicBlock}[]
                     offsets = Tuple{LLVM.Value, LLVM.BasicBlock}[]
+                    starts = Tuple{Union{Nothing, LLVM.Value}, LLVM.BasicBlock}[]
                     try
                         for (v, pb) in inst.incoming
                             done = false
-                            for ((nv, pb0), (offset, pb1)) in zip(nvs, offsets)
+                            for ((nv, pb0), (offset, pb1), (distance, pb2)) in zip(nvs, offsets, starts)
                                 if pb0 == pb
                                     push!(nvs, (nv, pb))
                                     push!(offsets, (offset, pb))
+                                    push!(starts, (distance, pb))
                                     done = true
                                     break
                                 end
@@ -3682,8 +3941,8 @@ function nodecayed_phis!(mod::LLVM.Module)
                             position!(b, LLVM.before(pb.terminator))
 
                             phicache = Dict{LLVM.PHIInst, Tuple{LLVM.PHIInst, LLVM.PHIInst}}()
-                            st = NoDecayedPhiState(addr, offty, ctx, f, inst, v0, nextvs, goffsets, phicache)
-                            v, offset, hadload = nodecayed_getparent(st, b, v, LLVM.ConstantInt(offty, 0), false)
+                            st = NoDecayedPhiState(addr, offty, ctx, f, inst, v0, nextvs, goffsets, phicache, distances)
+                            v, offset, hadload, distance = nodecayed_getparent(st, b, v, LLVM.ConstantInt(offty, 0), false)
 
                             if addr == 13
                                 @assert hadload
@@ -3698,6 +3957,7 @@ function nodecayed_phis!(mod::LLVM.Module)
                             end
                             push!(nvs, (v, pb))
                             push!(offsets, (offset, pb))
+                            push!(starts, (distance, pb))
                         end
                     catch err
                         err isa EnzymeInternalError || rethrow()
@@ -3757,6 +4017,11 @@ function nodecayed_phis!(mod::LLVM.Module)
                                 GTy
                             )
                             nphi = call!(nb, GTy, gcloaded, LLVM.Value[base_obj, nphi])
+                            distance = join_data_distances!(distances, created, inst, starts)
+                            if distance !== nothing
+                                nphi = bitcast!(nb, nphi, LLVM.PointerType(i8, ty.addrspace))
+                                nphi = gep!(nb, i8, nphi, LLVM.Value[distance])
+                            end
                             if nphi.value_type != ty
                                 nphi = bitcast!(nb, nphi, ty)
                             end
@@ -3782,6 +4047,7 @@ function nodecayed_phis!(mod::LLVM.Module)
             for (inst, _) in failed
                 delete!(created, nextvs[inst])
                 delete!(created, goffsets[inst])
+                haskey(distances, inst) && delete!(created, distances[inst])
             end
             fold_redundant_nodecayed_phis!(created)
             if !isempty(failed)

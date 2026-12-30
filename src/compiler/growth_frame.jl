@@ -15,17 +15,22 @@ const FloatWorkspaceVector = Union{Vector{Float64}, Vector{Float32}, Vector{Floa
 struct RecordWorkspace
     shadow::Vector
     stride::Int
+    # For records with references: the start of a `Memory` with the final elements of the shadow, with zeros for their numbers.
+    final::Any
     @static if VERSION >= v"1.11-"
         function RecordWorkspace(shadow::Vector{T}) where {T}
-            isbitstype(T) || error("Expected inline numeric records")
-            return new(shadow, Base.elsize(shadow))
+            isbitstype(T) && return new(shadow, Base.elsize(shadow), nothing)
+            final = Memory{T}(undef, length(shadow))
+            isempty(final) || Base.unsafe_copyto!(final, 1, shadow.ref.mem, Base.memoryrefoffset(shadow.ref), length(final))
+            clear_numbers!(final, 1, length(final))
+            return new(shadow, Base.elsize(shadow), memoryref(final))
         end
     else
         # A slot can leave only Vector in the grow's signature. Read the
         # stride directly, just as relocate_grown_shadow! does.
         @inline function RecordWorkspace(shadow::Vector)
             shadow isa LegacyRecordVector || error("Expected inline numeric records")
-            return new(shadow, Int(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD)))
+            return new(shadow, Int(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD)), nothing)
         end
     end
 end
@@ -35,9 +40,11 @@ const WorkspaceVector = Union{FloatWorkspaceVector, RecordWorkspace}
 mutable struct PendingGrowth
     shadow::WorkspaceVector
     n::Int
+    # Where the shadow had its elements after the forward pass (`final_place`).
+    place::Tuple{UInt, Int}
     next::PendingGrowth
-    function PendingGrowth(shadow, n)
-        entry = new(shadow, n)
+    function PendingGrowth(shadow, n, place = (UInt(0), 0))
+        entry = new(shadow, n, place)
         entry.next = entry
         return entry
     end
@@ -48,6 +55,8 @@ struct GrowthActive end
 const GrowthHead = Union{PendingGrowth, Nothing}
 mutable struct OutputSeeds
     data::IdDict{Vector, Vector}
+    # Vectors of records without seeds (see `has_output_seeds`).
+    zeros::Base.IdSet{Vector}
     lock::Threads.SpinLock
 end
 struct SeedCallee
@@ -104,7 +113,7 @@ end
     state = growth_state()
     state isa OutputSeeds && return state
     state isa GrowthActive || return nothing
-    seeds = OutputSeeds(IdDict{Vector, Vector}(), Threads.SpinLock())
+    seeds = OutputSeeds(IdDict{Vector, Vector}(), Base.IdSet{Vector}(), Threads.SpinLock())
     set_growth_state!(seeds)
     return seeds
 end
@@ -121,7 +130,7 @@ end
     state = growth_state()
     state isa Union{GrowthActive, OutputSeeds} || return nothing
     for i in (length(shadow) - removed + 1):length(shadow)
-        if shadow[i] !== workspace_zero(eltype(shadow))
+        if !is_zero_seed(shadow, i)
             seeds = shared_output_seeds!()::OutputSeeds
             # Only the table is shared. Copy the vector outside the lock.
             found = Base.@lock seeds.lock get(seeds.data, shadow, nothing)
@@ -153,33 +162,68 @@ end
     state isa OutputSeeds || return nothing
     saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
     saved === nothing && return nothing
+    Base.@lock state.lock delete!(state.zeros, shadow)
     for i in (length(shadow) - added + 1):min(length(shadow), length(saved))
-        shadow[i] = saved[i]
+        put_seed!(shadow, saved, i)
     end
     return nothing
 end
 
+# Whether the caller has put seeds into the elements of `shadow`, a vector of records. The forward pass writes no other numbers
+# there, so it looks through a long vector only once: a program can take one element after the other from a queue.
+@static if VERSION >= v"1.11-"
+    @noinline function has_output_seeds(shadow::Vector)
+        length(shadow) > 32 || return !numbers_are_zero(shadow)
+        seeds = shared_output_seeds!()
+        seeds === nothing && return !numbers_are_zero(shadow)
+        (Base.@lock seeds.lock shadow in seeds.zeros) && return false
+        numbers_are_zero(shadow) || return true
+        Base.@lock seeds.lock push!(seeds.zeros, shadow)
+        return false
+    end
+end
+
+# Call it before the reverse pass undoes the growth.
 @noinline function remember_grown_vector!(v::Union{Vector, RecordWorkspace}, n::Int)
+    state = growth_state()
+    place = final_place(v)
+    if v isa Vector && !isbitstype(eltype(v))
+        # Only the last operation of the forward pass finds the final elements in the shadow. A shorter one has been here before,
+        # perhaps in the list of another call or task, or the vector has got longer since the forward pass.
+        length(v) == n || return nothing
+        state isa PendingGrowth && is_remembered(state, v) && return nothing
+    end
     shadow = if VERSION >= v"1.11-" && !(v isa FloatWorkspaceVector)
         RecordWorkspace(v)
     else
         v
     end
-    state = growth_state()
     if state isa PendingGrowth
         # A loop usually grows one vector in one or two lanes. Older
         # duplicates are harmless since extending to n is idempotent.
         first = state.next
         (first.shadow === shadow || first.next.shadow === shadow) && return nothing
-        entry = PendingGrowth(shadow, n)
+        entry = PendingGrowth(shadow, n, place)
         entry.next = first
         state.next = entry
     elseif state isa Union{GrowthActive, OutputSeeds}
-        set_growth_state!(PendingGrowth(shadow, n))
+        set_growth_state!(PendingGrowth(shadow, n, place))
     else
         error("Vector growth outside an active reverse pass")
     end
     return nothing
+end
+
+# Whether one of the newest entries is for `v`. The search does not take longer than the copy of the final elements that it avoids.
+function is_remembered(state::PendingGrowth, v::Vector)
+    entry = state.next
+    for _ in 1:max(8, length(v))
+        workspace = entry.shadow
+        workspace isa RecordWorkspace && workspace.shadow === v && return true
+        entry === state && return false
+        entry = entry.next
+    end
+    return false
 end
 
 # The parent joins completed children. Only one task owns each list.
@@ -187,6 +231,11 @@ function merge_growth(head::GrowthState, child::GrowthState)
     child isa PendingGrowth || return head
     head isa Union{GrowthActive, OutputSeeds} && return child
     head isa PendingGrowth || error("Vector growth without a parent reverse pass")
+    if child.next === child
+        # A function that calls another one again and again for the same vector does not need the elements of each call.
+        workspace = child.shadow
+        workspace isa RecordWorkspace && refers_to_objects(workspace) && is_remembered(head, workspace.shadow) && return head
+    end
     head.next, child.next = child.next, head.next
     return head
 end
@@ -221,39 +270,156 @@ workspace_zero(::Type{T}) where {T <: Union{Base.IEEEFloat, Base.BitInteger, Boo
     return Expr(:new, T, fields...)
 end
 
-function extend_workspace!(entry::RecordWorkspace, n)
-    shadow, stride = entry.shadow, entry.stride
+# The memory behind the shadow can belong to another shadow that the caller passed, as for w = vec(m); pop!(w). A longer
+# vector stays in its memory if that has room, and then its new elements are those of the other array. So the shadow stays if it
+# was at the same place after the forward pass. Its new elements are the next ones in its memory, with the derivatives that the
+# other array has there. Without another array, they are zero, because a growth sets them to zero, and Reverse has taken the
+# derivative of each store from them. Otherwise it gets new memory with zeros. How much depends only on the number of elements,
+# so that it does not grow with each call.
+#
+# If the vector has moved inside its memory, no place is right for both arrays: the derivative of an element belongs to where the
+# element was at first, and the shadow should be where the vector is now. Then a shadow with only zeros behind its end stays, so
+# that a loop does not take new memory in each call. One with references gets new memory.
+@static if VERSION >= v"1.11-"
+    # The address of the `Memory` and the position of the first element there. The shadow has its first `Memory` again at the end,
+    # and that is alive all the time, so no other one has its address.
+    @inline memory_address(ref) = reinterpret(UInt, ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), getfield(ref, :mem)))
+    @inline function final_place(shadow::Vector)
+        ref = getfield(shadow, :ref)
+        return memory_address(ref), Core.memoryrefoffset(ref)::Int
+    end
+    final_place(::RecordWorkspace) = (UInt(0), 0)
+
+    # Whether the shadow can take the next elements in its memory. `only_zeros` says so if its start has moved inside the memory.
+    # For records, the element type is not known where this is called. It is inlined, so that there is no call that depends on it.
+    @inline function stays_in_memory(shadow::Vector, n::Int, (memory, start)::Tuple{UInt, Int}, only_zeros::F) where {F}
+        ref = getfield(shadow, :ref)
+        memory_address(ref) == memory || return false
+        first = Core.memoryrefoffset(ref)::Int
+        first + n - 1 <= getfield(getfield(ref, :mem), :length)::Int || return false
+        return first == start || only_zeros(shadow, n)
+    end
+else
+    final_place(::Union{Vector, RecordWorkspace}) = (UInt(0), 0)
+end
+
+function extend_workspace!(entry::RecordWorkspace, n::Int, place)
+    shadow, stride, final = entry.shadow, entry.stride, entry.final
     len = @static VERSION >= v"1.11-" ? getfield(shadow, :size)[1] : length(shadow)
-    if len < n
-        # Only pointer-free records reach this path. All-zero bits
-        # represent zero for every supported field, including padding.
-        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
-        GC.@preserve shadow begin
-            p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), shadow)
-            ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + stride * len, 0, stride * (n - len))
+    len < n || return nothing
+    @static if VERSION >= v"1.11-"
+        if final !== nothing
+            extend_with_references!(shadow, final, stride, len, n, stays_in_memory(shadow, n, place, Returns(false)))
+        elseif stays_in_memory(shadow, n, place, OnlyZeroBytes(stride))
+            setfield!(shadow, :size, (n,))
+        else
+            # Only pointer-free records reach this path. All-zero bits
+            # represent zero for every supported field, including padding.
+            grown = ccall(:jl_array_copy, Any, (Any,), shadow)::Vector
+            ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), grown, n - len)
+            ref = getfield(grown, :ref)
+            clear_bytes!(grown, stride * len, stride * (getfield(getfield(ref, :mem), :length)::Int - len))
+            setfield!(shadow, :ref, ref)
+            setfield!(shadow, :size, (n,))
         end
+    else
+        ccall(:jl_array_grow_end, Cvoid, (Any, Csize_t), shadow, n - len)
+        clear_bytes!(shadow, stride * len, stride * (n - len))
     end
     return nothing
 end
 
-function extend_workspace!(shadow::FloatWorkspaceVector, n)
+function clear_bytes!(v::Vector, from::Int, count::Int)
+    GC.@preserve v begin
+        p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), v)
+        ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), p + from, 0, count)
+    end
+    return nothing
+end
+
+# Whether the elements behind the end up to `n` have only zeros. The type of the elements is not known here.
+struct OnlyZeroBytes
+    stride::Int
+end
+function (zeros::OnlyZeroBytes)(@nospecialize(v::Vector), n::Int)
+    len = getfield(v, :size)[1]
+    GC.@preserve v begin
+        p = ccall(:jl_array_ptr, Ptr{UInt8}, (Any,), v)
+        for i in (zeros.stride * len):(zeros.stride * n - 1)
+            iszero(unsafe_load(p + i)) || return false
+        end
+    end
+    return true
+end
+
+@static if VERSION >= v"1.11-"
+    # What the new elements refer to is in the workspace. If the shadow stays in its memory, it takes only that from there, since the
+    # numbers of the new elements can be the derivatives of another array. Otherwise it takes the `Memory` of the workspace. No other
+    # array has that. There is no call here that depends on the element type.
+    function extend_with_references!(
+            @nospecialize(shadow::Vector), @nospecialize(final), stride::Int, len::Int, n::Int, stays::Bool,
+        )
+        GC.@preserve shadow final begin
+            # A vector and a `MemoryRef` begin with the pointer to the first element and the `Memory`.
+            own = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), shadow)
+            other = ccall(:jl_value_ptr, Ptr{Ptr{Cvoid}}, (Any,), final)
+            if stays
+                own_data, other_data = unsafe_load(own), unsafe_load(other)
+                for (offset, F) in number_places(typeof(shadow).parameters[1]::DataType), k in len:(n - 1)
+                    at = stride * k + offset
+                    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), other_data + at, own_data + at, Core.sizeof(F)::Int)
+                end
+                copy_elements!(own, other, stride * len, n - len)
+            else
+                copy_elements!(other, own, 0, len)
+            end
+        end
+        stays || setfield!(shadow, :ref, final)
+        setfield!(shadow, :size, (n,))
+        return nothing
+    end
+
+    # Copy `count` elements that begin `start` bytes behind the one that `to` and `from` point to.
+    function copy_elements!(to::Ptr{Ptr{Cvoid}}, from::Ptr{Ptr{Cvoid}}, start::Int, count::Int)
+        ccall(
+            :jl_genericmemory_copyto, Cvoid, (Any, Ptr{Cvoid}, Any, Ptr{Cvoid}, Csize_t),
+            unsafe_load(Ptr{Any}(to), 2), unsafe_load(to) + start, unsafe_load(Ptr{Any}(from), 2), unsafe_load(from) + start, count,
+        )
+        return nothing
+    end
+end
+
+function only_zeros_behind(shadow::FloatWorkspaceVector, n::Int)
+    before, len = shadow.ref, length(shadow)
+    start = Base.memoryrefoffset(before)
+    for i in (start + len):(start + n - 1)
+        iszero(@inbounds before.mem[i]) || return false
+    end
+    return true
+end
+
+function extend_workspace!(shadow::FloatWorkspaceVector, n::Int, place)
     len = length(shadow)
-    if len < n
-        @static if VERSION >= v"1.11-"
-            # Leave any spare capacity reserved here clear for later use.
+    len < n || return nothing
+    @static if VERSION >= v"1.11-"
+        if !stays_in_memory(shadow, n, place, only_zeros_behind)
             before = shadow.ref
-            resize!(shadow, n)
-            after = shadow.ref
-            start = Base.memoryrefoffset(after)
-            last = before === after ? start + n - 1 : length(after.mem)
-            for i in (start + len):last
-                @inbounds after.mem[i] = zero(eltype(shadow))
+            start = Base.memoryrefoffset(before)
+            # Leave any spare capacity reserved here clear for later use.
+            mem = typeof(before.mem)(undef, Base.overallocation(n))
+            for i in 1:len
+                @inbounds mem[i] = before.mem[start + i - 1]
             end
-        else
-            resize!(shadow, n)
-            for i in (len + 1):n
-                @inbounds shadow[i] = zero(eltype(shadow))
+            for i in (len + 1):length(mem)
+                @inbounds mem[i] = zero(eltype(mem))
             end
+            setfield!(shadow, :ref, memoryref(mem))
+        end
+        setfield!(shadow, :size, (n,))
+    else
+        resize!(shadow, n)
+        for i in (len + 1):n
+            @inbounds shadow[i] = zero(eltype(shadow))
         end
     end
     return nothing
@@ -263,15 +429,35 @@ function finish_growth_frame!(previous)
     previous isa GrowthCallee && return nothing
     e = growth_state()
     e === previous || set_growth_state!(previous)
-    if e isa PendingGrowth
-        tail = e
-        while true
-            e = e.next
-            extend_workspace!(e.shadow, e.n)
-            e === tail && break
-        end
+    e isa PendingGrowth && extend_oldest_first!(e)
+    return nothing
+end
+
+refers_to_objects(::FloatWorkspaceVector) = false
+refers_to_objects(workspace::RecordWorkspace) = workspace.final !== nothing
+
+# A vector can have several entries, from a loop or from calls that Julia resolves when the program runs. The oldest one has its
+# final place and elements.
+function extend_oldest_first!(oldest::PendingGrowth)
+    entry = oldest_growth_first!(oldest)
+    while true
+        extend_workspace!(entry.shadow, entry.n, entry.place)
+        entry = entry.next
+        entry === oldest && break
     end
     return nothing
+end
+
+# Turn the list around, which ends with the oldest entry. Returns that.
+function oldest_growth_first!(oldest::PendingGrowth)
+    last, entry = oldest, oldest.next
+    while entry !== oldest
+        next = entry.next
+        entry.next = last
+        last, entry = entry, next
+    end
+    oldest.next = last
+    return oldest
 end
 
 function require_growth_frame!(mod; dynamic = false)

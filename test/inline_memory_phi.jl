@@ -44,15 +44,11 @@ using Enzyme.Compiler: LLVM
             f = mod.functions["first"]
             insts = [inst for bb in f.blocks for inst in bb.instructions]
             @test !any(isa(inst, LLVM.UnreachableInst) for inst in insts)
-            # Both arms have the same root. Only their byte offsets need a phi.
-            offsets = only(inst for inst in insts if isa(inst, LLVM.PHIInst))
-            @test offsets.value_type == LLVM.IntType(Sys.WORD_SIZE)
-            arms = Dict(bb.name => value for (value, bb) in offsets.incoming)
-            @test isa(arms["fresh"], LLVM.Instruction)
-            @test isa(arms["loaded"], LLVM.ConstantInt) && LLVM.isnull(arms["loaded"])
-            addresses = [inst for inst in insts if isa(inst, LLVM.PtrToIntInst)]
-            @test length(addresses) == 2
-            @test all(haskey(inst.metadata, "enzyme_type") for inst in addresses)
+            # Both arms are the start of the same `Memory`, so nothing needs a phi.
+            @test !any(isa(inst, Union{LLVM.PHIInst, LLVM.PtrToIntInst}) for inst in insts)
+            rooted = insts[end - 1].operands[1]
+            @test isa(rooted, LLVM.CallInst) && rooted.called_operand.name == "julia.gc_loaded"
+            @test rooted.operands[1] == f.parameters[1]
         end
     end
 end

@@ -348,8 +348,8 @@ function note_loaded_by_call!(loaded::LoadedReferences, call::LLVM.CallInst, pla
         note_copied_elements!(loaded, call, planner)
         return nothing
     end
-    # The first gives an address in the object, whose loads count. The second only reads the type of the object.
-    nm in ("julia.gc_loaded", "julia.typeof") && return nothing
+    # These give an address in the object, whose loads count, or read only the type of the object or its address.
+    (nm in DATA_ADDRESS_CALLS || nm in ("julia.typeof", DISTANCE_FROM_START)) && return nothing
     if nm == "julia.pointer_from_objref"
         T = made_memory_type(call.arguments[1], planner)
         if T === nothing
@@ -495,6 +495,8 @@ function objects_at!(
             at = offset === nothing || at + offset < 0 ? -1 : at + offset
             ptr = ptr.operands[1]
         elseif is_address_call(ptr)
+            # The other argument of this call is a distance.
+            called_function_name(ptr) == DATA_AT_DISTANCE && (at = -1)
             ptr = last(ptr.arguments)
         else
             break

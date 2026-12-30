@@ -441,7 +441,8 @@ function call_only_reads(
     (nm == "julia.write_barrier" || nm == "llvm.julia.gc_preserve_begin" || nm == "llvm.julia.gc_preserve_end") && return true
     nm in OBJECT_ID_FUNCTIONS && return true
     # The same object, or the address of its data.
-    (nm == "julia.gc_loaded" || nm == "julia.pointer_from_objref") && return only_read(call, seen, walk)
+    (nm in DATA_ADDRESS_CALLS || nm == "julia.pointer_from_objref") && return only_read(call, seen, walk)
+    nm == DISTANCE_FROM_START && return true
     # libEnzyme never takes a write in a call it does not differentiate to leave memory of
     # constant origin alone, and the pointer does not outlive the call.
     inactive_call_arguments(call, v) && return true
@@ -1075,6 +1076,8 @@ function read_plan_call!(p::ReadPlanner, call::LLVM.CallInst, @nospecialize(v::L
     if nm == "julia.pointer_from_objref"
         return read_plan_follow!(p, call, n, off, depth)
     end
+    nm == DISTANCE_FROM_START && return nothing
+    nm == DATA_AT_DISTANCE && return read_plan_follow!(p, call, n, READ_PLAN_UNKNOWN_OFFSET, depth)
     if nm == "julia.gc_loaded"
         args = LLVM.arguments(call)
         if length(args) >= 2 && args[2] == v

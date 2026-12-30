@@ -71,16 +71,25 @@ function spare_output(x)
     return copyto!(v, x)
 end
 
+# If the function makes the vector longer, the shadow gets longer after Reverse. In these programs the vector either starts at the
+# same place, and the shadow stays in its memory, or it has new memory, and so has the shadow, even if its own has room. (See
+# `extend_workspace!` for a vector that moves inside its memory.) If the vector is not longer, the shadow stays where it is.
 function output_grads(op, x, y, seed, want)
-    dx, dy = zero(x), spare_output(seed)
-    @static if VERSION >= v"1.11-"
-        ref = dy.ref
-    end
-    autodiff(Reverse, refill!, Const, Duplicated(copy(y), dy), Duplicated(x, dx), Const(Val(op)))
-    @test dx == want
-    @test dy == zero(x)
-    @static if VERSION >= v"1.11-"
-        @test dy.ref === ref
+    for v in (copy(y), spare_output(y))
+        dx, dy = zero(x), spare_output(seed)
+        @static if VERSION >= v"1.11-"
+            start, shadow_start = v.ref, dy.ref
+        end
+        autodiff(Reverse, refill!, Const, Duplicated(v, dy), Duplicated(x, dx), Const(Val(op)))
+        @test dx == want
+        @test dy == zero(x)
+        @static if VERSION >= v"1.11-"
+            if length(v) <= length(y) || v.ref === start
+                @test dy.ref === shadow_start
+            else
+                @test dy.ref.mem !== shadow_start.mem
+            end
+        end
     end
     lanes = (zero(x), zero(x))
     seeds = (spare_output(seed), spare_output(-seed))

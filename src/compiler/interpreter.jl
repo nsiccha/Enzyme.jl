@@ -1237,21 +1237,25 @@ else
     # a pointer type on the cleared storage.
     Base.@propagate_inbounds function clear_inline_record(a::MemoryRef)
         @boundscheck Base.memoryref(a, 1)
-        # Keep the typed MemoryRef argument visible to Enzyme. Inlining
-        # this loop into _growat! can leave only an untyped data pointer
-        # once Julia has removed the bounds checks.
-        return @noinline clear_inline_words(a)
+        # Keep the typed pointer visible to Enzyme. Inlining this loop into
+        # _growat! can leave only an untyped data pointer once Julia has
+        # removed the bounds checks. Julia does not inline `a.mem` or
+        # `pointer(a)` in a branch that throws, and passes the memory of a
+        # MemoryRef in a second hidden argument from 1.12 on. A derivative
+        # inside another one cannot always pass the shadow of that, so read
+        # the two fields without a call and pass them by themselves.
+        @noinline clear_inline_words(getfield(a, :mem), Core.bitcast(Ptr{eltype(a)}, getfield(a, :ptr_or_offset)))
+        return a
     end
 
-    function clear_inline_words(a::MemoryRef)
-        mem = a.mem
+    function clear_inline_words(mem::Memory{T}, element::Ptr{T}) where {T}
         GC.@preserve mem begin
-            ptr = Ptr{UInt}(@inbounds pointer(a))
+            ptr = Ptr{UInt}(element)
             for offset in 0:sizeof(UInt):(Base.elsize(mem) - 1)
                 Core.Intrinsics.atomic_pointerset(ptr + offset, zero(UInt), :monotonic)
             end
         end
-        return a
+        return nothing
     end
 
     function unset_inline_rewrite(interp, argtypes, sv)
@@ -1735,6 +1739,33 @@ include("tuple_map.jl")
 include("tuple_foldl.jl")
 include("field_copies.jl")
 
+# Whether the elements of a `Vector{T}` hold floating-point numbers beside references, such as those to arrays. The derivatives of
+# the numbers are in the memory of the shadow, so they get lost when the elements move or a later element takes their place. The
+# derivatives of what an element only refers to are in objects of their own.
+# The reverse pass has to find the numbers without a look at the element, so a union that Julia stores inline may not hold one.
+Base.@assume_effects :foldable function holds_references(@nospecialize(T))::Bool
+    T isa DataType && isconcretetype(T) && Base.allocatedinline(T) && !isbitstype(T) || return false
+    return inline_floats(T) == 1
+end
+# `types[i]`, for which Julia 1.10 makes an object of `i`
+@inline type_at(types::Core.SimpleVector, i::Int) = GC.@preserve types unsafe_load(Ptr{Any}(pointer_from_objref(types)), i + 1)
+# 0: none, 1: in fixed places, 2: also of another type or in a union
+Base.@assume_effects :foldable function inline_floats(@nospecialize(T))::Int
+    T isa Union && return max(inline_floats(T.a), inline_floats(T.b)) == 0 ? 0 : 2
+    T <: Base.IEEEFloat && return 1
+    T <: AbstractFloat && return 2
+    T isa DataType || return 0
+    found = 0
+    # Julia 1.10 also asks this at run time, in a derivative that does not know the type: nothing here may dispatch or allocate.
+    fields = Base.datatype_fieldtypes(T)
+    for i in 1:length(fields)
+        F = type_at(fields, i)
+        F isa Type || continue
+        Base.allocatedinline(F) && (found = max(found, inline_floats(F)))
+    end
+    return found
+end
+
 @static if VERSION >= v"1.11-"
     # A Julia method signature cannot restrict T in Vector{T} to numeric
     # isbits records. Keep ordinary rule lookup for vectors of references,
@@ -1742,12 +1773,15 @@ include("field_copies.jl")
     struct RecordStorage{F} end
     @noinline (::RecordStorage{F})(v, n) where {F} = invoke(F, Tuple{Vector, Integer}, v, n)
     @noinline (::RecordStorage{F})(v, i, n) where {F} = invoke(F, Tuple{Vector, Integer, Integer}, v, i, n)
+    # A call with keywords, sizehint!(v, n; first, shrink).
+    @noinline (::RecordStorage{Core.kwcall})(kw, ::typeof(sizehint!), v, n) = invoke(sizehint!, Tuple{Vector, Integer}, v, n; kw...)
 
     const STORAGE_METHODS = (
         which(Base._growend!, (Vector, Integer)), which(Base._growbeg!, (Vector, Integer)),
         which(Base._growat!, (Vector, Integer, Integer)), which(Base._deleteend!, (Vector, Integer)),
         which(Base._deletebeg!, (Vector, Integer)), which(Base._deleteat!, (Vector, Integer, Integer)),
         which(sizehint!, (Vector, Integer)),
+        which(Core.kwcall, (NamedTuple{(:first,), Tuple{Bool}}, typeof(sizehint!), Vector, Integer)),
     )
 
     # Bit 0 marks a floating field, bit 1 an integer or other plain data, such
@@ -1793,13 +1827,16 @@ include("field_copies.jl")
     end
 
     function record_storage_rewrite(interp, f, argtypes, sv)
+        # After kwcall come the keywords and the function, then the vector.
+        keywords = f === Core.kwcall
+        keywords && (length(argtypes) == 5 && widenconst(argtypes[3]) === typeof(sizehint!) || return nothing)
         length(argtypes) >= 2 || return nothing
-        A = widenconst(argtypes[2])
+        A = widenconst(argtypes[keywords ? 4 : 2])
         A isa DataType && isconcretetype(A) && A <: Vector || return nothing
         T = eltype(A)
         T isa DataType && !isprimitivetype(T) || return nothing
         fields = storage_fields(T)
-        isodd(fields) || return nothing
+        isodd(fields) || holds_references(T) || return nothing
         # A loop that stores a raw pointer of a constant array would need runtime activity.
         (f === copy || f === copyto!) && holds_raw_pointer(T) && return nothing
         replacement = if f === copy
@@ -1813,7 +1850,7 @@ include("field_copies.jl")
             1 <= n <= 16 && argtypes[5] === Core.Const(1) && argtypes[6] === Core.Const(n) || return nothing
             (COPY_RECORD_TUPLE, copy_record_tuple!)
         else
-            length(argtypes) in (3, 4) || return nothing
+            keywords || length(argtypes) in (3, 4) || return nothing
             (STORAGE_METHODS, RecordStorage{f}())
         end
         sig = Core.Compiler.argtypes_to_type(argtypes)
@@ -2561,7 +2598,7 @@ function enzyme_abstract_call_known(
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
         @static if VERSION >= v"1.11-"
-            if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto!)
+            if replacement === nothing && interp.reverse_rules && (f isa Enzyme.ArrayStorageChange || f === copy || f === copyto! || f === Core.kwcall)
                 replacement = record_storage_rewrite(interp, f, argtypes, sv)
             end
         end

@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Reverse gives a shadow that it makes longer new memory if another shadow uses the memory behind it, such as that of m for w = vec(m); pop!(w); it cleared derivatives of the other array without an error"
+tests = ["test/grown_shadow_memory.jl"]

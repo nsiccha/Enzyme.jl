@@ -1,0 +1,3 @@
+summary = "On Julia 1.10, Reverse compiles a loop with a function that calls another one for a record of an array and a number, such as Tuple{Vector{Float64}, Float64}, and uses only the number; the libEnzyme build of 28 December 2026 stopped with \"Illegal replace ficticious phi\""
+libenzyme_build = "d136b28b6e86b228e28e81b17e3327b2a7234f2c"
+tests = ["test/undefined_shadow_sret.jl"]
