@@ -37,6 +37,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
     `std::span` and `std::string_view` do. Enzyme stopped with "Cannot deduce type of insertvalue" (`returned_views`).
   - With several shadows, a loop keeps the shadow of a pointer once for each round of the outer loop. It kept it for each round
     of the inner loop, which only needed more memory.
+- On Julia 1.12, the second derivative of a call such as `ccall((:cos, library()), Float64, (Float64,), x)` works again if `library()`
+  computes the name, and evaluates `library()` only once together with the first derivative. The repair of vectors of structs had
+  broken this: it stopped with an `IllegalTypeAnalysisException`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
