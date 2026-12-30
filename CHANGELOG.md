@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse can differentiate through a function that returns a copy of a
+  `Const` array together with a reshape of that copy. If the function was not inlined,
+  even reading only the copy could raise `EnzymeNoDerivativeError` at `ijl_reshape_array`.
+  Check with `Enzyme.has_dogfood_repair(:constant_copy_reshape)`.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the

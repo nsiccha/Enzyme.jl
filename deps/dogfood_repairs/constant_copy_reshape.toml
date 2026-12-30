@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Reverse differentiates through a helper that returns a copy of a Const array and a reshape of that copy"
+tests = ["test/returned_const_reshape.jl"]
