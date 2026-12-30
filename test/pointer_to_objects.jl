@@ -218,10 +218,6 @@ end
         run() = (autodiff(Reverse, Const(f), Active, to, Duplicated(v, dv), Duplicated(x, dx)); (dx, dv[1].x, dv[1].y))
         if !constant
             @test run() == ([3.0, 16.0], 2.0, 40.0)
-        elseif VERSION < v"1.11-" && f !== pto_copied_here
-            # Julia 1.10 passes a pointer to a called function as an integer. What that function stores in a `Const` array
-            # through it goes unnoticed, and the gradient is lost.
-            @test_broken pto_refused(run)
         else
             # A `Const` array cannot keep the derivative of what is copied into it, which Reverse has to say.
             @test pto_refused(run)
