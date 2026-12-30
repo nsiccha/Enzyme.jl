@@ -7649,6 +7649,11 @@ end
 # none.
 const COPY_WITHOUT_DERIVATIVE = "enzymejl_copy_without_derivative"
 
+# Julia 1.13 can copy a struct one machine word at a time. An integer load followed by a store
+# then copies a pointer just as a memcpy would. Remember which pointers can lead to differentiated
+# data while the Julia field type still distinguishes an opaque address from a library handle.
+const COPIED_ADDRESS = "enzymejl_copied_address"
+
 # Whether the Julia type of the `sz` bytes at `ptr` says that they hold no derivative and lead to none, such as integers,
 # a pointer to an object of a C library or a `String`. `nothing` if no type is known for them.
 function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Bool}
@@ -8697,6 +8702,14 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     inst.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                     if isa(inst, LLVM.LoadInst)
                         mark_load_dereferenceable!(inst, source_typ, byref)
+                        if codegen_typ isa LLVM.IntegerType && byref == GPUCompiler.BITS_VALUE &&
+                                source_typ <: Ptr && !type_without_derivative(source_typ, job.world)
+                            for user in inst.users
+                                user isa LLVM.StoreInst && user.operands[1] == inst || continue
+                                inst.metadata[COPIED_ADDRESS] = MDNode(LLVM.Metadata[])
+                                break
+                            end
+                        end
                     end
 
                     @static if VERSION < v"1.11-"

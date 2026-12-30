@@ -1830,7 +1830,7 @@ function storage_use(
     placed_pointers = Tuple{StoragePath, LLVM.StoreInst}[]
     # In a walk that asks where numbers come from, the copies into the object, each with its place
     # and what it copies from. Decided once every pointer is known.
-    copied_blocks = Tuple{StoragePath, LLVM.CallInst, LLVM.Value}[]
+    copied_blocks = Tuple{StoragePath, LLVM.Instruction, LLVM.Value}[]
     # Loads of data from the object, when `summaries.direct`.
     data_loads = LLVM.LoadInst[]
     # What the stack slots get that an argument passed by value is spilled to, and the pointers
@@ -1902,7 +1902,8 @@ function storage_use(
                     elseif read_plan_is_aggregate(ty) && holds_pointer(ty)
                         reach!(paths, todo, user, at)
                     end
-                    bits = isa(ty, LLVM.IntegerType) && isa(user, LLVM.LoadInst) && taken_as_float(user)
+                    bits = isa(ty, LLVM.IntegerType) && isa(user, LLVM.LoadInst) &&
+                        (taken_as_float(user) || haskey(user.metadata, COPIED_ADDRESS))
                     if summaries.direct && isa(user, LLVM.LoadInst) && (bits || is_float_data(ty))
                         # Decided once every pointer is known (`only_fed_back`).
                         push!(data_loads, user)
@@ -1955,6 +1956,15 @@ function storage_use(
                         end
                         # Decided once every pointer is known (`stored_back`).
                         push!(stored_pointers, (path, user))
+                    elseif isa(stored, LLVM.LoadInst) && haskey(stored.metadata, COPIED_ADDRESS)
+                        # As for a memcpy, ask about the memory the word came from. The integer itself
+                        # can be marked inactive even when it holds the address of differentiated data.
+                        source = stored.operands[1]
+                        if gutils === nothing && asks_for_origins(summaries)
+                            push!(copied_blocks, (path, user, source))
+                        elseif may_be_active(gutils, source, summaries)
+                            record_access!(use.stores, path, user)
+                        end
                     elseif (holds_float(stored.value_type) || holds_float_bits(stored) || moves_number(user)) &&
                             may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
@@ -1993,7 +2003,7 @@ function storage_use(
                     end
                     if gutils === nothing && asks_for_origins(summaries)
                         source = copied_into(user, cur)
-                        source === nothing || push!(copied_blocks, (path, user, source))
+                        source === nothing || push!(copied_blocks, (whole_block(path), user, source))
                     end
                     call_storage_use!(use, moves, calls, slots, paths, todo, user, cur, path, gutils, dead, summaries, summary)
                 else
@@ -2064,11 +2074,11 @@ function storage_use(
             # The caller knows what the function gets to copy from.
             from = leading_parameters(source, fn, paths, summaries.origins::ActiveOrigins)
             if !isempty(from)
-                push!(use.placed, (whole_block(at), copy, from, false))
+                push!(use.placed, (at, copy, from, false))
                 continue
             end
         end
-        record_access!(use.stores, whole_block(at), copy)
+        record_access!(use.stores, at, copy)
     end
     for (at, store) in placed_pointers
         put = store.operands[1]
@@ -6817,7 +6827,7 @@ end
 
 # Whether `copy`, a `memcpy` or `memmove`, moves nothing that has a derivative or leads to one, as the Julia type says
 # (`memory_without_derivative`). Julia copies a struct of two words or more this way, such as a handle of a C library
-# with a number. A load or a store of a single word shows what it is by its LLVM type.
+# with a number. A copy by integer loads and stores uses `COPIED_ADDRESS` instead.
 copies_no_derivative(copy::LLVM.Instruction)::Bool = haskey(copy.metadata, COPY_WITHOUT_DERIVATIVE)
 
 # Whether `copy`, a `memcpy` or `memmove`, copies into a stack slot from which only numbers

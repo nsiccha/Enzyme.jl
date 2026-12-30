@@ -1,0 +1,2 @@
+summary = "Reverse detects a raw pointer to differentiated numbers copied through a Const object one word at a time, which could give a zero gradient without an error on Julia 1.13"
+tests = ["test/const_plain_copies.jl"]
