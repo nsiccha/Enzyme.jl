@@ -38,6 +38,9 @@ import Enzyme:
     fullmd_entries,
     fullmd_entries_to_md,
     is_reference_typetree,
+    is_ambiguous_pointee,
+    is_cholmod_struct,
+    hasfieldcount,
     TypeAnalysis,
     FnTypeInfo,
     Logic,
@@ -7443,6 +7446,24 @@ function GPUCompiler.compile_unhooked(output::Symbol, job::CompilerJob{<:EnzymeT
     return mod, meta
 end
 
+# The type `T` if `ptr` is an address behind a `Ptr{T}` that can point to the fields of a `T` or to the references that
+# an array of them stores, or else `nothing`.
+function undecided_pointee(@nospecialize(ptr::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Type}
+    base, offset = get_base_and_offset(ptr)
+    legal, T, byref, _ = typed_memory(base, offset, enzyme_ctx)
+    legal && byref == GPUCompiler.BITS_VALUE && T <: Ptr && is_ambiguous_pointee(eltype(T)) || return nothing
+    return is_address_in_array(base, enzyme_ctx) ? nothing : eltype(T)
+end
+
+# Whether the integer that `inst` loads or stores behind a `Ptr{T}` is a field of a `T` (`false`) or a reference (`true`).
+# `nothing`: it can be either. Julia 1.10 loads an address as an integer, and LLVM copies eight bytes as one.
+function moves_reference(inst::Union{LLVM.LoadInst, LLVM.StoreInst}, @nospecialize(T::Type), enzyme_ctx::EnzymeContext)::Union{Bool, Nothing}
+    inst isa LLVM.LoadInst || return LLVM.value_type(inst.operands[1]) == LLVM.IntType(8 * sizeof(Int)) ? nothing : false
+    base, offset = get_base_and_offset(inst.operands[1])
+    _, _, _, offset = typed_memory(base, offset, enzyme_ctx)
+    return loads_reference(inst, T, offset, enzyme_ctx, Set{LLVM.Instruction}())
+end
+
 """
     loadstore_entries(world, inst, dl, enzyme_ctx)
 
@@ -7471,6 +7492,12 @@ function loadstore_entries(world::UInt, inst::Union{LLVM.LoadInst, LLVM.StoreIns
         return concrete === nothing ? nothing : [(concrete, 0)]
     elseif ty isa LLVM.PointerType
         return nothing
+    end
+    T = undecided_pointee(ptr, enzyme_ctx)
+    if T !== nothing
+        reference = moves_reference(inst, T, enzyme_ctx)
+        reference === nothing && return nothing
+        reference && return [(API.DT_Pointer, 0)]
     end
     size = Int(LLVM.storage_size(dl, ty))
     entries = memtransfer_entries(world, ptr, size, enzyme_ctx, 0, 0)
@@ -7501,6 +7528,20 @@ function memtransfer_truetype(world::UInt, @nospecialize(ptr::LLVM.Value), @nosp
     entries = memtransfer_entries(world, ptr, nbytes, enzyme_ctx, 0, 0)
     entries === nothing && return nothing
     return fullmd_entries_to_md(entries)
+end
+
+# The `enzyme_truetype` metadata for `copy`, a `memcpy` or `memmove`: by the type of where that goes, or else of where it
+# is from. The destination is often a fresh stack slot with no Julia type of its own, being filled piecewise from an
+# object that does have one.
+function copy_truetype(world::UInt, copy::LLVM.CallInst, enzyme_ctx::EnzymeContext)
+    into, from, size = copy.operands[1], copy.operands[2], copy.operands[3]
+    if undecided_pointee(into, enzyme_ctx) !== nothing
+        # `unsafe_store!` copies the fields of an object, `unsafe_copyto!` from another such pointer references.
+        undecided_pointee(from, enzyme_ctx) === nothing || return nothing
+        into, from = from, into
+    end
+    types = memtransfer_truetype(world, into, size, enzyme_ctx)
+    return types === nothing ? memtransfer_truetype(world, from, size, enzyme_ctx) : types
 end
 
 # After Julia's optimizer combines adjacent field copies, a single load can
@@ -7596,18 +7637,18 @@ end
 # `nothing` when `base` is not the start of a Julia array's element storage.
 @static if VERSION < v"1.11-"
     # Julia 1.10 reads an Array's data pointer from offset 0 of the array object.
-    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx)
+    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx, seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}())
         base isa LLVM.LoadInst || return nothing
         array, offset = get_base_and_offset(base.operands[1]; offsetAllowed = false)
         offset == 0 || return nothing
-        known, T, _ = abs_typeof(array, enzyme_ctx, true)
+        known, T, _ = abs_typeof(array, enzyme_ctx, true, seenphis)
         known && isconcretetype(T) && T <: Array || return nothing
         return T
     end
 else
-    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx)
+    function boxed_storage_type(@nospecialize(base::LLVM.Value), enzyme_ctx, seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}())
         called_function_name(base) == "julia.gc_loaded" || return nothing
-        known, T, _ = abs_typeof(base.operands[1], enzyme_ctx, true)
+        known, T, _ = abs_typeof(base.operands[1], enzyme_ctx, true, seenphis)
         known && isconcretetype(T) && T <: Core.GenericMemory || return nothing
         return T
     end
@@ -7616,16 +7657,19 @@ end
 # Whether `ptr` is an address in the element storage of a Julia array. If the elements are not stored
 # inline, that storage holds references to them. A `Ptr{T}` from elsewhere can point to the fields of a `T`,
 # which is how `unsafe_load` reads it.
-function is_address_in_array(@nospecialize(ptr::LLVM.Value), enzyme_ctx::EnzymeContext)::Bool
+function is_address_in_array(
+        @nospecialize(ptr::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing},
+        seenphis::Set{LLVM.Instruction} = Set{LLVM.Instruction}()
+    )::Bool
     while ptr isa Union{LLVM.GetElementPtrInst, LLVM.BitCastInst}
         ptr = ptr.operands[1]
     end
-    boxed_storage_type(ptr, enzyme_ctx) === nothing || return true
+    boxed_storage_type(ptr, enzyme_ctx, seenphis) === nothing || return true
     @static if VERSION >= v"1.11-"
         # `pointer(v)` loads the data pointer and uses it without `julia.gc_loaded`.
         ptr isa LLVM.LoadInst || return false
         holder, offset = get_base_and_offset(ptr.operands[1])
-        known, T, byref = abs_typeof(holder, enzyme_ctx)
+        known, T, byref = abs_typeof(holder, enzyme_ctx, false, seenphis)
         return known && byref != GPUCompiler.BITS_VALUE && has_data_pointer_at(T, offset)
     else
         return false
@@ -7747,6 +7791,27 @@ const COPY_WITHOUT_DERIVATIVE = "enzymejl_copy_without_derivative"
 # data while the Julia field type still distinguishes an opaque address from a library handle.
 const COPIED_ADDRESS = "enzymejl_copied_address"
 
+# Whether `inst` loads a word as an integer that is stored again and can be the address of data with a derivative: a
+# `Ptr`, a reference out of the storage of an array, or a word behind a `Ptr{T}` that can be such a reference.
+function copies_address(world::UInt, inst::LLVM.LoadInst, enzyme_ctx::EnzymeContext)::Bool
+    inst.value_type == LLVM.IntType(8 * sizeof(Int)) && is_stored(inst) || return false
+    legal, T, byref = abs_typeof(inst, enzyme_ctx)
+    if !legal
+        T = undecided_pointee(inst.operands[1], enzyme_ctx)
+        T === nothing && return false
+    elseif byref == GPUCompiler.BITS_VALUE && !(T <: Ptr)
+        return false
+    end
+    return !type_without_derivative(T, world)
+end
+
+function is_stored(val::LLVM.Instruction)::Bool
+    for user in val.users
+        user isa LLVM.StoreInst && user.operands[1] == val && return true
+    end
+    return false
+end
+
 # Whether the Julia type of the `sz` bytes at `ptr` says that they hold no derivative and lead to none, such as integers,
 # a pointer to an object of a C library or a `String`. `nothing` if no type is known for them.
 function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Bool}
@@ -7757,6 +7822,10 @@ function memory_without_derivative(world::UInt, @nospecialize(ptr::LLVM.Value), 
     # Code that copies the bytes of any data casts its address to a `Ptr{UInt8}` or a `Ptr{UInt64}`.
     byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && Base.isprimitivetype(eltype(jTy)) && return nothing
     holds_references(base, jTy, byref, enzyme_ctx) && return type_without_derivative(eltype(jTy), world)
+    if byref == GPUCompiler.BITS_VALUE && jTy <: Ptr && is_ambiguous_pointee(eltype(jTy))
+        # Fields or references: only a type without any derivative says it for both.
+        return type_without_derivative(eltype(jTy), world) ? true : nothing
+    end
     layout = copied_layout(jTy, byref, offset, convert(Int, sz))
     layout === nothing && return nothing
     T, offset, nbytes, stride = layout
@@ -8798,14 +8867,6 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     inst.metadata["enzymejl_byref_$(byref)"] = MDNode(LLVM.Metadata[])
                     if isa(inst, LLVM.LoadInst)
                         mark_load_dereferenceable!(inst, source_typ, byref)
-                        if codegen_typ isa LLVM.IntegerType && byref == GPUCompiler.BITS_VALUE &&
-                                source_typ <: Ptr && !type_without_derivative(source_typ, job.world)
-                            for user in inst.users
-                                user isa LLVM.StoreInst && user.operands[1] == inst || continue
-                                inst.metadata[COPIED_ADDRESS] = MDNode(LLVM.Metadata[])
-                                break
-                            end
-                        end
                     end
 
                     @static if VERSION < v"1.11-"
@@ -8837,6 +8898,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             end
         end
 
+        if isa(inst, LLVM.LoadInst) && copies_address(job.world, inst, enzyme_ctx)
+            inst.metadata[COPIED_ADDRESS] = MDNode(LLVM.Metadata[])
+        end
+
         # Give loads and stores the type of the Julia memory they access.
         if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
             found = loadstore_entries(job.world, inst, DL, enzyme_ctx)
@@ -8858,13 +8923,10 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
             if intr == LLVM.Intrinsic("llvm.memcpy") ||
                     intr == LLVM.Intrinsic("llvm.memmove") ||
                     intr == LLVM.Intrinsic("llvm.memset")
-                sz = inst.operands[3]
-                md = memtransfer_truetype(job.world, inst.operands[1], sz, enzyme_ctx)
-                if md === nothing && intr != LLVM.Intrinsic("llvm.memset")
-                    # The destination is often a fresh stack slot with no Julia
-                    # type of its own, being filled piecewise from an object that
-                    # does have one; the source can then still tell us the type.
-                    md = memtransfer_truetype(job.world, inst.operands[2], sz, enzyme_ctx)
+                md = if intr == LLVM.Intrinsic("llvm.memset")
+                    memtransfer_truetype(job.world, inst.operands[1], inst.operands[3], enzyme_ctx)
+                else
+                    copy_truetype(job.world, inst, enzyme_ctx)
                 end
                 if md !== nothing
                     inst.metadata["enzyme_truetype"] = md
