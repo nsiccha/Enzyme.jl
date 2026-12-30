@@ -41,6 +41,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in a tuple or a struct inside the element. After the call, the shadow has the elements of the input at their old
   positions. If the vector has become longer, elements with zeros follow. As before, `v[i] = v[j]` also puts the array of
   that element into the shadow.
+  - So the shadow fits the vector as it was before the call. You can set the shadow to zero and call Reverse again with a new
+    vector like the first one. Do not go on with the vector that the function has changed: if the function has moved elements,
+    as `popfirst!`, `deleteat!`, `insert!` and `pushfirst!` do, the arrays in the shadow then belong to other elements, and
+    the second gradient is wrong without an error. That is new: the arrays in the shadow used to move with the elements. Make a
+    new shadow for the changed vector, such as `make_zero(v)`.
   - On Julia 1.11 and later, this holds for `push!`, `append!`, `pop!`, `popfirst!`, `pushfirst!`, `insert!`,
     `deleteat!`, `resize!` and `sizehint!`.
   - On Julia 1.10, it holds for `push!`, `append!`, `pop!` and `resize!`. The other functions still stop with an
