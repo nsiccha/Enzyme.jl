@@ -7,13 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
-- Reverse no longer ends the Julia process with a segmentation fault if a function that is not inlined reads the addresses of
-  several mutable objects at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows one
-  of them, and the type of the objects starts with a floating-point number, as in
+- Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
+  `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
+  at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
+  type of the objects starts with a floating-point number, as in
   `mutable struct S; scale::Float64; n::Int; a::Vector{Float64}; end`. An address read as an integer, as in
-  `unsafe_load(Ptr{UInt}(pointer(v)))`, no longer stops it with an `IllegalTypeAnalysisException`. An array of mutable objects
-  holds references to them, but Enzyme took the copied bytes for the fields of an object, so it treated an address as a number.
-  Check for `boxed_slot_copies` with `Enzyme.has_dogfood_repair`.
+  `unsafe_load(Ptr{UInt}(pointer(v)))`, stopped it with an `IllegalTypeAnalysisException` on every version. An array of mutable
+  objects holds references to them, but Enzyme took the copied bytes for the fields of an object, so it treated an address as a
+  number. Check for `boxed_slot_copies` with `Enzyme.has_dogfood_repair`.
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that
