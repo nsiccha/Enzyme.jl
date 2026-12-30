@@ -90,11 +90,13 @@ function share_beside(x, slots, arrays)
     slots[1][] = arrays[end]
     return weighted_squares(arrays, store_double!(slots[1][], x))
 end
-function beside_gradient(f, x, dx, slots, dslots, arrays)
+# Julia does not specialize on a function that is only passed on, unless its type is a parameter.
+function beside_gradient(f::F, x, dx, slots, dslots, arrays) where {F}
     fill!(dx, 0)
     autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Duplicated(slots, dslots), Const(arrays))
     return dx
 end
+beside_bytes(f::F, x, dx, slots, dslots, arrays) where {F} = @allocated beside_gradient(f, x, dx, slots, dslots, arrays)
 arrays_beside(n) = ntuple(k -> [1.0, 2.0, 3.0] ./ k, n)
 
 @testset "Compare a buffer in a Ref with $n arrays without a general object walk" for n in (4, 5, 12)
@@ -111,7 +113,7 @@ arrays_beside(n) = ntuple(k -> [1.0, 2.0, 3.0] ./ k, n)
         @test d.findings !== nothing
         @test all(f -> f.throw_only || f.callee != "enzyme_overwrites_behind", d.findings)
     end
-    @test (@allocated beside_gradient(fill_beside, x, dx, slots, dslots, arrays)) == 0
+    @test beside_bytes(fill_beside, x, dx, slots, dslots, arrays) == 0
 
     # The same compiled derivative, with each of the arrays as the buffer.
     for k in 1:n
