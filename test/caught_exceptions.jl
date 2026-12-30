@@ -1165,6 +1165,34 @@ end
     @test result(5) isa LostUpdate
 end
 
+# One call in a `try` takes the lock for files and timers, and a later one releases it. With a handler around the first call
+# alone, leaving that handler on Julia 1.10 released the lock at once, and Julia crashed some time after it. The wait for a
+# timer does the same in Julia's own code.
+@noinline pause() = (sleep(0.001); nothing)
+EnzymeRules.inactive(::typeof(pause)) = nothing
+module HoldsLock
+    import ..fail, ..pause
+    locked(x, k) = (
+        w = [x, x]; s = 0.3x; try
+            w[2] *= x; Base.iolock_begin(); fail(k); Base.iolock_end(); s *= x
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+    pauses(x, k) = (
+        w = [x, x]; s = 0.3x; try
+            w[2] *= x; pause(); fail(k); s *= x
+        catch
+            s += 2x
+        end; s + w[2]
+    )
+end
+@testset "a lock that a later call in the try releases: $(nameof(f)), k = $k" for f in (HoldsLock.locked, HoldsLock.pauses), k in (1, 5)
+    @test autodiff(Reverse, f, Active, Active(0.7), Const(k))[1][1] ≈ central(f, 0.7, k) atol = 1.0e-7
+    # Each wait takes the lock again.
+    @test (foreach(_ -> sleep(0.001), 1:3); true)
+end
+
 # A test of the arguments fails before the `try` changed anything. What the calls behind it change does not matter then.
 @noinline check_first(k) = k == 5 ? throw(ArgumentError("k")) : nothing
 @noinline scale_first!(w, x, k) = (w[1] *= x; k == 7 && fail(k); nothing)

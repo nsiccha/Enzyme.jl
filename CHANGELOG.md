@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Reverse no longer crashes Julia after a function waits for a timer, as with `sleep` in a task that it starts.
+  Enzyme gives calls in a `try` an exception handler of their own, also in Julia's code for that wait. Leaving the one around
+  the call that takes Julia's lock for files and timers released the lock at once, and releasing it again later broke the list
+  of locks. Such calls no longer get a handler.
+  Check for `handler_state_calls` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse differentiate structs that hold a `Float16` right beside a `Float32`, such as
   `struct S; h::Float16; f::Float32; v::Vector{Float64}; end`. If a function copied such a struct, as in `v[1] = v[2]`, a swap or
   a filter, or chose one of two, as in `c ? a : b` or `reduce`, Enzyme could end the Julia process while it compiled, with the
