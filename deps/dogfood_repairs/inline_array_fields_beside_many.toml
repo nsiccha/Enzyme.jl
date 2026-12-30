@@ -1,0 +1,2 @@
+summary = "Compare the array fields of a mutable object, such as the array in a Ref, directly with any number of other arrays when checking for overwritten reads"
+tests = ["test/overwritten_object_pairs.jl"]
