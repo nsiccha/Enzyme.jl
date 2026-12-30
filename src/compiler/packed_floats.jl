@@ -369,7 +369,8 @@ end
 function set_part_type!(access::PlainAccess, part::PackedPart)::Nothing
     concrete = part.type isa LLVM.IntegerType ? API.DT_Integer : floating_point_concrete_type(part.type)
     ends = part.type isa LLVM.IntegerType ? part.size - 1 : 0
-    access.metadata["enzyme_truetype"] = fullmd_entries_to_md([(concrete, i) for i in 0:ends])
+    # An untyped comprehension lets new methods of similar invalidate the compiler on Julia 1.10.
+    access.metadata["enzyme_truetype"] = fullmd_entries_to_md(Enzyme.OffsetEntry[(concrete, i) for i in 0:ends])
     return nothing
 end
 

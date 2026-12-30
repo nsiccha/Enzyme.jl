@@ -1535,22 +1535,30 @@ function plan_float_use(cx::MixedFloats, bits::Vector{FloatBits}, @nospecialize(
     return float_facts_possible(cx, facts) ? nothing : FloatPlan(FLOAT_PLAN_EXCLUDED, nothing)
 end
 
-# Whether the plan only passes on numbers that already have its type, or if `loads`, reads them as such.
-function float_plan_typed(cx::MixedFloats, plan::FloatPlan, seen::Set{Int}, loads::Bool = false)::Bool
-    (plan.kind == FLOAT_PLAN_VALUE || plan.kind == FLOAT_PLAN_EXCLUDED) && return true
-    loads && plan.kind == FLOAT_PLAN_LOAD && return true
+# Whether every input fits the requested type, and whether any input proves it. A constant
+# reconstructed from bits fits every type of its width. A back edge adds no evidence either.
+function float_plan_sources(cx::MixedFloats, plan::FloatPlan, seen::Set{Int}, loads::Bool = false)::Tuple{Bool, Bool}
+    plan.kind == FLOAT_PLAN_VALUE && return (true, !(plan.value isa LLVM.Constant))
+    plan.kind == FLOAT_PLAN_EXCLUDED && return (true, false)
+    loads && plan.kind == FLOAT_PLAN_LOAD && return (true, true)
     if plan.kind == FLOAT_PLAN_SELECT
         first_arm, second_arm = plan.arms::Tuple{FloatPlan, FloatPlan}
-        return float_plan_typed(cx, first_arm, seen, loads) && float_plan_typed(cx, second_arm, seen, loads)
+        valid, first_float = float_plan_sources(cx, first_arm, seen, loads)
+        valid || return (false, false)
+        valid, second_float = float_plan_sources(cx, second_arm, seen, loads)
+        return (valid, first_float || second_float)
     elseif plan.kind == FLOAT_PLAN_MERGE
-        plan.at in seen && return true
+        plan.at in seen && return (true, false)
         push!(seen, plan.at)
+        has_float = false
         for (_, incoming) in cx.merges[plan.at].incoming
-            float_plan_typed(cx, incoming, seen, loads) || return false
+            valid, typed = float_plan_sources(cx, incoming, seen, loads)
+            valid || return (false, false)
+            has_float |= typed
         end
-        return true
+        return (true, has_float)
     end
-    return false
+    return (false, false)
 end
 
 # LLVM also stores a member as the integer with its bits. Give each such store of a value that may
@@ -1578,8 +1586,13 @@ function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM
         plan = plan_float_use(cx, bits, ty, block, store, float_facts_in(cx, block))
         plan === nothing && continue
         # A store that is never reached has no effect on the memory, only on its type.
-        plan.kind == FLOAT_PLAN_EXCLUDED || float_plan_mixed(cx, plan, Set{Int}()) || continue
-        float_plan_typed(cx, plan, Set{Int}()) || continue
+        if plan.kind != FLOAT_PLAN_EXCLUDED
+            float_plan_mixed(cx, plan, Set{Int}()) || continue
+            # An integer index such as a PHI of 1 and 2 also has several runs of bits:
+            # the changing low bits and the known zeros. Require a float on some path.
+            valid, has_float = float_plan_sources(cx, plan, Set{Int}())
+            valid && has_float || continue
+        end
         value = emit_float!(builder, cx, plan, ty, block, store)
         position!(builder, LLVM.before(store))
         LLVM.API.LLVMSetOperand(store, 0, bitcast!(builder, value, stored.value_type))
@@ -2323,7 +2336,10 @@ function plan_element_copy(cx::MixedFloats, store::LLVM.StoreInst, bits::Vector{
     float_bits_width(ty) == float_bits_width((store.operands[1]).value_type) || return nothing
     allow_float_work!(cx)
     plan = plan_float_use(cx, bits, ty, block, copied_float_place(store), float_facts_in(cx, block))
-    return plan !== nothing && float_plan_typed(cx, plan, Set{Int}(), true) ? plan : nothing
+    plan === nothing && return nothing
+    # The element's tag already proves its type, even for a constant.
+    valid, _ = float_plan_sources(cx, plan, Set{Int}(), true)
+    return valid ? plan : nothing
 end
 
 # Read the number that `store` copies as `plan` says, and store it as the float of type `ty` it is.
