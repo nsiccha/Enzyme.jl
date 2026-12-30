@@ -1260,7 +1260,7 @@ end
         @inbounds expr[i] = quote
             begin
                 dv = dptrs[$i]
-                Ref{RT}(getfield(dv isa Base.RefValue ? dv[] : dv, symname))
+                Ref{RT}(boxed_register_zero(getfield(dv isa Base.RefValue ? dv[] : dv, symname)))
             end
         end
     end
@@ -1309,11 +1309,12 @@ function rt_jl_getfield_aug(
         end
     elseif actreg == MixedState
         if length(dptrs) == 0
-            return Ref{RT}(res)
+            # `rt_jl_getfield_rev` adds the numbers in the `Ref` to those that the field has already.
+            return Ref{RT}(boxed_register_zero(res))
         else
             fval = NT(
                 (
-                    Ref{RT}(res),
+                    Ref{RT}(boxed_register_zero(res)),
                     ntuple_ref_lookup(Val(length(dptrs)), RT, dptrs, symname)...,
                 )
             )
@@ -1358,11 +1359,12 @@ function idx_jl_getfield_aug(
         end
     elseif actreg == MixedState
         if length(dptrs) == 0
-            return Ref{RT}(res)
+            # `rt_jl_getfield_rev` adds the numbers in the `Ref` to those that the field has already.
+            return Ref{RT}(boxed_register_zero(res))
         else
             fval = NT(
                 (
-                    Ref{RT}(res),
+                    Ref{RT}(boxed_register_zero(res)),
                     ntuple_ref_lookup(Val(length(dptrs)), RT, dptrs, symname + 1)...,
                 )
             )
@@ -1442,7 +1444,7 @@ function rt_jl_getfield_rev(
                 dRT = Core.Typeof(vload)
                 dptr[] = recursive_field_add(dRT, vload, Val(symname), dret[1][])
             else
-                setfield!(dptr, symname, recursive_add(cur, dret[1][]))
+                setfield!(dptr, symname, recursive_add(cur, dret[1][], identity, guaranteed_nonactive))
             end
             for i in 1:length(dptrs)
                 if dptrs[i] isa Base.RefValue
@@ -2059,7 +2061,8 @@ function boxed_register_zero(x::T)::T where {T}
     count = 0
     for i in eachindex(fields)
         isdefined(x, i) || break
-        fields[i] = boxed_register_zero(getfield(x, i))
+        # Compiled code returns the same object for every zero. Reads add to the number in its object, so each needs its own.
+        fields[i] = make_zero_own(fieldtype(T, i), boxed_register_zero(getfield(x, i)))
         count = i
     end
     return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, count)::T

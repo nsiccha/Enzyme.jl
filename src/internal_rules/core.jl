@@ -251,8 +251,8 @@ CopiedObjects() = CopiedObjects(Any[], Any[], Any[], Any[])
 @inline may_hold_dictionary(::Type{T}) where {T} = !(isbitstype(T) || Enzyme.Compiler.guaranteed_const(T)) &&
     (!(T <: PlainMemory) || may_hold_dictionary(eltype(T)))
 
-unboxed_shadow(shadow::T, primal::T) where {T} = shadow
-unboxed_shadow(shadow::Base.RefValue{T}, primal::T) where {T} = shadow[]
+# What is in a `Ref` that Enzyme uses for the derivative of `primal`, but not in one of the program, such as a `Ref{Any}`.
+unboxed_shadow(shadow, primal::T) where {T} = shadow isa Base.RefValue{T} ? shadow[] : shadow
 
 # Note the dictionaries in `primal`. `into` is its shadow, `copied` its deep copy or `nothing`, and `from` the shadow of that.
 function note_dictionaries!(
@@ -371,36 +371,47 @@ function add_values!(slots::CopiedSlots{A}, seen::IdDict, rtact::Val)::Nothing w
     return nothing
 end
 
-function add_slot!(slots::CopiedSlots, i::Int, j::Int, x::T, seen::IdDict, rtact::Val{active})::Nothing where {T, active}
-    given, copied, values = slots.given
+function add_slot!(slots::CopiedSlots{A}, i::Int, j::Int, x::T, seen::IdDict, rtact::Val{active})::Nothing where {A, T, active}
+    given, _, values = slots.given
     # With runtime activity, an inactive value shares its object with the shadow.
     active && is_same_object(given, values, i) && return nothing
-    from = slot_value(slots.from, j, copied[j]::T, is_replaced(slots.copied, slots.copies, j))
-    source = given[i]
-    # The program has put this value there, and its derivative is in a `Ref`.
-    boxed = source isa Base.RefValue{T}
-    replaced = is_replaced(slots.primal, values, i)
-    into = if boxed
-        source[]
-    elseif replaced && !(active && is_same_object(slots.into, slots.primal, i)) && isassigned(slots.into, i) && slots.into[i] isa T
-        # An earlier turn of this method can have put a number there already.
-        with_numbers(source::T, slots.into[i]::T)
+    source, from = given[i], copied_value(slots, j)::T
+    if source isa Base.RefValue{T}
+        slots.from[j] = accumulate_into(source, seen, from, x, rtact)[2]
+        return nothing
+    end
+    inline = Base.allocatedinline(eltype(A))
+    if inline
+        # Reads change a number in a field without a concrete type in its object, so do the same.
+        into = slot_value(slots.into, i, source::T)
+        res = accumulate_into(into, seen, from, x, rtact)
+        move_untyped_numbers!(into, from, x, seen, Val(true))
+        slots.from[j] = with_numbers(from, res[2], true)
+        now = isconcretetype(eltype(A)) && isassigned(slots.into, i) ? slots.into[i] : into
     else
-        slot_value(slots.into, i, source::T, replaced)
+        # Do the same as a read (`boxed_register_zero`), which puts a new value into the slot. That one keeps the objects that
+        # hold no number directly. All the other numbers are new, because others can use the object of the old one.
+        # With runtime activity, the slot can have a constant that the program has put there.
+        constant = active && is_same_object(slots.into, slots.primal, i)
+        into = constant ? source::T : slot_object(slots.into, i, source::T)
+        # The program has replaced the value: only the numbers in the slot can be those of the copied one.
+        is_replaced(slots.primal, values, i) && (into = with_numbers(source::T, into, false))
+        res = accumulate_into(into, seen, from, x, rtact)
+        move_kept_numbers!(into, from, x, seen, rtact)
+        slots.from[j] = res[2]
+        now = isassigned(slots.into, i) ? slots.into[i] : into
+        now isa Base.RefValue{T} && (now = now[])
     end
-    res = accumulate_into(into, seen, from, x, rtact)
-    move_untyped_numbers!(into, from, x, rtact)
-    if boxed
-        source[] = with_numbers(into, res[1])
-    elseif !store_slot!(slots.into, i, into, res[1]) && Enzyme.Compiler.is_nonzero(from)
-        throw(
-            AssertionError(
-                "Reverse cannot add the derivative of a number that was in a dictionary when it was copied with `deepcopy`, " *
-                    "because the function later stored a value of another type in its place. Store it for another key."
-            )
+    # The program can have stored another value there, whose turn in the reverse pass is over. The slot keeps the references
+    # of that value, because the dictionary still has it.
+    now isa T && (slots.into[i] = with_numbers(now, res[1], inline))
+    (now isa T ? loses_number(now, from, inline) : has_nonzero_number(from, inline)) && throw(
+        AssertionError(
+            "Reverse cannot add the derivative of a number that was in a dictionary when it was copied with `deepcopy`, " *
+                "because the function later stored something else than a number of that type in its place. Store it for " *
+                "another key."
         )
-    end
-    store_slot!(slots.from, j, from, res[2])
+    )
     return nothing
 end
 
@@ -416,58 +427,14 @@ is_replaced(table::A, was::A, i::Int) where {A} =
     !Base.allocatedinline(eltype(A)) && isassigned(table, i) && !is_same_object(table, was, i)
 is_replaced(::Nothing, ::Nothing, ::Int) = false
 
-# The derivative of `was`, the value that was in slot `i`. In a table that holds the values themselves, the numbers are in
-# the slot, but the references are those of `was`: the reverse pass does not put them back if the program has stored another
-# value. In a table of references, the reverse pass can have put a new object with all of it into the slot. If the program
-# has `replaced` or removed the object, nothing has changed the derivative.
-function slot_value(table::A, i::Int, was::T, replaced::Bool)::T where {A, T}
+# The derivative of `was`, the value that was in slot `i` of a table that holds the values themselves. The numbers are in the
+# slot, but the references are those of `was`: the reverse pass does not put them back if the program has stored another
+# value.
+function slot_value(table, i::Int, was::T)::T where {T}
     checkbounds(table, i)
-    if Base.allocatedinline(eltype(A))
-        return GC.@preserve table read_numbers(was, Ptr{Cvoid}(pointer(table, i)))
-    end
-    return !replaced && isassigned(table, i) && table[i] isa T ? table[i]::T : was
+    return GC.@preserve table read_numbers(was, Ptr{Cvoid}(pointer(table, i)))
 end
-
-# Put `numbers` into slot `i`. The program can have stored another value there, whose turn in the reverse pass is over. The
-# slot keeps the references of that value, because the dictionary still has it. Only an empty slot gets those of `was`.
-# The result is `false` if a value of another type is there.
-function store_slot!(table::A, i::Int, was::T, numbers::T)::Bool where {A, T}
-    E = eltype(A)
-    if Base.allocatedinline(E)
-        if !isconcretetype(E) || !isassigned(table, i)
-            table[i] = was
-        elseif !is_same_layout(table[i], numbers)
-            return false
-        end
-        GC.@preserve table store_numbers!(Ptr{Cvoid}(pointer(table, i)), numbers)
-        return true
-    end
-    now = isassigned(table, i) ? table[i] : was
-    now isa Base.RefValue{T} && (now = now[])
-    now isa T && is_same_layout(now, numbers) || return false
-    table[i] = with_numbers(now, numbers)
-    return true
-end
-
-# Whether the fields of two values that can hold numbers or something else have the same types.
-function is_same_layout(a::T, b::T)::Bool where {T}
-    for i in 1:fieldcount(T)
-        F = fieldtype(T, i)
-        (Base.allocatedinline(F) && isdefined(a, i) && isdefined(b, i)) || continue
-        x, y = getfield(a, i), getfield(b, i)
-        typeof(x) === typeof(y) && is_same_layout(x, y) || return false
-    end
-    return true
-end
-
-# `x` with the numbers that are in `numbers`, but with its own references.
-function with_numbers(x::T, numbers::T)::T where {T}
-    is_same_layout(x, numbers) || return x
-    isbitstype(T) && return numbers
-    object = Any[numbers]
-    return GC.@preserve object read_numbers(x, object_address(object, 1))
-end
-# The same for the memory of a value of the type `T`. All of it is zero if the program has removed the value.
+# `x` with the numbers in the memory of a value of its type. All of it is zero if the program has removed the value.
 function read_numbers(x::T, memory::Ptr{Cvoid})::T where {T}
     Enzyme.Compiler.guaranteed_const(T) && return x
     isbitstype(T) && fieldcount(T) == 0 && return unsafe_load(Ptr{T}(memory))
@@ -478,6 +445,82 @@ function read_numbers(x::T, memory::Ptr{Cvoid})::T where {T}
         push!(fields, Base.allocatedinline(fieldtype(T, i)) ? read_numbers(field, memory + fieldoffset(T, i)) : field)
     end
     return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))::T
+end
+
+# The derivative of the copy that was in slot `j`.
+function copied_value(slots::CopiedSlots{A}, j::Int) where {A}
+    was = slots.given[2][j]
+    Base.allocatedinline(eltype(A)) && return slot_value(slots.from, j, was)
+    # What the reverse pass has put into the slot belongs to another value.
+    return is_replaced(slots.copied, slots.copies, j) ? was : slot_object(slots.from, j, was)
+end
+
+# What is in slot `i` of a table of references, or `was`. A slot can have a `Ref` for a value that the program has put there.
+function slot_object(table, i::Int, was::T)::T where {T}
+    return isassigned(table, i) && table[i] isa T ? table[i]::T : was
+end
+
+# Whether `field`, from a field of the type `F`, is immutable and has numbers that change with the value: if `inline`, those in
+# the value itself, otherwise also those that a read gives a new object (`boxed_register_zero`).
+function is_number_field(@nospecialize(F), @nospecialize(field), inline::Bool)::Bool
+    (ismutable(field) || Enzyme.Compiler.guaranteed_const(Core.Typeof(field))) && return false
+    return Base.allocatedinline(F) || !(inline || is_kept(field))
+end
+# Whether a read keeps the objects of the numbers in fields of `x`, because no field is a number.
+is_kept(@nospecialize(x))::Bool = Enzyme.Compiler.guaranteed_nonactive(Core.Typeof(x))
+# Move the numbers in the objects that `with_numbers(x, numbers, false)` keeps.
+function move_kept_numbers!(into::T, from::T, primal::T, seen::IdDict, rtact::Val)::Nothing where {T}
+    for i in 1:fieldcount(T)
+        isdefined(primal, i) || break
+        x = getfield(primal, i)
+        (isbits(x) || ismutable(x) || getfield(into, i) isa Base.RefValue) && continue
+        if is_kept(x)
+            move_object_numbers!(into, from, primal, i, x, seen, rtact)
+        else
+            move_kept_numbers!(getfield(into, i), getfield(from, i), x, seen, rtact)
+        end
+    end
+    return nothing
+end
+
+# Whether a number in `x` is not zero.
+function has_nonzero_number(x::T, inline::Bool)::Bool where {T}
+    x isa AbstractFloat && return !iszero(x)
+    for i in 1:fieldcount(T)
+        isdefined(x, i) || continue
+        field = getfield(x, i)
+        is_number_field(fieldtype(T, i), field, inline) && has_nonzero_number(field, inline || is_kept(field)) && return true
+    end
+    return false
+end
+
+# `x` with the numbers that are in `numbers`, but with its own mutable objects. A field can have a number in only one of them.
+function with_numbers(x::T, numbers::T, inline::Bool)::T where {T}
+    Enzyme.Compiler.guaranteed_const(T) && return x
+    isbitstype(T) && fieldcount(T) == 0 && return numbers
+    fields = Any[]
+    for i in 1:fieldcount(T)
+        isdefined(x, i) || break
+        field = getfield(x, i)
+        number = isdefined(numbers, i) ? getfield(numbers, i) : field
+        field isa Base.RefValue{typeof(number)} && !inline && (field = field[])
+        same = typeof(field) === typeof(number) && is_number_field(fieldtype(T, i), field, inline)
+        push!(fields, same ? with_numbers(field, number, inline || is_kept(field)) : field)
+    end
+    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, fields, length(fields))::T
+end
+# Whether `with_numbers(x, numbers, inline)` leaves out a number that is not zero.
+function loses_number(x::T, numbers::T, inline::Bool)::Bool where {T}
+    for i in 1:fieldcount(T)
+        isdefined(numbers, i) || break
+        F, number = fieldtype(T, i), getfield(numbers, i)
+        is_number_field(F, number, inline) || continue
+        field = isdefined(x, i) ? getfield(x, i) : nothing
+        field isa Base.RefValue{typeof(number)} && (field = field[])
+        same, only = typeof(field) === typeof(number), inline || is_kept(number)
+        (same ? loses_number(field, number, only) : has_nonzero_number(number, only)) && return true
+    end
+    return false
 end
 
 function add_values!(objects::CopiedObjects, seen::IdDict, rtact::Val{active})::Nothing where {active}
@@ -501,7 +544,7 @@ end
 @inline check_unmatched(::Nothing)::Nothing = nothing
 function check_unmatched(slots::CopiedSlots)::Nothing
     for j in slots.unmatched
-        check_moved(slot_value(slots.from, j, slots.given[2][j], is_replaced(slots.copied, slots.copies, j)))
+        check_moved(copied_value(slots, j))
     end
     return nothing
 end
@@ -527,14 +570,25 @@ end
 function add_object!(into::T, from::T, primal::T, object::Ptr{Cvoid}, copied::Ptr{Cvoid}, seen::IdDict, rtact::Val)::Nothing where {T}
     res = accumulate_into(into, seen, from, primal, rtact)
     ismutabletype(T) && return nothing
-    isbitstype(T) || move_untyped_numbers!(into, from, primal, rtact)
+    isbitstype(T) || move_untyped_numbers!(into, from, primal, seen, rtact)
     store_numbers!(object, res[1])
     store_numbers!(copied, res[2])
     return nothing
 end
 function add_object!(into::Base.RefValue{T}, from::T, primal::T, ::Ptr{Cvoid}, copied::Ptr{Cvoid}, seen::IdDict, rtact::Val)::Nothing where {T}
-    into[], cleared = accumulate_into(into[], seen, from, primal, rtact)
-    store_numbers!(copied, cleared)
+    store_numbers!(copied, accumulate_into(into, seen, from, primal, rtact)[2])
+    return nothing
+end
+# Clear the numbers of the value `x`, whose memory is `object`, but nothing behind a reference.
+function clear_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
+    if T <: AbstractFloat
+        unsafe_store!(Ptr{T}(object), zero(T))
+        return nothing
+    end
+    for i in 1:fieldcount(T)
+        Base.allocatedinline(fieldtype(T, i)) && isdefined(x, i) || continue
+        clear_numbers!(object + fieldoffset(T, i), getfield(x, i))
+    end
     return nothing
 end
 function store_numbers!(object::Ptr{Cvoid}, x::T)::Nothing where {T}
@@ -634,6 +688,25 @@ end
     return seen[into]
 end
 
+# The shadow of a number, or of an immutable value with one, that the program has stored in a place without a concrete type
+# is a `Ref` of its type. Other shadows of the program can use the objects of numbers in fields of the value, so change
+# those in place.
+function accumulate_into(
+        into::Base.RefValue{RT},
+        seen::IdDict,
+        from::RT,
+        primal::RT,
+        rtact::Val,
+    )::Tuple{Base.RefValue{RT}, RT} where {RT}
+    # Three objects of the program, such as a `Ref{Any}`, also fit this method.
+    isconcretetype(RT) || return accumulate_fields(into, seen, from, primal, rtact)
+    old = into[]
+    res = accumulate_into(old, seen, from, primal, rtact)
+    move_untyped_numbers!(old, from, primal, seen, Val(true))
+    into[] = with_numbers(old, res[1], true)
+    return (into, with_numbers(from, res[2], true))
+end
+
 # The derivatives of the values of a dictionary are moved by `add_copied_values!`.
 @inline function accumulate_into(
         into::RT,
@@ -674,7 +747,9 @@ end
     return (new_into, new_from)
 end
 
-@inline function accumulate_into(into::RT, seen::IdDict, from::RT, primal::RT, ::Val{rtact})::Tuple{RT, RT} where {RT, rtact}
+@inline accumulate_into(into::RT, seen::IdDict, from::RT, primal::RT, rtact::Val) where {RT} =
+    accumulate_fields(into, seen, from, primal, rtact)
+@inline function accumulate_fields(into::RT, seen::IdDict, from::RT, primal::RT, ::Val{rtact})::Tuple{RT, RT} where {RT, rtact}
     if Enzyme.Compiler.guaranteed_const(RT)
         return (into, from)
     end
@@ -739,43 +814,63 @@ end
 end
 
 
-# Add the derivative `from` of a deep copy to the shadow `into` of the copied value
-# `primal`, and clear it.
-@inline function accumulate_copy!(into::RT, from::RT, primal::RT, rtact::Val) where {RT}
-    accumulate_into(into, IdDict(), from, primal, rtact)
-    ismutabletype(RT) || move_untyped_numbers!(into, from, primal, rtact)
+# Add the derivative `from` of a deep copy to the shadow `into` of the copied value `primal`, and clear it. For a boxed value
+# that holds differentiable numbers directly, both shadows are a `Ref` of its type (see `deepcopy_shadow`).
+@inline function accumulate_copy!(into, from, primal::RT, rtact::Val{active}) where {RT, active}
+    seen = IdDict()
+    if from isa Base.RefValue{RT}
+        if active && !(into isa Base.RefValue{RT})
+            # With runtime activity, a shadow that is its primal marks an inactive argument: it has no shadow box, and the
+            # derivative of the copy goes nowhere.
+            @assert into === primal
+            return nothing
+        end
+        from[] = accumulate_into(into::Base.RefValue{RT}, seen, from[], primal, rtact)[2]
+        return nothing
+    end
+    accumulate_into(into::RT, seen, from::RT, primal, rtact)
+    ismutabletype(RT) || move_untyped_numbers!(into, from, primal, seen, rtact)
     return nothing
 end
 
 # Add the numbers in fields without a concrete type of the immutable shadow `from` to those of `into`,
 # and clear them. Such a field cannot take another object, so change the number in its object, as the
 # derivative of a read does. Two fields can share an object, so take one number after the other. An
-# inactive value shares its objects with the primal, which must keep its numbers.
-function move_untyped_numbers!(into::RT, from::RT, primal::RT, ::Val{rtact}) where {RT, rtact}
+# inactive value shares its objects with the primal, which must keep its numbers. `seen` has the mutable objects that
+# `accumulate_into` has moved for these values already.
+function move_untyped_numbers!(into::RT, from::RT, primal::RT, seen::IdDict, ::Val{rtact}) where {RT, rtact}
     (isbitstype(RT) || Compiler.guaranteed_const(RT)) && return nothing
     for i in 1:fieldcount(RT)
         isdefined(into, i) || break
         x = getfield(primal, i)
         if ismutable(x) || Compiler.guaranteed_const(Core.Typeof(x))
             continue
+        elseif !isbits(x) && getfield(into, i) isa Base.RefValue{typeof(x)}
+            # `accumulate_into` has added these, so only clear them.
+            GC.@preserve from clear_numbers!(untyped_number(from, i), getfield(from, i))
         elseif !isbits(x)
-            move_untyped_numbers!(getfield(into, i), getfield(from, i), x, Val(rtact))
-            # The numbers of a value with an object of its own.
-            (Base.allocatedinline(fieldtype(RT, i)) || !Compiler.has_own_number(typeof(x))) ||
-                move_own_numbers!(getfield(into, i), getfield(from, i), x, into, from, primal, i, Val(rtact))
+            move_object_numbers!(into, from, primal, i, x, seen, Val(rtact))
         elseif Compiler.make_zero_boxes(fieldtype(RT, i))
             object = untyped_number(into, i)
-            inactive = rtact && object == untyped_number(primal, i)
+            # `accumulate_into` has added those that have a `Ref`.
+            inactive = rtact && object == untyped_number(primal, i) || getfield(into, i) isa Base.RefValue{typeof(x)}
             GC.@preserve into from move_number!(object, untyped_number(from, i), x, inactive)
         end
     end
     return nothing
 end
-# `into`, `from` and `primal` are the objects in the fields `i` of the other three. Their arrays have been moved already.
-@noinline function move_own_numbers!(into::T, from::T, primal::T, @nospecialize(a), @nospecialize(b), @nospecialize(c), i::Int, rtact::Val{active})::Nothing where {T, active}
+# The same for all numbers of the immutable value `x` in the field `i`, if it has an object of its own.
+function move_object_numbers!(into::RT, from::RT, primal::RT, i::Int, x, seen::IdDict, rtact::Val)::Nothing where {RT}
+    move_untyped_numbers!(getfield(into, i), getfield(from, i), x, seen, rtact)
+    Base.allocatedinline(fieldtype(RT, i)) || !Compiler.has_own_number(typeof(x)) ||
+        move_own_numbers!(getfield(into, i), getfield(from, i), x, seen, into, from, primal, i, rtact)
+    return nothing
+end
+# `into`, `from` and `primal` are the objects in the fields `i` of the other three.
+@noinline function move_own_numbers!(into::T, from::T, primal::T, seen::IdDict, @nospecialize(a), @nospecialize(b), @nospecialize(c), i::Int, rtact::Val{active})::Nothing where {T, active}
     object = untyped_number(a, i)
     active && object == untyped_number(c, i) && return nothing
-    res = accumulate_into(into, IdDict(), from, primal, rtact)
+    res = accumulate_into(into, seen, from, primal, rtact)
     GC.@preserve a b begin
         store_numbers!(object, res[1])
         store_numbers!(untyped_number(b, i), res[2])
@@ -788,32 +883,6 @@ end
     res = accumulate_into(unsafe_load(into), IdDict(), unsafe_load(from), primal, Val(false))
     inactive || unsafe_store!(into, res[1])
     unsafe_store!(from, res[2])
-    return nothing
-end
-
-# A boxed value that holds differentiable numbers directly: both shadows are `Ref`
-# boxes of its type (see `deepcopy_shadow`), and the numbers are replaced in the boxes.
-@inline function accumulate_copy!(
-        into::Base.RefValue{RT},
-        from::Base.RefValue{RT},
-        primal::RT,
-        rtact::Val,
-    ) where {RT}
-    res = accumulate_into(into[], IdDict(), from[], primal, rtact)
-    into[] = res[1]
-    from[] = res[2]
-    return nothing
-end
-
-# With runtime activity, a shadow that is its primal marks an inactive argument: it
-# has no shadow box, and the copy's derivative goes nowhere.
-@inline function accumulate_copy!(
-        into::RT,
-        from::Base.RefValue{RT},
-        primal::RT,
-        rtact::Val{true},
-    ) where {RT}
-    @assert into === primal
     return nothing
 end
 
@@ -830,7 +899,7 @@ end
         primal::RT,
         rtact::Val,
     ) where {RT}
-    into[] = accumulate_into(into[], IdDict(), from, primal, rtact)[1]
+    accumulate_into(into, IdDict(), from, primal, rtact)
     return nothing
 end
 

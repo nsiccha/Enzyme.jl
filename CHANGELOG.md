@@ -13,17 +13,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   and to half of those with 150, and also after `delete!` or `sizehint!`. The shadow of an `IdDict` now has the keys of the
   original, so that `dd[k]` finds the derivative also if `k` is an array. `make_zero!` and `remake_zero!` keep the places and
   the keys. Check for `dictionary_shadows` with `Enzyme.has_dogfood_repair`.
-- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and later
-  it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that are
-  arrays, or give a derivative to another key. The derivative belongs to the value that was copied, also if the function
-  later stores another value for its key in either `Dict`. Reverse stops with an error in two cases. One is a value with a
-  derivative for which the copy has another key: a mutable key without its own `==`, an immutable struct without its own `==`
-  that holds such an object or an array, and in an `IdDict` each key that is or holds a mutable object. The other is a number
-  with a derivative that was in `d`, if the function stores a value of another type in its place. A `deepcopy` of an immutable
-  struct also keeps the numbers of an immutable value in a field without a concrete type. Check for `deepcopied_dictionaries`
-  with `Enzyme.has_dogfood_repair`. Not repaired, with or without `deepcopy`: a number that a function reads from a `Dict` for
-  `Any` loses its derivative if the function then stores another value for the key. If it deletes the key after reading a
-  number or an array, Reverse stops with an error.
+- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and
+  later it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that
+  are arrays, or give a derivative to another key. The derivative belongs to the value that was copied, also if the
+  function later stores another value for its key in either `Dict`. Reverse stops with an error in two cases. One is a
+  value with a derivative for which the copy has another key: a mutable key without its own `==`, an immutable struct
+  without its own `==` that holds such an object or an array, and in an `IdDict` each key that is or holds a mutable
+  object. The other is a number with a derivative that was in `d`, alone or in a field of an immutable value that also
+  holds a number directly, if the function stores something else than a number of that type in its place. A `deepcopy` of
+  an immutable struct also keeps the numbers of an immutable value in a field without a concrete type. Check for
+  `deepcopied_dictionaries` with `Enzyme.has_dogfood_repair`. Not repaired, with or without `deepcopy`: a number that a
+  function reads from a `Dict` for `Any` loses its derivative if the function then stores another value for the key. So
+  does a number in a field without a concrete type of an immutable value, if the `Dict` holds such values inline or the
+  value holds no number directly. If it deletes the key after reading a number or an array, Reverse stops with an error.
+- Reverse no longer mixes up or repeats derivatives if a function reads an immutable struct with a number from an array or
+  a `Dict` whose element type is not concrete, such as `Any`, or from a field whose name or index is only known at run
+  time. If the struct also has a number in a field without a concrete type, all reads from arrays and dictionaries used
+  the same object for the first zero of that field, so the derivative of one read was added to the others. In a read by
+  name, such a number was counted twice, and each further call also repeated what was in the shadow already. There was no
+  error in any of these cases. Check for `own_zeros_of_reads` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.10, Reverse no longer crashes Julia after a function waits for a timer, as with `sleep` in a task that it starts.
   Enzyme gives calls in a `try` an exception handler of their own, also in Julia's code for that wait. Leaving the one around
   the call that takes Julia's lock for files and timers released the lock at once, and releasing it again later broke the list

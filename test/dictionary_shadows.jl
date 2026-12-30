@@ -255,6 +255,56 @@ struct Weighted
 end
 of_weighted(d) = (s = deepcopy(d)[:a]::Weighted; 3 * (s.a::Float64) + 5 * s.t)
 both_weighted(d) = (c = deepcopy(d); 7 * ((d[:a]::Weighted).a::Float64) + 3 * ((c[:a]::Weighted).a::Float64) + 2 * (d[:a]::Weighted).t)
+built_weighted(x) = (d = Dict{Symbol, Any}(); d[:a] = Weighted(x, x); s = deepcopy(d)[:a]::Weighted; 3 * (s.a::Float64) + 5 * s.t)
+beside_constant(x) = (d = Dict{Symbol, Any}(); d[:a] = Weighted(1.0, x); s = deepcopy(d)[:a]::Weighted; 3 * (s.a::Float64) * s.t)
+function moved_weighted(d, e)
+    s = e[:a]::Weighted
+    u = s.a::Float64
+    d[:b] = s
+    return 3 * ((deepcopy(d)[:b]::Weighted).a::Float64) + 7 * u
+end
+two_weighted(v) = 3 * ((v[1]::Weighted).a::Float64) + 5 * ((v[2]::Weighted).a::Float64)
+lost_weighted(d, y) = (c = deepcopy(d); d[:a] = y; 3 * ((c[:a]::Weighted).a::Float64))
+same_weighted(d, y) = (c = deepcopy(d); d[:a] = Weighted(y[1], y[1]); 3 * ((c[:a]::Weighted).a::Float64) + 5 * (c[:a]::Weighted).t)
+nested_number(d) = ((d[:a]::Weighted).a::Untyped).a::Float64
+read_then_copy(d) = 7 * nested_number(d) + 5 * nested_number(deepcopy(d))
+copy_then_read(d) = (c = deepcopy(d); 7 * nested_number(d) + 5 * nested_number(c))
+# The copy of the value that was read, and not of its dictionary.
+copy_of_read(d) = (s = d[:a]::Weighted; 7 * (s.a::Float64) + 3 * (deepcopy(s).a::Float64) + 2 * s.t)
+struct WithRef
+    r::Base.RefValue{Any}
+end
+ref_in_value(h) = 3 * (deepcopy(h).r[]::Vector{Float64})[1]
+ref_alone(r) = 3 * (deepcopy(r)[]::Vector{Float64})[1]
+ref_in_dictionary(d) = 3 * ((deepcopy(d)[:a]::Base.RefValue{Any})[]::Vector{Float64})[1]
+ref_to_dictionary(h) = 3 * (deepcopy(h).r[]::Dict{Symbol, Vector{Float64}})[:a][1]
+ref_to_weighted(h) = 3 * ((deepcopy(h).r[]::Weighted).a::Float64)
+# A number beside another type in a field of a value without a number that Enzyme knows of.
+nested_union(d) = 3 * (((deepcopy(d)[:a]::Weighted).a::Settings).tolerance::Float64)
+# A field whose name is only known at run time. Julia finds it without a call if all fields have the same type.
+mutable struct Record
+    n::Float64
+    s::Any
+    k::Int
+end
+struct Beside
+    v::Vector{Float64}
+    t::Float64
+end
+by_name(p, name) = (s = getfield(p, name)::Weighted; 3 * (s.a::Float64) + 5 * s.t)
+by_index(p, i) = (s = getfield(p, i)::Weighted; 3 * (s.a::Float64) + 5 * s.t)
+copy_by_name(p, name) = (s = deepcopy(getfield(p, name)::Weighted); 3 * (s.a::Float64) + 5 * s.t)
+array_by_name(p, name) = (s = getfield(p, name)::Beside; 3 * s.v[1] + 5 * s.t)
+mutable struct Cycle
+    a::Any
+    w::Vector{Float64}
+end
+through_cycle(x) = (m = Cycle(nothing, [x]); m.a = Weighted((x, m), x); c = deepcopy(m); c.w[1]^2 + 3 * (c.a::Weighted).t)
+struct Option
+    n::Union{Nothing, Int}
+    t::Float64
+end
+other_option(d, y) = (c = deepcopy(d); d[:a] = Option(3, y[1]); 3 * c[:a].t)
 other_field(d, y) = (c = deepcopy(d); d[:a] = Settings(nothing, y); 3 * (c[:a].tolerance::Float64))
 read_twice(d) = 7 * (d[:a].a::Float64) + 5 * (deepcopy(d)[:a].a::Float64)
 in_tuple(x) = (
@@ -314,11 +364,95 @@ of_mixed(t) = (c = deepcopy(t); c[1] * c[2][:a][1])
         dd = make_zero(d)
         autodiff(Reverse, Const(f), Active, Duplicated(d, dd))
         @test (dd[:a].a, dd[:a].t) == want && d[:a] == Weighted(2.0, 1.0)
+        # Julia can use one object for every zero that a function returns. Nothing may change the number in it.
+        @test all(x -> Base.invokelatest(make_zero, x) === 0.0, Any[1.0, 2.0])
     end
+    @test autodiff(Reverse, Const(built_weighted), Active, Active(2.0))[1][1] == 8.0
+    @test autodiff(Reverse, Const(beside_constant), Active, Active(2.0))[1][1] == 3.0 && beside_constant(2.0) == 6.0
+    d, e = Dict{Symbol, Any}(), Dict{Symbol, Any}(:a => Weighted(2.0, 1.0))
+    de = make_zero(e)
+    autodiff(Reverse, Const(moved_weighted), Active, Duplicated(d, make_zero(d)), Duplicated(e, de))
+    @test de[:a] == Weighted(10.0, 0.0)
+    # Each read has a shadow of its own, also without a dictionary.
+    v = Any[Weighted(2.0, 1.0), Weighted(4.0, 1.0)]
+    for _ in 1:2
+        dv = make_zero(v)
+        autodiff(Reverse, Const(two_weighted), Active, Duplicated(v, dv))
+        @test dv == [Weighted(3.0, 0.0), Weighted(5.0, 0.0)]
+    end
+    # A value without a number of its own keeps its object, also if a read has it.
+    for f in (read_then_copy, copy_then_read), E in (Weighted, Any)
+        d = Dict{Symbol, E}(:a => Weighted(Untyped(2.0, [1.0]), 1.0))
+        dd = make_zero(d)
+        autodiff(Reverse, Const(f), Active, Duplicated(d, dd))
+        @test nested_number(dd) == 12.0 && nested_number(d) == 2.0
+    end
+    for E in (Weighted, Any)
+        d = Dict{Symbol, E}(:a => Weighted(2.0, 1.0))
+        dd = make_zero(d)
+        autodiff(Reverse, Const(copy_of_read), Active, Duplicated(d, dd))
+        @test dd[:a] == Weighted(10.0, 2.0)
+    end
+    # A `Ref` of the program, and not one that Enzyme uses for the derivative of a number.
+    for mode in (Reverse, set_runtime_activity(Reverse))
+        r = Ref{Any}([2.0])
+        for (f, x) in ((ref_in_value, WithRef(r)), (ref_alone, r), (ref_in_dictionary, Dict(:a => r)), (ref_in_dictionary, Dict{Symbol, Any}(:a => r)))
+            dx = make_zero(x)
+            autodiff(mode, Const(f), Active, Duplicated(x, dx))
+            dr = dx isa WithRef ? dx.r : dx isa Dict ? dx[:a] : dx
+            @test dr[] == [3.0] && r[] == [2.0]
+        end
+    end
+    h = WithRef(Ref{Any}(Dict(:a => [2.0])))
+    dh = make_zero(h)
+    autodiff(Reverse, Const(ref_to_dictionary), Active, Duplicated(h, dh))
+    @test dh.r[][:a] == [3.0]
+    h = WithRef(Ref{Any}(Weighted(2.0, 1.0)))
+    dh = make_zero(h)
+    autodiff(Reverse, Const(ref_to_weighted), Active, Duplicated(h, dh))
+    @test dh.r[] == Weighted(3.0, 0.0)
+    d = Dict{Symbol, Any}(:a => Weighted(Settings(2.0, [1.0]), 1.0))
+    dd = make_zero(d)
+    autodiff(Reverse, Const(nested_union), Active, Duplicated(d, dd))
+    @test dd[:a].a.tolerance == 3.0
+    # The second call adds to the derivative of the first.
+    for (f, key) in ((by_name, :s), (by_index, 2), (copy_by_name, :s))
+        p = Record(1.0, Weighted(2.0, 1.0), 1)
+        dp = make_zero(p)
+        for i in 1:2
+            autodiff(Reverse, Const(f), Active, Duplicated(p, dp), Const(key))
+            @test dp.s == Weighted(3.0 * i, 5.0 * i)
+        end
+    end
+    for (f, x, want) in ((by_name, Weighted(2.0, 1.0), i -> (3.0 * i, 5.0 * i)), (array_by_name, Beside([2.0], 1.0), i -> ([3.0 * i], 5.0 * i)))
+        p = Record(1.0, x, 1)
+        dp, dq = make_zero(p), make_zero(p)
+        for i in 1:2
+            autodiff(Reverse, Const(f), Active, BatchDuplicated(p, (dp, dq)), Const(:s))
+            @test all(d -> (getfield(d.s, 1), d.s.t) == want(i), (dp, dq))
+        end
+    end
+    for E in (Weighted, Any)
+        d = Dict{Symbol, E}(:a => Weighted(2.0, 1.0))
+        dd, de = make_zero(d), make_zero(d)
+        autodiff(Reverse, Const(both_weighted), Active, BatchDuplicated(d, (dd, de)))
+        @test dd[:a] == de[:a] == Weighted(10.0, 2.0)
+    end
+    @test autodiff(Reverse, Const(through_cycle), Active, Active(2.0))[1][1] == 7.0
+    d, y = Dict{Symbol, Any}(:a => Weighted(2.0, 1.0)), [4.0]
+    @test_throws "something else than a number" autodiff(Reverse, Const(lost_weighted), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
+    d, sy = Dict{Symbol, Any}(:a => Weighted(2.0, 1.0)), [0.0]
+    dd = make_zero(d)
+    autodiff(Reverse, Const(same_weighted), Active, Duplicated(d, dd), Duplicated(y, sy))
+    @test dd[:a] == Weighted(3.0, 5.0) && sy == [0.0]
+    d, sy = Dict(:a => Option(nothing, 2.0)), [0.0]
+    dd = make_zero(d)
+    autodiff(Reverse, Const(other_option), Active, Duplicated(d, dd), Duplicated(y, sy))
+    @test dd[:a].t == 3.0 && sy == [0.0]
     d, y = Dict(:a => Settings(2.0, [1.0])), [4.0]
-    @test_throws "value of another type" autodiff(Reverse, Const(other_field), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
+    @test_throws "something else than a number" autodiff(Reverse, Const(other_field), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
     d, y = Dict{Symbol, Any}(:a => 2.0), [4.0]
-    @test_throws "value of another type" autodiff(Reverse, Const(other_type), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
+    @test_throws "something else than a number" autodiff(Reverse, Const(other_type), Active, Duplicated(d, make_zero(d)), Duplicated(y, [0.0]))
     t = Tagged(ones(1, 1), Dict(:a => [3.0]))
     dt = make_zero(t)
     autodiff(Reverse, Const(tagged), Active, Duplicated(t, dt))
