@@ -31,7 +31,8 @@ const NEVER_THROWS = (
 
 # Functions of the runtime that change what Julia 1.10 puts back when it leaves a handler: the locks
 # of the runtime that the thread holds, and whether the collector may run beside it. In a handler of
-# its own, `jl_iolock_begin` would lose the lock that it took. None of them throws.
+# its own, `jl_iolock_begin` would lose the lock that it took. No error of the program comes from
+# them. A handler also puts back whether signals wait, but Julia compiles those calls inline.
 const CHANGES_HANDLER_STATE = (
     "jl_iolock_begin", "jl_iolock_end",
     "jl_gc_safe_enter", "jl_gc_safe_leave", "jl_gc_unsafe_enter", "jl_gc_unsafe_leave",
