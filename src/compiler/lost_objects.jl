@@ -116,6 +116,7 @@ Where `fn` and the functions that it calls may load a reference to another objec
 function loaded_references(fn::LLVM.Function, planner::ReadPlanner)::LoadedReferences
     loaded = LoadedReferences()
     loaded.anywhere = gets_raw_pointer(fn)
+    noted = takes_range_notes(fn.parent)
     seen = Set{LLVM.Function}((fn,))
     todo = LLVM.Function[fn]
     while !isempty(todo)
@@ -130,6 +131,7 @@ function loaded_references(fn::LLVM.Function, planner::ReadPlanner)::LoadedRefer
                 may_load_reference(inst, planner) || continue
                 bytes = Int(LLVM.storage_size(planner.dl, inst.value_type))
                 raw = !is_reference_type(inst.value_type)
+                raw && noted && only_noted_reads(inst) && continue
                 objects = note_loaded_from!(loaded, inst.operands[1], bytes, raw, planner)
                 raw && !are_headers(objects) && note_raw_address!(loaded, inst, planner)
             elseif isa(inst, LLVM.PtrToIntInst)
@@ -158,11 +160,33 @@ function holds_raw_address(@nospecialize(ty::LLVM.LLVMType))::Bool
     return isa(ty, LLVM.PointerType) && !is_reference_type(ty)
 end
 
+# An address used only for the numeric loads checked by the range notes cannot lead
+# to another object. In particular it tells us nothing about an unused array field.
+function only_noted_reads(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}())::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        if isa(user, LLVM.LoadInst)
+            haskey(user.metadata, NOTED_RAW_READ) || return false
+        elseif isa(user, LLVM.CallInst)
+            called_function_name(user) in (NOTE_READ_RANGE, RANGES_MEET) || return false
+        elseif isa(user, LLVM.IntToPtrInst) || isa(user, LLVM.BitCastInst) || isa(user, LLVM.GetElementPtrInst) ||
+                isa(user, LLVM.AddrSpaceCastInst)
+            only_noted_reads(user, seen) || return false
+        elseif !isa(user, LLVM.ICmpInst)
+            return false
+        end
+    end
+    return true
+end
+
 # Whether the caller gives `fn` a raw pointer. It may lead to the numbers of any array.
 function gets_raw_pointer(fn::LLVM.Function)::Bool
     for i in 1:length(fn.parameters)
         T, byref = enzyme_extract_parm_type(fn, i, false)
-        T !== nothing && byref == GPUCompiler.BITS_VALUE && may_hold_raw_pointer(T, -1, -1) && return true
+        T !== nothing && byref == GPUCompiler.BITS_VALUE && may_hold_raw_pointer(T, -1, -1) || continue
+        takes_range_notes(fn.parent) && only_noted_reads(fn.parameters[i]) || return true
     end
     return false
 end

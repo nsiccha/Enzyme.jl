@@ -1,0 +1,2 @@
+summary = "Reverse checks whether a raw pointer without a shadow reads bytes just overwritten through a differentiated array argument"
+tests = ["test/lost_object_plans.jl"]
