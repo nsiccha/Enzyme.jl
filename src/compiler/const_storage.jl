@@ -5990,8 +5990,11 @@ function body_call_use!(
         inners = CalleeUse[]
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
+            # If it gets the header of a copied array (Julia 1.10), the element
+            # block one load away still belongs to the copy.
             in_copy = path.copy > 0
-            from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : BESIDE_ACTIVE) : object_path()
+            own = in_own_block(path) ? path.own - length(path.fields) : BESIDE_ACTIVE
+            from = in_copy ? StoragePath(Int[], 0, false, path.copy, own) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, within)::StorageUse
             ruled && (inner = part_beside_rule(inner, summaries.rules))
             beside = followed_beside!(use, call, call.arguments[i], inner, paths, summaries, fn.parent.datalayout)
@@ -6889,6 +6892,38 @@ end
 # number of elements.
 const REFERENCE_COPIES = ("jl_array_ptr_copy", "jl_genericmemory_copyto")
 
+# On Julia 1.10 the element addresses are integers, so follow the arrays instead.
+# On later versions the addresses themselves point into the elements.
+const COPY_DESTINATION = VERSION < v"1.11-" ? 1 : 2
+const COPY_SOURCE = COPY_DESTINATION + 2
+
+function copy_elements(path::StoragePath)::StoragePath
+    @static if VERSION < v"1.11-"
+        return path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), ANY_OFFSET, false)
+    else
+        return path
+    end
+end
+
+# A read through a copied reference can lose a derivative just as for a single
+# pointer store. Check ownership before following the references: replacing the
+# slots in a fresh copy leaves the original array alone.
+function reference_copy_store(path::StoragePath)::StoragePath
+    return in_own_block(path) ? whole_block(path) : below(path)
+end
+
+# A byte copy through a Ptr{T} into the elements of an array with boxed T
+# replaces references. A copy of inline data (e.g. a pair of numbers beside
+# a reference in a struct) need not change any reference in the same block.
+function byte_copy_store(path::StoragePath, @nospecialize(ptr::LLVM.Value))::StoragePath
+    base, _ = get_base_and_offset(ptr)
+    legal, T, byref = abs_typeof(base, enzyme_context())
+    if legal && byref == GPUCompiler.BITS_VALUE && T <: Ptr && isconcretetype(T) && !allocatedinline(eltype(T))
+        return reference_copy_store(path)
+    end
+    return whole_block(path)
+end
+
 # Where an array (Julia 1.10) or a `Memory` keeps the pointer to its elements.
 const ELEMENT_POINTER_OFFSET = VERSION < v"1.11-" ? 0 : sizeof(Int)
 
@@ -6940,13 +6975,12 @@ function runtime_copy_use!(
     end
     nm in REFERENCE_COPIES || return false
     @static if VERSION < v"1.11-"
-        # The addresses are integers, so the walk starts from the arrays.
         (cur == args[3] && cur != args[1]) || return false
-        path = path.deep ? path : StoragePath(path, add_field(path.fields, path.offset), ANY_OFFSET, false)
     else
         # The memory of the source only keeps the elements alive.
         cur == args[4] || return cur == args[3] && cur != args[1]
     end
+    path = copy_elements(path)
     record_access!(use.reads, whole_block(path), call)
     record_access!(use.loads, whole_block(path), call)
     copied = copied_block(summaries, call, path)
@@ -6987,7 +7021,7 @@ function call_storage_use!(
     if startswith(nm, "llvm.memcpy.") || startswith(nm, "llvm.memmove.")
         if user.operands[1] == cur && !copies_no_derivative(user) && !(gutils === nothing && asks_for_origins(summaries)) &&
                 may_be_active(gutils, user.operands[2], summaries)
-            record_access!(use.stores, whole_block(path), user)
+            record_access!(use.stores, byte_copy_store(path, cur), user)
         end
         if user.operands[2] == cur
             if direct && copies_integers(user, dead, Set{LLVM.Value}())
@@ -7001,11 +7035,6 @@ function call_storage_use!(
             end
         end
         return nothing
-    end
-    # Julia 1.11 and later copy the elements of an array with references or raw pointers in the runtime.
-    if public_runtime_name(nm) == "jl_genericmemory_copyto" && user.arguments[2] == cur &&
-            !(gutils === nothing && asks_for_origins(summaries)) && may_be_active(gutils, user.arguments[4], summaries)
-        record_access!(use.stores, whole_block(path), user)
     end
     # A `memset` stores constant bytes, which carry no derivative.
     (startswith(nm, "llvm.memset.") || is_storage_neutral_call(nm)) && return nothing
@@ -7023,11 +7052,18 @@ function call_storage_use!(
         end
         summaries.met_header[] = true
     end
-    if gutils !== nothing && asks_for_origins(summaries) && public_runtime_name(nm) in REFERENCE_COPIES &&
-            (cur == user.arguments[1] || cur == user.arguments[2]) &&
-            may_be_active(gutils, user.arguments[3], summaries)
-        # References to arrays that may hold active data go into the object.
-        record_access!(use.stores, whole_block(path), user)
+    if public_runtime_name(nm) in REFERENCE_COPIES && (cur == user.arguments[1] || cur == user.arguments[2])
+        args = user.arguments
+        if cur == args[COPY_DESTINATION] && !(gutils === nothing && asks_for_origins(summaries)) &&
+                may_be_active(gutils, args[COPY_SOURCE], summaries)
+            record_access!(use.stores, reference_copy_store(copy_elements(path)), user)
+        end
+        if gutils !== nothing && asks_for_origins(summaries) && may_be_active(gutils, args[3], summaries)
+            # References to arrays that may hold active data go into the object.
+            record_access!(use.stores, whole_block(path), user)
+        end
+        # A second copy into the same destination does not read the previous references.
+        (cur == args[3] || cur == args[4]) || return nothing
     end
     if is_wrapped_by(user, cur)
         reach!(paths, todo, user, wrapping_array(summaries, user, path))

@@ -1,0 +1,2 @@
+summary = "Reverse gives the right gradient, instead of a segmentation fault or an IllegalTypeAnalysisException, if a function reads the addresses of mutable objects out of an array of them with unsafe_load and the type of the objects starts with a floating-point number"
+tests = ["test/boxed_slot_copies.jl"]
