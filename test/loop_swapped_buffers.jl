@@ -80,11 +80,13 @@ end
         b[i] -= 1.0e-6
         (f(a, n) - f(b, n)) / 2.0e-6
     end
+    # With bounds checks, Reverse asks for runtime activity on Julia 1.12 if a loop swaps two references.
+    mode = f === lsb_references ? set_runtime_activity(Reverse) : Reverse
     d = zeros(2)
-    autodiff(Reverse, f, Active, Duplicated(x, d), Const(n))
+    autodiff(mode, f, Active, Duplicated(x, d), Const(n))
     @test d ≈ want rtol = 1.0e-6
     d, e = zeros(2), zeros(2)
-    autodiff(Reverse, f, Active, BatchDuplicated(x, (d, e)), Const(n))
+    autodiff(mode, f, Active, BatchDuplicated(x, (d, e)), Const(n))
     @test d == e
     @test d ≈ want rtol = 1.0e-6
 end
