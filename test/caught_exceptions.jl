@@ -367,6 +367,19 @@ function read_array(x)
     end
 end
 
+@noinline read_at(w, i) = w[i]
+
+function read_after_write(x)
+    w = [3.0, 4.0]
+    try
+        read_at(w, 5)
+    catch err
+        w[2] = x
+        return ((err::BoundsError).a::Vector{Float64})[2] * x
+    end
+    return 0.0
+end
+
 function read_code(x)
     try
         throw(Refusal(x * x, 2, "stop"))
@@ -392,6 +405,8 @@ end
     @test_throws err autodiff(Forward, read_number, Duplicated(3.0, 1.0), Const(5))
     @test_throws err autodiff(Reverse, read_array, Active, Active(3.0))
     @test_throws err autodiff(Forward, read_array, Duplicated(3.0, 1.0))
+    @test_throws err autodiff(Reverse, read_after_write, Active, Active(3.0))
+    @test_throws err autodiff(Forward, read_after_write, Duplicated(3.0, 1.0))
     @test autodiff(Reverse, read_number, Active, Active(3.0), Const(1))[1][1] == 6.0
     @test autodiff(Forward, read_number, Duplicated(3.0, 1.0), Const(1))[1] == 6.0
     @test autodiff(Reverse, read_code, Active, Active(3.0))[1][1] == 2.0

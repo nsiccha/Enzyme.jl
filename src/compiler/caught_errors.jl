@@ -322,12 +322,56 @@ end
 
 raise_caught_read()::Union{} = throw(EnzymeExceptionPayloadError())
 
+# A BoundsError can name an array built from literals. Look for such an
+# array passed to a call in the try. At the load we still have to check
+# that the exception really holds this array.
+function constant_error_array(read::LLVM.CallInst)::Union{Nothing, LLVM.CallInst}
+    public_runtime_name(called_function_name(read)) == "jl_current_exception" || return nothing
+    f = read.parent.parent
+    entries = handler_entries(f.parent)
+    length(entries) == 1 || return nothing
+    region = try_region(only(entries))
+    region !== nothing && region.handler == read.parent || return nothing
+    for inst in region.body.instructions
+        isa(inst, LLVM.CallInst) || continue
+        popped_handlers(inst) > 0 && break
+        may_throw(inst) || continue
+        for arg in inst.arguments
+            isa(arg, LLVM.CallInst) && arg.value_type == object_type() && is_made_memory(arg) || continue
+            arg.parent == first(f.blocks) || continue
+            return filled_with_literals(arg) ? arg : nothing
+        end
+    end
+    return nothing
+end
+
+# As in made_of_constants, but before libEnzyme can tell us the activity of
+# a source. A store in the catch through another name for the array matters
+# too, so follow all its uses.
+function filled_with_literals(obj::LLVM.CallInst)::Bool
+    walk = ConstantMemory(LLVM.Value[], Set{LLVM.Value}(), LLVM.Value[obj], Set{LLVM.Value}((obj,)), true, false, false)
+    while !isempty(walk.memory) || !isempty(walk.sources)
+        length(walk.met) + length(walk.reached) <= MAX_CONSTANT_SOURCES || return false
+        if !isempty(walk.memory)
+            gets_known_uses!(walk, pop!(walk.memory)) || return false
+        else
+            value = pop!(walk.sources)
+            isa(value, LLVM.Constant) && !holds_pointer(value.value_type) && continue
+            base = pointed_memory(value)
+            is_made_memory(base) || return false
+            add_memory!(walk, base)
+        end
+    end
+    return !(walk.copied && walk.elements_hold)
+end
+
 # jl_current_exception has no shadow. Follow field and element addresses
 # to the load of the number, which may be after the end of the catch. A
 # call taking the object could return a copy or unrelated data. Only the
 # address intrinsics are known to return the same storage.
 function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Function})::Nothing
     isempty(reads) && return nothing
+    array = length(reads) == 1 ? constant_error_array(only(reads)) : nothing
     seen = Set{LLVM.Value}()
     @dispose builder = LLVM.IRBuilder() begin
         while !isempty(reads)
@@ -339,7 +383,10 @@ function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Functi
                 if isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst)
                     if is_float_data(user.value_type) || moves_number(user)
                         position!(builder, LLVM.before(user))
-                        call_lost_update_check!(builder, raise_caught_read, LLVM.ConstantInt(LLVM.Int1Type(), 1))
+                        object = array === nothing ? nothing : pointed_object(ptr)
+                        lost = object === nothing ? LLVM.ConstantInt(LLVM.Int1Type(), 1) :
+                            icmp!(builder, LLVM.IntPredicate.NE, object, array)
+                        call_lost_update_check!(builder, raise_caught_read, lost)
                         push!(checked, user.parent.parent)
                     elseif isa(user.value_type, LLVM.PointerType) || isa(user.value_type, LLVM.IntegerType)
                         # Julia can load the bits of a number as an integer.

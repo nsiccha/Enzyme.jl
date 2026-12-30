@@ -13,10 +13,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   (`saved_try_references`).
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
-- Forward and Reverse raise `EnzymeExceptionPayloadError` on direct floating-point reads
-  from a caught exception or an array it carries. Those reads used to give a silent zero
-  derivative. Indirect reads through other calls can still lose the derivative
-  (`caught_exception_reads`).
+- Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
+  active numbers from a caught exception or an array it carries. Those reads used to
+  give a silent zero derivative. Indirect reads through other calls can still lose the
+  derivative (`caught_exception_reads`).
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
