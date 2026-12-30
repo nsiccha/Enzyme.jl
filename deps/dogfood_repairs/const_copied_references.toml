@@ -1,0 +1,2 @@
+summary = "Reverse raises when copyto! copies references to differentiated arrays or mutable objects into a Const array and the function reads their numbers through it"
+tests = ["test/const_copied_references.jl"]
