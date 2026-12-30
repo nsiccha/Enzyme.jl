@@ -1880,7 +1880,7 @@ function storage_use(
                 isa(user, LLVM.Instruction) || continue
                 bb = user.parent
                 (bb.parent == fn && !(bb in dead)) || continue
-                if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) ||
+                if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.IntToPtrInst) ||
                         isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) || isa(user, LLVM.FreezeInst)
                     reach!(paths, todo, user, path)
                 elseif isa(user, LLVM.GetElementPtrInst)
@@ -1993,6 +1993,12 @@ function storage_use(
                 elseif isa(user, LLVM.ICmpInst)
                     # Comparing the pointer reads nothing.
                 elseif isa(user, LLVM.PtrToIntInst)
+                    # Julia 1.10 passes a Ptr as an integer. The callee casts its argument
+                    # back to a pointer, so its loads and stores still use this same path.
+                    if only_passed_to_bodies(user)
+                        reach!(paths, todo, user, path)
+                        continue
+                    end
                     # An address that only gives a byte offset or a comparison (Julia
                     # 1.12's bounds check of a `MemoryRef`) reads nothing.
                     address_walk === nothing && !isempty(dead) && (address_walk = MixedSiteWalk(fn.parent))
@@ -6452,7 +6458,7 @@ function apply_callee_use!(
     for (rel, _) in inner.loads
         record_access!(use.loads, place_in_caller(summaries, call, base, rel, passed, beside), call)
     end
-    if inner.returned !== nothing && isa(call.value_type, LLVM.PointerType)
+    if inner.returned !== nothing && (isa(call.value_type, LLVM.PointerType) || isa(call.value_type, LLVM.IntegerType))
         reach!(paths, todo, call, place_in_caller(summaries, call, base, inner.returned, passed, beside))
     end
     changed = false
@@ -6681,6 +6687,25 @@ function wrapping_array(summaries::StorageSummaries, call::LLVM.CallInst, path::
     # The first element of the array may not be that of the block.
     path.offset == 0 || return StoragePath(header, ANY_OFFSET, true, copy, 0)
     return StoragePath(header, last(path.fields), false, copy, length(header))
+end
+
+# Whether the unchanged address goes only to calls that body_call_use! can follow, besides comparisons.
+function only_passed_to_bodies(val::LLVM.PtrToIntInst)::Bool
+    LLVM.width(val.value_type) == 8 * sizeof(Int) || return false
+    passed = false
+    for u in val.uses
+        call = u.user
+        isa(call, LLVM.ICmpInst) && continue
+        isa(call, LLVM.CallInst) || return false
+        called = call.called_operand
+        isa(called, LLVM.Function) && !isempty(called.blocks) || return false
+        for (i, op) in enumerate(call.arguments)
+            op == val || continue
+            i <= length(called.parameters) || return false
+            passed = true
+        end
+    end
+    return passed
 end
 
 # Whether the address `val` of data at `path` is only used to put arrays around it, besides comparisons.
@@ -7902,7 +7927,10 @@ function mark_constant_storage!(
     for walk in (by_value, summaries), ((fn, direct, held), use) in walk.known
         (only_read_later || !may_misuse(use) || !isempty(held) || length(direct) != 1) && continue
         (fn == primalf || haskey(fn.function_attributes, "enzyme_math")) && continue
-        marked[fn.parameters[direct[1][1]]] = walk.copies_only
+        # An integer address has no pointer for first_pointer!. The caller checks
+        # the object it came from, including any misuse inside the callee.
+        p = fn.parameters[direct[1][1]]
+        holds_pointer(p.value_type) && (marked[p] = walk.copies_only)
     end
     copy_late_callees!(late, marked, primalf)
     check, fty = constant_storage_check!(mod)

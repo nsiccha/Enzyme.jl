@@ -1,0 +1,2 @@
+summary = "Reverse detects differentiated numbers written through a pointer into a Const work array by a called function on Julia 1.10 and read back by the caller"
+tests = ["test/const_pointer_writes.jl"]
