@@ -2404,7 +2404,11 @@ end
         pushfirst!(args, LLVM.ConstantInt(world))
         fwd_RT = Union{}
     else
-        fwd_RT = primal_return_type_world(Forward, world, fmi)
+        fwd_RT = if enzyme_context().kernel === nothing
+            primal_return_type_world(Forward, world, fmi)
+        else
+            added_function_return_type(API.DEM_ForwardMode, fmi)
+        end
     end
 
     fmi = fmi::Core.MethodInstance
@@ -2993,18 +2997,13 @@ function enzyme_custom_common_rev(
     mode = get_mode(gutils)
 
     @assert ami !== nothing
-    target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
-    interp = GPUCompiler.get_interpreter(
-        CompilerJob(ami, CompilerConfig(target, params; kernel = false), world),
-    )
     mod = orig.parent.parent.parent
 
     # The tape type comes from the augmented primal's return type. Take it
     # from the inference that produces the code `invoke_codegen!` calls.
     aug_RT = native_return_type(mod, ami, world)
     if aug_RT === nothing
-        aug_RT = return_type(interp, ami)
+        aug_RT = added_function_return_type(mode, ami)
     end
     aug_RT = aug_RT::Type
     if kwtup !== nothing && kwtup <: Duplicated
@@ -3110,7 +3109,7 @@ function enzyme_custom_common_rev(
         else
             rev_RT = native_return_type(mod, rmi, world)
             if rev_RT === nothing
-                rev_RT = return_type(interp, rmi)
+                rev_RT = added_function_return_type(mode, rmi)
             end
         end
 

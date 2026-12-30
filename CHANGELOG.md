@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
+  `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
+  and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a
+  function with `inactive`, **a gradient that such a kernel computes now changes**. If the function was not inlined, or was
+  the differentiated function itself, compilation stopped with an `InvalidIRError` about `julia.get_pgcstack`, because Enzyme
+  compiled the rule for the processor. It now compiles the rule for the device, so a rule can only do there what a kernel can.
+  A rule that calls BLAS, allocates or uses a `Dict` stops the compilation of the kernel with an error, where the code of the
+  function may have compiled before. The rules that Enzyme has itself, as for `hypot`, also apply. A derivative of a derivative
+  inside a kernel still does not compile. Check for `kernel_custom_rules` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the

@@ -159,8 +159,20 @@ if isdefined(GPUCompiler, :llvm_targetinfo)
     GPUCompiler.llvm_targetinfo(target::EnzymeTarget) = GPUCompiler.llvm_targetinfo(target.target)
 end
 GPUCompiler.nest_target(::EnzymeTarget, other::AbstractCompilerTarget) = EnzymeTarget(other)
+# The function that contains the derivative can be compiled for a derivative itself, see
+# `kernel_rule_config`.
+GPUCompiler.nest_target(::EnzymeTarget, other::EnzymeTarget) = other
 GPUCompiler.have_fma(target::EnzymeTarget, T::Type) = GPUCompiler.have_fma(target.target, T)
 GPUCompiler.dwarf_version(target::EnzymeTarget) = GPUCompiler.dwarf_version(target.target)
+GPUCompiler.julia_datalayout(target::EnzymeTarget) = GPUCompiler.julia_datalayout(target.target)
+# Functions of the target that only later versions of GPUCompiler have.
+for name in (:backend_llvm_version, :llvm_library, :optimization_options, :syncscope_memory)
+    isdefined(GPUCompiler, name) || continue
+    @eval GPUCompiler.$name(target::EnzymeTarget) = GPUCompiler.$name(target.target)
+end
+if isdefined(GPUCompiler, :llvm_syncscope)
+    GPUCompiler.llvm_syncscope(target::EnzymeTarget, name::String) = GPUCompiler.llvm_syncscope(target.target, name)
+end
 
 module Runtime end
 
@@ -561,7 +573,16 @@ else
     # rule or not inlining a rev mode rule. Otherwise, all caches can be re-used.
     const GLOBAL_FWD_CACHE = GPUCompiler.CodeCache()
     const GLOBAL_REV_CACHE = GPUCompiler.CodeCache()
+    # Code for a kernel calls the kernel's methods, so each set of method tables has its own cache.
+    const KERNEL_CACHES = Dict{Tuple{Bool, Tuple}, GPUCompiler.CodeCache}()
+    const KERNEL_CACHES_LOCK = ReentrantLock()
     function enzyme_ci_cache(job::CompilerJob{<:Any, <:AbstractEnzymeCompilerParams})
+        target = job.config.target
+        target isa EnzymeTarget && (target = target.target)
+        if !(target isa GPUCompiler.NativeCompilerTarget)
+            key = (job.config.params.mode == API.DEM_ForwardMode, method_tables(GPUCompiler.method_table_view(job)))
+            return @lock KERNEL_CACHES_LOCK get!(GPUCompiler.CodeCache, KERNEL_CACHES, key)
+        end
         return if job.config.params.mode == API.DEM_ForwardMode
             GLOBAL_FWD_CACHE
         else
@@ -589,6 +610,7 @@ end
 
 import ..Enzyme: @safe_debug, @safe_info, @safe_warn, @safe_error
 
+include("compiler/kernel_rules.jl")
 include("compiler/utils.jl")
 
 # Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
@@ -2639,13 +2661,29 @@ function nested_codegen!(
 
     # 3) Use the MI to create the correct augmented fwd/reverse
     # TODO:
-    #  - GPU support
     #  - When OrcV2 only use a MaterializationUnit to avoid mutation of the module here
 
-    target = DefaultCompilerTarget()
-    params = PrimalCompilerParams(mode)
-    job = CompilerJob(funcspec, CompilerConfig(target, params; kernel = false, libraries = true, toplevel = true, optimize = false, cleanup = false, only_entry = false, validate = false, entry_abi = :specfunc), world)
+    # Each job has a type of its own. The one for the host is concrete, so Julia can compile
+    # `emit_nested!` for it, and what that calls, before the first derivative.
+    kernel = enzyme_ctx.kernel
+    decl = if kernel isa KernelContext
+        emit_nested!(mode, mod, funcspec, kernel_function_job(kernel, funcspec, world), alwaysinline, enzyme_ctx)
+    else
+        emit_nested!(mode, mod, funcspec, host_function_job(mode, funcspec, world), alwaysinline, enzyme_ctx)
+    end
+    enzyme_ctx.nested_cache[cache_key] = decl.name
+    return decl
+end
 
+# Compile `funcspec` with `job` into a module of its own, and declare it in `mod`.
+function emit_nested!(
+        mode::API.CDerivativeMode,
+        mod::LLVM.Module,
+        funcspec::Core.MethodInstance,
+        job::CompilerJob,
+        alwaysinline::Bool,
+        enzyme_ctx::EnzymeContext,
+    )
     GPUCompiler.prepare_job!(job)
     otherMod_any, meta = emit_unresolved_llvm(job)
     otherMod = otherMod_any::LLVM.Module
@@ -2691,7 +2729,13 @@ function nested_codegen!(
 
     # Apply first stage of optimization's so that this module is at the same stage as `mod`
     record_literal_objects!(enzyme_ctx, otherMod)
-    optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
+    if enzyme_ctx.kernel === nothing
+        optimize!(otherMod, JIT.get_tm(), enzyme_ctx)
+    else
+        target_machine = GPUCompiler.llvm_machine(job.config.target)
+        target_info = @static isdefined(GPUCompiler, :llvm_targetinfo) ? GPUCompiler.llvm_targetinfo(job.config.target) : nothing
+        optimize!(otherMod, target_machine, enzyme_ctx, target_info)
+    end
 
     if DumpPostNestedOpt[]
         API.EnzymeDumpModuleRef(otherMod.ref)
@@ -2741,12 +2785,10 @@ function nested_codegen!(
     end
 
     lfn.linkage = LLVM.Linkage.External
-    decl = declare_nested!(mod, lfn)
-    enzyme_ctx.nested_cache[cache_key] = decl.name
-    return decl
+    return declare_nested!(mod, lfn)
 end
 
-# Declare `lfn`, a function that `nested_codegen!` compiled into a module of its own, in `mod`.
+# Declare `lfn`, a function that `emit_nested!` compiled into a module of its own, in `mod`.
 # The declaration is bound to it by name when the modules are linked.
 function declare_nested!(mod::LLVM.Module, lfn::LLVM.Function)::LLVM.Function
     name = LLVM.name(lfn)
@@ -8207,13 +8249,9 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
 
     primal_target = (job.config.target::EnzymeTarget).target
     primal_params = params.params
-    if primal_target isa GPUCompiler.NativeCompilerTarget
-        if !(primal_params isa PrimalCompilerParams)
-            # XXX: This means mode is not propagated and rules are not applied for GPU code.
-            @safe_debug "NativeCompilerTarget without primal compiler params" primal_params
-        end
-    else
-        # XXX: This means mode is not propagated and rules are not applied for GPU code.
+    if primal_target isa GPUCompiler.NativeCompilerTarget && !(primal_params isa PrimalCompilerParams)
+        # XXX: This means mode is not propagated and rules are not applied.
+        @safe_debug "NativeCompilerTarget without primal compiler params" primal_params
     end
     primal_config = CompilerConfig(
         primal_target,
@@ -8229,9 +8267,15 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         entry_abi = :specfunc,
     )
     primal_job = CompilerJob(primal, primal_config, job.world)
-    @safe_debug "Emit LLVM with" primal_job
-    GPUCompiler.prepare_job!(primal_job)
-    mod, meta = emit_unresolved_llvm(primal_job)
+    # The job that keeps the calls with a rule. For the host, the parameters of the job do that.
+    rule_job = primal_job
+    if !(primal_target isa GPUCompiler.NativeCompilerTarget)
+        rule_job = CompilerJob(primal, kernel_rule_config(primal_config, mode), job.world)
+        enzyme_ctx.kernel = KernelContext(rule_job.config, GPUCompiler.get_interpreter(job))
+    end
+    @safe_debug "Emit LLVM with" rule_job
+    GPUCompiler.prepare_job!(rule_job)
+    mod, meta = emit_unresolved_llvm(rule_job)
     # `emit_llvm` is not concretely inferred, so without this assertion every
     # subsequent use of `mod` (e.g. `LLVM.context(mod)`) is a dynamic dispatch
     # through jl_apply_generic, which forces boxing and GC-rooting across it.
@@ -8240,7 +8284,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     make_slots_symbolic!(mod, enzyme_ctx)
     edges = enzyme_ctx.edges
 
-    primal_interp = GPUCompiler.get_interpreter(primal_job)
+    primal_interp = GPUCompiler.get_interpreter(rule_job)
     invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
