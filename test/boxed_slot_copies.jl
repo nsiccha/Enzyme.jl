@@ -134,12 +134,15 @@ if Sys.WORD_SIZE == 64
             for (T, constant) in ((BSCFloatFirst, false), (BSCIntFirst, false), (BSCIntegersFirst, false), (BSCCounts, true))
                 @test in_array(T) == ([(pointer, 0), (pointer, 8)], constant)
             end
-            # `unsafe_load` of a `Ptr` to a mutable type from elsewhere reads the fields of an object.
+            # A `Ptr` to a mutable type from elsewhere can point to the fields of an object, which `unsafe_load` reads and
+            # which have these types, or to two references, which `unsafe_copyto!` copies. Those can lead to a derivative
+            # where the fields hold none, so it is only known of a type without any.
             bytes = LLVM.PointerType(LLVM.Int8Type())
             behind(T) = bsc_copied_bytes((_, ptr) -> ptr, Ptr{T}, bytes, Enzyme.Compiler.GPUCompiler.BITS_VALUE)
-            @test behind(BSCFloatFirst) == ([(double, 0), (integer, 8)], false)
-            @test behind(BSCIntFirst) == ([(integer, 0), (double, 8)], false)
-            @test behind(BSCIntegersFirst) == ([(integer, 0), (integer, 8)], true)
+            @test behind(BSCFloatFirst) == ([(double, 0), (integer, 8)], nothing)
+            @test behind(BSCIntFirst) == ([(integer, 0), (double, 8)], nothing)
+            @test behind(BSCIntegersFirst) == ([(integer, 0), (integer, 8)], nothing)
+            @test behind(BSCCounts) == ([(integer, 0), (integer, 8)], true)
         end
     end
 end

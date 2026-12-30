@@ -1,0 +1,2 @@
+summary = "Enzyme gives the right derivative, instead of an internal error or an IllegalTypeAnalysisException, if a function reads or writes the fields of a mutable object through a pointer with unsafe_load or unsafe_store!"
+tests = ["test/pointer_to_objects.jl"]

@@ -7,6 +7,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
+  `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
+  from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an
+  `IllegalTypeAnalysisException`, for example if the function passed the object on to one that is not inlined. Enzyme took the
+  memory behind every such pointer for the storage of an array of mutable objects, which holds references to them. It now
+  decides this for each read, and gives no type to one that can be either. On Julia 1.10, it also differentiates a function
+  that is not inlined and reads such a reference as a `Ptr{Cvoid}`. Reverse also silently lost a gradient if
+  `unsafe_copyto!(p, q, 1)` copied a reference to a mutable object into a `Const` array. It now raises an
+  `EnzymeRuntimeActivityError`, except on Julia 1.10 if a function that is not inlined does the copy. Check for
+  `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
   `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
   and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a
