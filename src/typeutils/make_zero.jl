@@ -477,20 +477,30 @@ end
     return newa
 end
 
+# IdDict stores even concretely typed values in boxed slots. Each numeric
+# shadow needs its own box for Reverse to accumulate into.
+@inline dict_value_storage(d::Dict) = valtype(d)
+@inline dict_value_storage(::IdDict) = Any
+
 @inline function EnzymeCore.make_zero(
         ::Type{RT},
         seen::IdDict,
         prev::RT,
         ::Val{copy_if_inactive} = Val(false),
-    )::RT where {copy_if_inactive, RT <: Dict}
+    )::RT where {copy_if_inactive, RT <: Union{Dict, IdDict}}
     if haskey(seen, prev)
         return make_zero_seen(seen, prev)
     end
+    if RT <: IdDict && !copy_if_inactive && guaranteed_const(RT)
+        return prev
+    end
     res = empty(prev)
     make_zero_seen!(seen, res, prev)
+    # Lookup in the shadow uses the original key, even when that key is
+    # also a value with a derivative of its own.
     for (k, v) in prev
         new_v = EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive))
-        res[k] = make_zero_own(valtype(RT), new_v)
+        res[k] = make_zero_own(dict_value_storage(prev), new_v)
     end
     return res
 end
@@ -926,7 +936,7 @@ macro register_make_zero_inplace(sym)
             return nothing
         end
 
-        @inline function $sym(prev::Dict, seen::ST)::Nothing where {ST}
+        @inline function $sym(prev::Union{Dict, IdDict}, seen::ST)::Nothing where {ST}
             if prev in seen
                 return nothing
             end
@@ -936,7 +946,7 @@ macro register_make_zero_inplace(sym)
                 if guaranteed_const(SBT)
                     continue
                 elseif !ismutabletype(SBT)
-                    prev[k] = make_zero_own(valtype(prev), make_zero_immutable!(v, seen))
+                    prev[k] = make_zero_own(dict_value_storage(prev), make_zero_immutable!(v, seen))
                 else
                     $sym(v, seen)
                 end
