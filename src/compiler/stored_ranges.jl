@@ -688,6 +688,9 @@ function pass_notes!(call::LLVM.CallInst, notes::LLVM.Value)::LLVM.Function
     given = call!(B, copied.function_type, copied, LLVM.Value[call.arguments..., notes], collect(call.operand_bundles))
     given.callconv = call.callconv
     append!(given.function_attributes, collect(call.function_attributes))
+    # libEnzyme may run all of a call in the reverse pass, if nothing needs its result before. What it stores and reads
+    # would then be noted after the function has looked for lost reads, or not at all (`drop_range_note!`).
+    push!(given.function_attributes, StringAttribute("enzyme_split_reverse"))
     append!(given.return_attributes, collect(call.return_attributes))
     for i in 1:length(call.arguments)
         append!(given.argument_attributes[i], collect(call.argument_attributes[i]))

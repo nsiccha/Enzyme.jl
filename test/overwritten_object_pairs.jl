@@ -58,6 +58,95 @@ end
     end
 end
 
+# Any number of constant arrays beside such a buffer, all read after the stores.
+@generated function weighted_squares(arrays::NTuple{N, Vector{Float64}}, z) where {N}
+    terms = (
+        quote
+            a = arrays[$k]
+            @inbounds for i in eachindex(z, a)
+                s += a[i] * z[i]^2
+            end
+        end for k in 1:N
+    )
+    return quote
+        s = 0.0
+        $(terms...)
+        return s
+    end
+end
+function store_double!(z, x)
+    @inbounds for i in eachindex(z, x)
+        z[i] = 2 * x[i]
+    end
+    return z
+end
+fill_beside(x, slots, arrays) = weighted_squares(arrays, store_double!(slots[1][], x))
+# The buffer is another array after the call has begun.
+function replace_beside(x, slots, arrays)
+    slots[1][] = similar(x)
+    return weighted_squares(arrays, store_double!(slots[1][], x))
+end
+function share_beside(x, slots, arrays)
+    slots[1][] = arrays[end]
+    return weighted_squares(arrays, store_double!(slots[1][], x))
+end
+# Julia does not specialize on a function that is only passed on, unless its type is a parameter.
+function beside_gradient(f::F, x, dx, slots, dslots, arrays) where {F}
+    fill!(dx, 0)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx), Duplicated(slots, dslots), Const(arrays))
+    return dx
+end
+beside_bytes(f::F, x, dx, slots, dslots, arrays) where {F} = @allocated beside_gradient(f, x, dx, slots, dslots, arrays)
+arrays_beside(n) = ntuple(k -> [1.0, 2.0, 3.0] ./ k, n)
+
+@testset "Compare a buffer in a Ref with $n arrays without a general object walk" for n in (4, 5, 12)
+    x, dx = [0.5, -1.0, 2.0], zeros(3)
+    slots, dslots = (Ref(zeros(3)), nothing), (Ref(zeros(3)), nothing)
+    arrays = arrays_beside(n)
+    right = 8 .* reduce(+, arrays) .* x
+    report = Enzyme.derivative_report() do
+        beside_gradient(fill_beside, x, dx, slots, dslots, arrays)
+    end
+    @test dx ≈ right
+    @test !isempty(report.derivatives)
+    for d in report.derivatives
+        @test d.findings !== nothing
+        @test all(f -> f.throw_only || f.callee != "enzyme_overwrites_behind", d.findings)
+    end
+    @test beside_bytes(fill_beside, x, dx, slots, dslots, arrays) == 0
+
+    # The same compiled derivative, with each of the arrays as the buffer.
+    for k in 1:n
+        shared = arrays_beside(n)
+        slots[1][] = shared[k]
+        @test_throws OPC.EnzymeRuntimeActivityError beside_gradient(fill_beside, x, dx, slots, dslots, shared)
+    end
+    # Two headers for a part of the same data, and for data side by side.
+    data = collect(1.0:6.0)
+    GC.@preserve data begin
+        for (at, lost) in ((3, true), (4, false))
+            shared = Base.setindex(arrays_beside(n), unsafe_wrap(Array, pointer(data), 3), n)
+            slots[1][] = unsafe_wrap(Array, pointer(data, at), 3)
+            if lost
+                @test_throws OPC.EnzymeRuntimeActivityError beside_gradient(fill_beside, x, dx, slots, dslots, shared)
+            else
+                @test beside_gradient(fill_beside, x, dx, slots, dslots, shared) ≈ 8 .* reduce(+, shared) .* x
+            end
+        end
+    end
+    slots[1][] = zeros(3)
+    @test beside_gradient(fill_beside, x, dx, slots, dslots, arrays) ≈ right
+end
+
+@testset "A Ref that gets another buffer beside $n arrays" for n in (4, 5)
+    x, dx = [0.5, -1.0, 2.0], zeros(3)
+    arrays = arrays_beside(n)
+    slots, dslots = (Ref(zeros(3)), nothing), (Ref(zeros(3)), nothing)
+    @test beside_gradient(replace_beside, x, dx, slots, dslots, arrays) ≈ 8 .* reduce(+, arrays) .* x
+    slots, dslots = (Ref(zeros(3)), nothing), (Ref(zeros(3)), nothing)
+    @test_throws OPC.EnzymeRuntimeActivityError beside_gradient(share_beside, x, dx, slots, dslots, arrays)
+end
+
 mutable struct ArraySlots
     a::Vector{Float64}
     b::Vector{Float64}
@@ -79,6 +168,16 @@ end
     @test OPC.plain_array_fields(Base.RefValue{Vector{Vector{Float64}}}, plan, false, 2) === nothing
     @test !OPC.array_field_overlap(Ref{Vector{Float64}}(), Val(1), UInt(0), typemax(UInt))
     @test !OPC.array_field_overlap(Ref(Float64[]), Val(1), UInt(0), typemax(UInt))
+    # Where the elements of other arrays begin and end. The second has none.
+    kept = zeros(4)
+    start, stop = OPC.DisjointCheck.plain_range(kept)
+    known = UInt[stop, stop + 8, start + 8, start + 8, start - 8, start, start + 8, start + 16]
+    GC.@preserve kept known begin
+        for (slot, found) in ((Ref(kept), true), (Ref{Vector{Float64}}(), false), (Ref(Float64[]), false), (nothing, false))
+            @test !OPC.array_field_overlap(slot, Val(1), pointer(known), 3)
+            @test OPC.array_field_overlap(slot, Val(1), pointer(known), 4) == found
+        end
+    end
 end
 
 # After each store, only the readers still to come can lose a derivative.

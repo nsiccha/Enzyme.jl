@@ -541,6 +541,12 @@ function lop_called_load(p, x)
     x[2] = 2 * x[2]
     return x[1] * lop_read_second(p)^2
 end
+# Nothing in the reverse pass needs what this helper returns. libEnzyme may then run all of its call there.
+@noinline lop_weigh_second(p, v) = v * unsafe_load(p, 2)^2
+function lop_called_last(p, x)
+    x[2] = 2 * x[2]
+    return lop_weigh_second(p, x[1])
+end
 function lop_choose_pointer(p, q, x, use_p)
     x[2] = 2 * x[2]
     return x[1] * unsafe_load(use_p ? p : q, 2)^2
@@ -562,7 +568,7 @@ function lop_called_gradient(mode, f, shared, shadow)
 end
 
 @testset "A helper writes or reads, or a branch picks the pointer" for mode in (Reverse, set_runtime_activity(Reverse))
-    for f in (lop_called_store, lop_called_load, lop_choose_pointer)
+    for f in (lop_called_store, lop_called_load, lop_called_last, lop_choose_pointer)
         # Without runtime activity Enzyme already rejects mixing active and constant pointers.
         mode == Reverse && f == lop_choose_pointer && continue
         k = f == lop_called_store ? 2 : 1

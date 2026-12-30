@@ -17,6 +17,10 @@ end
 const CuRefValue = parentmodule(CuPtr).CuRefValue
 Enzyme.Compiler.is_mutable_array(::Type{<:Union{CuPtr, CuArrayPtr, CuRefValue}}) = true
 
+# A stream is a queue of the GPU driver: it has a handle, an event and what it waits for, and no data. Every `CuArray` holds
+# the one that used it last. From CUDACore 6.6 on, a stream has a field of type `Any`, so its type does not say that.
+EnzymeRules.inactive_type(::Type{CUDA.CuStream}) = true
+
 # Complex is handled here because the shadow operations are element-wise: zeroing is a
 # `memset` sized by `sizeof(T)`, and accumulation is a broadcast, both of which are
 # agnostic to the real/complex split.

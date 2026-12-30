@@ -144,6 +144,18 @@ sr_kept(c, b) = (sr_keep!(SR_KEPT, b); SR_KEPT.array[7] = 2b[1]; c.buffer[c.befo
     return c.buffer[c.before + k] * b[4 + k] + sr_recursive!(c, b, k + 1)
 end
 sr_recursive(c, b) = sr_recursive!(c, b, 1)
+# Nothing in the reverse pass needs what the last call returns. libEnzyme may then run all of such a call there, where it
+# would note too late what it reads.
+@noinline function sr_dot(c, b, to, n)
+    s = 0.0
+    @inbounds for i in 1:n
+        s += c.buffer[c.before + i] * b[to + i]
+    end
+    return s
+end
+@noinline sr_dot_further(c, b, to, n) = 2 * sr_dot(c, b, to, n) + 1
+sr_last(c, b) = (sr_fill!(b, 4, 2); sr_dot(c, b, 4, 2))
+sr_last_further(c, b) = (sr_fill!(b, 4, 2); b[2] + sr_dot_further(c, b, 4, 2))
 
 # Arrays that change their size, so what is read may have moved.
 sr_grown(c, b) = (b[7] = 2b[1]; push!(b, 1.0); s = c.buffer[c.before + 1] * b[7]; pop!(b); s)
@@ -226,6 +238,8 @@ sr_back_gemv(c, b) = (mul!(sr_part(c, 2), sr_matrix(b, 0, 2, 2), view(b, 1:2)); 
         sr_check(sr_returned_tuple, 8; right = (2,), lost = (6,))
         sr_check(sr_kept, 8; lost = (6,))
         sr_check(sr_recursive, 8; lost = (3,))
+        sr_check(sr_last, 8; right = (2,), lost = (4,))
+        sr_check(sr_last_further, 8; right = (2,), lost = (4,))
     end
     @testset "arrays that change their size" begin
         sr_check(sr_grown, 8; lost = (6,))
