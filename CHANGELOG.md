@@ -21,7 +21,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - In C and C++, a loop can read one buffer, write another and then swap them. The gradient was wrong without a warning if the
     program keeps the addresses in variables, also if a function reads or writes the buffers. The same happened with `restrict`
     arguments of a function that Clang inlines into a loop, as in `step(u + (t + 1) % 2 * n, u + t % 2 * n)`. Reverse now keeps
-    the values that a later round overwrites. No Julia program with this fault is known (`swapped_loop_buffers`).
+    the values that a later round overwrites. No Julia program with this fault is known (`swapped_loop_buffers`). If Enzyme warns
+    with "Mismatched activity" for such a loop, as it can for buffers from `malloc` with `-O2`, the gradient is still wrong. It is
+    right with `enzyme_runtime_activity`.
   - In C and C++, Reverse could read such a buffer after the program's own `free`. It now frees the buffer after the reverse
     pass. If a program has the addresses of its buffers in memory and a function gets them from there, this can keep all
     buffers of a loop without need: 16 kB for each round with two buffers of 8 kB (`freed_loop_buffers`).
