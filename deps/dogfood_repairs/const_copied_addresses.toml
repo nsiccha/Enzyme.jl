@@ -1,0 +1,2 @@
+summary = "Reverse detects reads through a raw pointer to differentiated numbers copied into a Const object, including copies made one word at a time on Julia 1.13"
+tests = ["test/const_plain_copies.jl"]

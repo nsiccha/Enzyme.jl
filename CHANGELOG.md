@@ -84,6 +84,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   reference to one, or with a pointer that may lead to one (`Ptr{Float64}`, `Ptr{Cvoid}`, `CuPtr`) still counts, as before.
   Together with a rule that a `CuStream` holds no derivative, this makes `copyto!(dst, src)` between two CUDA arrays work again
   with `Const(src)` and CUDA 6.6. Check for `const_plain_copies` with `Enzyme.has_dogfood_repair`.
+- Reverse could silently return a zero gradient when a function copied a struct containing a pointer
+  to differentiated numbers into a `Const` object and read the numbers back through it. Reverse now raises
+  `EnzymeRuntimeActivityError` for a direct read through the copy and when Julia 1.13 copies the pointer as an integer.
+  Check for `const_copied_addresses` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer gives a wrong gradient without an error if one array is passed as both `Duplicated` and `Const`, the function
   stores into it, and another function that is not inlined then reads those elements through the `Const` argument, as in
   `f(x, z, b) = (z .= 2 .* x; dot_called(b, z))` with `z === b` and `@noinline dot_called(b, z) = …`. It now raises
