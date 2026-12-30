@@ -2140,8 +2140,14 @@ end
         whole isa broadcast_result_type(ElType, N) && return whole
     end
     dest = @inline similar(bc, ElType)
-    # The first loop counts from one. The other one also fits axes that start elsewhere, such as those of an OffsetArray.
-    if same_sized(bc.args) && !Base.has_offset_axes(dest)
+    if Base.has_offset_axes(dest)
+        # Such as an OffsetArray. The loops below count from one.
+        src = @inline Base.Broadcast.preprocess(nothing, bc)
+        @inbounds @simd for I in Base.eachindex(src)
+            dest[I] = src[I]
+        end
+        return dest
+    elseif same_sized(bc.args)
         # dest = @inline similar(first_array(bc.args), ElType)
         @inbounds for I in 1:length(bc)
             val = overload_broadcast_getindex(bc, I)

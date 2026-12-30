@@ -137,7 +137,7 @@ end
     @test autodiff(ForwardWithPrimal, Const(score), Duplicated(u, [1.0, 1.0]), Const(Dot(ruled))) == (600.0, 49.0)
 end
 
-# An array whose first index is zero
+# An array whose first index is zero in each dimension
 struct FromZeroRange <: AbstractUnitRange{Int}
     length::Int
 end
@@ -147,24 +147,28 @@ Base.length(r::FromZeroRange) = r.length
 Base.axes(r::FromZeroRange) = (r,)
 Base.axes1(r::FromZeroRange) = r
 Base.getindex(::FromZeroRange, i::Int) = i
-struct FromZero <: AbstractVector{Float64}
-    values::Vector{Float64}
+struct FromZero{N} <: AbstractArray{Float64, N}
+    values::Array{Float64, N}
 end
 Base.size(a::FromZero) = size(a.values)
-Base.axes(a::FromZero) = (FromZeroRange(length(a.values)),)
-Base.@propagate_inbounds function Base.getindex(a::FromZero, i::Int)
-    @boundscheck checkbounds(a, i)
-    return a.values[i + 1]
+Base.axes(a::FromZero) = map(FromZeroRange, size(a.values))
+Base.@propagate_inbounds function Base.getindex(a::FromZero{N}, i::Vararg{Int, N}) where {N}
+    @boundscheck checkbounds(a, i...)
+    return a.values[(i .+ 1)...]
 end
-Base.@propagate_inbounds function Base.setindex!(a::FromZero, x, i::Int)
-    @boundscheck checkbounds(a, i)
-    return a.values[i + 1] = x
+Base.@propagate_inbounds function Base.setindex!(a::FromZero{N}, x, i::Vararg{Int, N}) where {N}
+    @boundscheck checkbounds(a, i...)
+    return a.values[(i .+ 1)...] = x
 end
-Base.similar(::Type{<:Array{Float64}}, axes::Tuple{FromZeroRange}) = FromZero(zeros(axes[1].length))
+Base.similar(::Type{<:Array{Float64}}, axes::Tuple{FromZeroRange, Vararg{FromZeroRange}}) =
+    FromZero(zeros(map(length, axes)))
 
-from_zero(u) = plain.(FromZero(u)).values
 const WEIGHTS = FromZero([2.0, 0.5])
+const WEIGHTS_MATRIX = FromZero([2.0 1.0; 0.5 4.0])
+from_zero(u) = plain.(FromZero(u)).values
 weighted_from_zero(u) = (WEIGHTS .* FromZero(u)).values
+matrix_from_zero(u) = plain.(FromZero(reshape(u, 1, 2))).values
+rows_from_zero(u) = (WEIGHTS_MATRIX .* FromZero(u)).values[:, 2]
 function identity_of_range(u)
     y = identity.(1.0:2.0)
     y[1] = u[1]
@@ -183,6 +187,8 @@ weighted_static_view(u) = WEIGHTS.values .* view(u, SVector(1, 2))
 @testset "Operands for which Julia returns another array" begin
     check(from_zero, 49.0, [4.0, 30.0])
     check(weighted_from_zero, 11.5, [2.0, 2.5])
+    check(matrix_from_zero, 49.0, [4.0, 30.0])
+    check(rows_from_zero, 62.0, [1.0, 20.0])
     # These arrays can store any element, unlike the range and the symmetric matrix.
     check(identity_of_range, 12.0, [1.0, 0.0])
     check(identity_of_symmetric, 27.0, [6.0, 5.0])
