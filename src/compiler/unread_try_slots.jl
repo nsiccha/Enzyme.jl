@@ -257,12 +257,12 @@ function load_used_members!(slots::TrySlots, load::LLVM.LoadInst)::Nothing
 end
 
 """
-    remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+    remove_unread_try_slots!(mod::LLVM.Module, reverse::Bool)::Nothing
 
 In each function with a `try`, remove the stores into stack slots, and the parts of them, that the
 function only copies to other slots.
 """
-function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+function remove_unread_try_slots!(mod::LLVM.Module, reverse::Bool)::Nothing
     entries = handler_entries(mod)
     isempty(entries) && return nothing
     seen = Set{LLVM.Function}()
@@ -270,7 +270,7 @@ function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
         f = entry.parent.parent
         f in seen && continue
         push!(seen, f)
-        remove_unread_slots!(f)
+        remove_unread_slots!(f, reverse)
     end
     return nothing
 end
@@ -295,6 +295,19 @@ function saved_reference(slots::TrySlots, stores::Vector{LLVM.StoreInst})::Union
         source = store
     end
     return source
+end
+
+# If both exits pass on the same reference, Reverse must see the same
+# activity on both sides of the phi. Leave other nullable loads alone.
+# In particular, adding a select to a direct read from a saved root in a
+# nested catch can make type analysis fail to converge (ts_around).
+function rejoins_reference(load::LLVM.LoadInst, @nospecialize(value::LLVM.Value))::Bool
+    isempty(load.uses) && return false
+    for use in load.uses
+        phi = use.user
+        isa(phi, LLVM.PHIInst) && length(phi.operands) == 2 && value in phi.operands || return false
+    end
+    return true
 end
 
 function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
@@ -323,6 +336,7 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
             last(slots.places[store]) == bytes && instruction_dominates(tree, store, load) || continue
             value = store.operands[1]
             if cleared && !haskey(load.metadata, "nonnull")
+                rejoins_reference(load, value) || continue
                 # Julia 1.13 clears the slot on both exits. Keep the actual
                 # load for the null test, since LLVM cannot see a throw's edge.
                 @dispose builder = LLVM.IRBuilder() begin
@@ -340,9 +354,12 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
     return nothing
 end
 
-function remove_unread_slots!(f::LLVM.Function)::Nothing
+function remove_unread_slots!(f::LLVM.Function, reverse::Bool)::Nothing
     slots = TrySlots(f)
-    forward_try_references!(slots, f)
+    # Forward keeps the implicit edge from a throwing call to its catch.
+    # Without the volatile reload, LLVM can fold a read in the catch to
+    # the value a mutable object held before the try.
+    reverse && forward_try_references!(slots, f)
     find_reads!(slots, f)
     unread = LLVM.Instruction[]
     for bb in f.blocks, inst in collect(bb.instructions)
