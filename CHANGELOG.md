@@ -21,6 +21,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
+  - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them
+    (`recursive_swapped_arguments`).
+  - Reverse handles early returns from `GC.@preserve`, including a return inside a `catch`. It reports an error for regions
+    it cannot reverse safely (`gc_preserve_return`).
+  - In C and C++, Reverse now includes contributions from floating-point fields passed as integer bits to `enzyme_out`
+    (`integer_argument_lanes`) and from a mutable file-local static variable written by a caller and read by a callee
+    (`static_scalar_loads`).
+  - Reverse keeps a constant array intact when one virtual method stores its address in an active object and another
+    reads it (`virtual_pointer_fields`).
+  - Separate forward and reverse passes now use the original pointers from a masked load even when the program later
+    overwrites them (`masked_pointer_tapes`).
   - A copy of constant data ends the derivative of the number that it overwrites, also if a struct has an integer before that
     number, as in `copyto!(s, TABLE)` for `struct S; n::Int; v::Float64; end`. Reverse kept the old derivative without an error.
     `set_runtime_activity(Reverse)` no longer sets an array of the program to zero, if the array has no derivative and the
