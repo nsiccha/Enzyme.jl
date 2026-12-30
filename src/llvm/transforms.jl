@@ -1344,8 +1344,9 @@ end
 
 function force_recompute!(mod::LLVM.Module)
     intptr = LLVM.intptr(mod.datalayout, 13)
+    callers = storage_change_callers(mod)
     # A call that Julia resolves when the program runs can change an array, too.
-    changes = split_storage_changes!(mod, storage_change_callers(mod))
+    changes = split_storage_changes!(mod, callers)
     for f in mod.functions, bb in f.blocks
         iter = LLVM.API.LLVMGetFirstInstruction(bb)
         while iter != C_NULL
@@ -1411,7 +1412,8 @@ function force_recompute!(mod::LLVM.Module)
             end
         end
     end
-    return !isempty(changes)
+    # The rule for a call resolved at run time asks for the growth frame itself, and registers no vector in this module.
+    return !isempty(callers)
 end
 
 function permit_inlining!(f::LLVM.Function)
