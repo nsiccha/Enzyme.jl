@@ -5990,8 +5990,11 @@ function body_call_use!(
         inners = CalleeUse[]
         for (i, path) in direct
             # A callee that gets what a copy refers to uses the shadow of that copy.
+            # If it gets the header of a copied array (Julia 1.10), the element
+            # block one load away still belongs to the copy.
             in_copy = path.copy > 0
-            from = in_copy ? StoragePath(Int[], 0, false, path.copy, in_own_block(path) ? 0 : BESIDE_ACTIVE) : object_path()
+            own = in_own_block(path) ? path.own - length(path.fields) : BESIDE_ACTIVE
+            from = in_copy ? StoragePath(Int[], 0, false, path.copy, own) : object_path()
             inner = callee_storage_use(called, Tuple{Int, StoragePath}[(i, from)], held, within)::StorageUse
             ruled && (inner = part_beside_rule(inner, summaries.rules))
             beside = followed_beside!(use, call, call.arguments[i], inner, paths, summaries, fn.parent.datalayout)
