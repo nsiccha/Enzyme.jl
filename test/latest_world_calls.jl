@@ -137,9 +137,19 @@ end
 
 latest_keyword(f, x) = Base.invokelatest(f, x; power = 3)::Float64
 
+# Julia boxes `power`, an integer or a float, in branches right before the call.
+function latest_boxed(f, x)
+    power = x[2] > 0 ? 3 : 0.5
+    return Base.invokelatest(f, x, power)::Float64
+end
+in_world_boxed(world, f, x) = Base.invoke_in_world(world, f, x, x[2] > 0 ? 3 : 0.5)::Float64
+
 function check_arguments()
     keyword = Core.eval(Module(gensym(:Fresh)), :(f(x; power = 2) = x[1]^power + x[2]))
     check(32.0, [27.0, 1.0], latest_keyword, keyword)
+    power = Core.eval(Module(gensym(:Fresh)), :(f(x, power) = x[1]^power + x[2]))
+    check(32.0, [27.0, 1.0], latest_boxed, power)
+    check(32.0, [27.0, 1.0], in_world_boxed, Base.get_world_counter(), power)
     square = Core.eval(Module(gensym(:Fresh)), :(f(x) = x * x))
     @test autodiff(ReverseWithPrimal, latest, Active, Const(square), Active(3.0)) == ((nothing, 6.0), 9.0)
     closure = Base.invokelatest(Core.eval(Module(gensym(:Fresh)), :(s -> x -> s[1] * x[1] + x[2])), [2.0])

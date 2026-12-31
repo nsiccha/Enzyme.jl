@@ -2692,6 +2692,7 @@ function emit_nested!(
     otherMod = otherMod_any::LLVM.Module
     record_julia_values!(enzyme_ctx, job, meta)
     make_slots_symbolic!(otherMod, enzyme_ctx)
+    restore_world_builtins!(otherMod)
 
     interp = GPUCompiler.get_interpreter(job)
     # A GPU module, which has no Julia runtime, takes this code too.
@@ -4121,6 +4122,7 @@ include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
+include("compiler/world_calls.jl")
 include("compiler/swallowed_errors.jl")
 include("compiler/error_only_callees.jl")
 include("compiler/unread_try_slots.jl")
@@ -8358,6 +8360,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     mod = mod::LLVM.Module
     record_julia_values!(enzyme_ctx, primal_job, meta)
     make_slots_symbolic!(mod, enzyme_ctx)
+    restore_world_builtins!(mod)
     edges = enzyme_ctx.edges
 
     primal_interp = GPUCompiler.get_interpreter(rule_job)
