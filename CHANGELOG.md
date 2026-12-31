@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
+  about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
+  type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
+  type that is not concrete, `fieldtype`, `TypeVar`, `Vector{T}`, `isassigned` (Julia 1.12) or `Base.donotdelete`. A
+  function that stores its active argument in the data is still refused. Check for `readonly_runtime_builtins` with
+  `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
   for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the

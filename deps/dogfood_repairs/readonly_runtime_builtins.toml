@@ -1,0 +1,2 @@
+summary = "The readonly proof accepts type queries that Julia answers at run time, such as static parameters, `T <: S` and a type assertion to an abstract type"
+tests = ["test/readonly_argument.jl"]
