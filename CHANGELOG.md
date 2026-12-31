@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A custom rule now receives a `Const` array as `Const` in two more cases where the array comes from a tuple or an object that
+  also holds active data: the function of the rule passes the array to a method that is only known when the program runs, if Julia
+  infers that this method changes nothing, as for `length` or `sum`, or keeps the array in a tuple or a broadcast that a function
+  which is not inlined reads. The rule used to get `Duplicated` with a zero-filled copy, made on every call. The gradient was
+  right, but a rule that accepts only `Const` for that argument stopped with its own error. A rule that accepts only `Duplicated`
+  there now has no matching method, as when the array is passed to it directly. For a method that may write to the array, such as
+  `fill!`, the rule still gets `Duplicated`. Check for `unknown_calls_in_rules` with `Enzyme.has_dogfood_repair`.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
