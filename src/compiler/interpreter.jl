@@ -2674,7 +2674,7 @@ function enzyme_abstract_call_known(
         end
     end
 
-    if f === unsafe_copyto! && interp.reverse_rules
+    if f === unsafe_copyto! && (interp.forward_rules || interp.reverse_rules)
         replacement = field_copy_rewrite(interp, argtypes, sv)
         if replacement !== nothing
             return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)

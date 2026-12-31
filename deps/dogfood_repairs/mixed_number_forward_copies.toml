@@ -1,0 +1,2 @@
+summary = "Forward copies each number of a plain struct with its own type, so copyto! from a constant array of structs with an integer before a number, or with numbers of several types, no longer takes the constants for derivatives"
+tests = ["test/copied_record_fields.jl", "test/mixed_number_copies.jl"]

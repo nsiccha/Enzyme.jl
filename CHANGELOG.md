@@ -11,21 +11,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
-- Copies between arrays of structs and several C and C++ derivatives need the new libEnzyme build.
-  Use `Enzyme.has_dogfood_repair` to check for each repair.
-  - After `copyto!(a, 1, b, 1, n)` with a run-time count, Reverse could leave the gradient of `b` at zero,
-    even with two `Duplicated` arrays. A copy from a constant array could leave a derivative on the numbers it
-    overwrote. Enzyme now follows the numeric fields in each record when it knows the layout, including an
-    integer followed by a tuple of numbers (`record_array_transfers`).
-  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of four doubles followed by a
-    pointer or integer when both indices were known only at run time (`indexed_record_copies`).
-    A byte count that groups several records together can still give a wrong gradient without a warning
-    if the compiler cannot identify the later fields. A copy from constant storage can stop with
-    “Mismatched activity” even when the program ignores a pointer in the record.
+- Forward now gives right derivatives after a copy from a constant array of plain structs whose numbers follow an
+  integer or have several types, for example `copyto!(a, b)` with a `Const` array `b` of
+  `struct S; n::Int; x::Float64; end`. If the count was known only at run time, it took the numbers in `b` for derivatives
+  without an error. With runtime activity, `copyto!` inside one array of such structs no longer stops with an
+  `EnzymeNoTypeError`. Reverse was right. Forward now copies these arrays field by field, as Reverse does.
+  Check for `mixed_number_forward_copies` with `Enzyme.has_dogfood_repair`.
+  - Structs with a raw pointer (`Ptr`) beside a number are copied as before: Forward still gives a wrong derivative
+    without an error if they come from a constant array and the count is known only at run time.
+- Several C and C++ derivatives need the new libEnzyme build. Use `Enzyme.has_dogfood_repair` to check for each repair.
+  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of the numbers in a struct that also has an
+    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time
+    (`indexed_record_copies`). A struct that also has an array of pointers or integers can still lose them without a
+    warning. So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of
+    whatever the first field is.
   - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
     it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
     constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
-    A copy from constant data can still give a wrong derivative if only the caller fills the buffer.
+    They still do, without a warning, if only the caller fills the buffer, if a nested loop fills a matrix, or if a
+    loop fills one field of an array of structs.
   - On LLVM 15, optimization could turn several derivatives computed together into zeros if the original
     function accessed memory only through its arguments (`batch_argument_memory`).
   - Split Forward reports an unsupported indirect call when a callback passes its own address to another

@@ -1,0 +1,2 @@
+summary = "In C and C++, Reverse through a[i] = b[j] keeps the derivatives of the numbers in a struct that also has an integer or a pointer when both indices are known only at run time"
+libenzyme_build = "cbd1ec6bb53c057cc38e8a74c417be9409437487"
