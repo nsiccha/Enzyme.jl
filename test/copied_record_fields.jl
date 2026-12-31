@@ -41,7 +41,7 @@ crf_records(::Type{CRFRecord{H, N}}, x) where {H, N} = [CRFRecord(crf_head(H), n
 
         a = BatchDuplicated(crf_records(T, 1.0), (crf_records(T, 0.0), crf_records(T, 0.0)))
         x = BatchDuplicated([2.0], ([1.0], [3.0]))
-        @test only(autodiff(Forward, crf_overwrite, Const(op!), a, b, x)) == (n, 3n)
+        @test values(only(autodiff(Forward, crf_overwrite, Const(op!), a, b, x))) == (n, 3n)
     end
 end
 
