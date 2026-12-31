@@ -174,9 +174,9 @@ include("parallelrules.jl")
             )
             return common_apply_latest_fwd(2, B, orig, gutils, normalR, shadowR)
         end
-        # `invoke_in_world(world, f, args...)`: skip the world operand too
+        # `invoke_in_world(world, f, args...)`: the world comes before the function
         if in(name, ("ijl_f_invoke_in_world", "jl_f_invoke_in_world", "ijl_f__call_in_world", "jl_f__call_in_world"))
-            return common_apply_latest_fwd(3, B, orig, gutils, normalR, shadowR)
+            return common_apply_latest_fwd(3, B, orig, gutils, normalR, shadowR; world = orig.operands[3])
         end
         if in(name, ("ijl_new_structv", "jl_new_structv"))
             return common_newstructv_fwd(2, B, orig, gutils, normalR, shadowR)
@@ -279,9 +279,9 @@ end
             )
             return common_apply_latest_augfwd(2, B, orig, gutils, normalR, shadowR, tapeR)
         end
-        # `invoke_in_world(world, f, args...)`: skip the world operand too
+        # `invoke_in_world(world, f, args...)`: the world comes before the function
         if in(name, ("ijl_f_invoke_in_world", "jl_f_invoke_in_world", "ijl_f__call_in_world", "jl_f__call_in_world"))
-            return common_apply_latest_augfwd(3, B, orig, gutils, normalR, shadowR, tapeR)
+            return common_apply_latest_augfwd(3, B, orig, gutils, normalR, shadowR, tapeR; world = orig.operands[3])
         end
         if in(name, ("ijl_new_structv", "jl_new_structv"))
             return common_newstructv_augfwd(2, B, orig, gutils, normalR, shadowR, tapeR)
@@ -384,7 +384,7 @@ end
             common_apply_latest_rev(2, B, orig, gutils, tape)
             return nothing
         end
-        # `invoke_in_world(world, f, args...)`: skip the world operand too
+        # `invoke_in_world(world, f, args...)`: the world is on the tape
         if in(name, ("ijl_f_invoke_in_world", "jl_f_invoke_in_world", "ijl_f__call_in_world", "jl_f__call_in_world"))
             common_apply_latest_rev(3, B, orig, gutils, tape)
             return nothing

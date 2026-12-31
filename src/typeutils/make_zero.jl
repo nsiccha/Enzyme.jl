@@ -477,6 +477,9 @@ end
     return newa
 end
 
+# The shadow of a dictionary has the keys of `prev` themselves, as a lookup in it uses them, also if a key is a value
+# with a derivative of its own. Each value is at the same place of the table as in `prev`: the derivative of a lookup
+# takes the place from `prev`, and entries that are inserted anew can get other places.
 @inline function EnzymeCore.make_zero(
         ::Type{RT},
         seen::IdDict,
@@ -486,11 +489,39 @@ end
     if haskey(seen, prev)
         return make_zero_seen(seen, prev)
     end
-    res = empty(prev)
+    res = copy(prev)
     make_zero_seen!(seen, res, prev)
-    for (k, v) in prev
+    vals = EnzymeCore.make_zero(typeof(prev.vals), seen, prev.vals, Val(copy_if_inactive))
+    # Values without a derivative are shared, but not the table that has them.
+    if vals !== prev.vals
+        res.vals = vals
+    end
+    return res
+end
+
+# The table of an `IdDict` has the keys and the values in turn, and numbers in boxes even if the type of the values is
+# concrete. Reverse needs a box of its own for each number.
+@inline function EnzymeCore.make_zero(
+        ::Type{RT},
+        seen::IdDict,
+        prev::RT,
+        ::Val{copy_if_inactive} = Val(false),
+    )::RT where {copy_if_inactive, RT <: IdDict}
+    if haskey(seen, prev)
+        return make_zero_seen(seen, prev)
+    end
+    if !copy_if_inactive && guaranteed_const(RT)
+        return prev
+    end
+    res = copy(prev)
+    make_zero_seen!(seen, res, prev)
+    table = res.ht
+    at = Base._oidd_nextind(table, 0)
+    while at != -1
+        v = table[at + 2]
         new_v = EnzymeCore.make_zero(Core.Typeof(v), seen, v, Val(copy_if_inactive))
-        res[k] = make_zero_own(valtype(RT), new_v)
+        table[at + 2] = make_zero_own(Any, new_v)
+        at = Base._oidd_nextind(table, at + 2)
     end
     return res
 end
@@ -940,6 +971,29 @@ macro register_make_zero_inplace(sym)
                 else
                     $sym(v, seen)
                 end
+            end
+            return nothing
+        end
+
+        # Without `setindex!`, which can move the values to other places of the table.
+        @inline function $sym(prev::IdDict, seen::ST)::Nothing where {ST}
+            if prev in seen
+                return nothing
+            end
+            push!(seen, prev)
+            table = prev.ht
+            at = Base._oidd_nextind(table, 0)
+            while at != -1
+                v = table[at + 2]
+                SBT = Core.Typeof(v)
+                if !guaranteed_const(SBT)
+                    if !ismutabletype(SBT)
+                        table[at + 2] = make_zero_own(Any, make_zero_immutable!(v, seen))
+                    else
+                        $sym(v, seen)
+                    end
+                end
+                at = Base._oidd_nextind(table, at + 2)
             end
             return nothing
         end

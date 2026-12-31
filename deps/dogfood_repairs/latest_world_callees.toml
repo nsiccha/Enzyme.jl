@@ -1,0 +1,2 @@
+summary = "invokelatest and invoke_in_world differentiate the method that Julia calls, also from an older world"
+tests = ["test/latest_world_calls.jl"]

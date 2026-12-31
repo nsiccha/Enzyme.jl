@@ -29,6 +29,15 @@ const NEVER_THROWS = (
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
 )
 
+# Functions of the runtime that change what Julia 1.10 puts back when it leaves a handler: the locks
+# of the runtime that the thread holds, and whether the collector may run beside it. In a handler of
+# its own, `jl_iolock_begin` would lose the lock that it took. No error of the program comes from
+# them. A handler also puts back whether signals wait, but Julia compiles those calls inline.
+const CHANGES_HANDLER_STATE = (
+    "jl_iolock_begin", "jl_iolock_end",
+    "jl_gc_safe_enter", "jl_gc_safe_leave", "jl_gc_unsafe_enter", "jl_gc_unsafe_leave",
+)
+
 # Julia 1.13 sets up the handler on the stack and calls setjmp directly. Match
 # the two calls by the buffer they share. A C setjmp alone does not enter a try.
 function handler_setup(buffer::LLVM.AllocaInst)::Union{Nothing, LLVM.CallInst}
@@ -107,6 +116,7 @@ end
 
 function may_throw(call::LLVM.CallInst)::Bool
     runs_program(call) || return false
+    public_runtime_name(called_function_name(call)) in CHANGES_HANDLER_STATE && return false
     builtin = runtime_callee_name(call)
     for (name, count) in BUILTINS_WITHOUT_THROW
         # Before them are the function to call and the object of the builtin.

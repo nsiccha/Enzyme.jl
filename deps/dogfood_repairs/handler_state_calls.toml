@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, keep the lock for files and timers that a call in a `try` takes, as the wait for a timer does, instead of releasing it at once"
+tests = ["test/caught_exceptions.jl"]

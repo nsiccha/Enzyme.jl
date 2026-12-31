@@ -2538,6 +2538,8 @@ function generic_setup(
         callee = nothing,
         # The index of the last argument of `orig` to pass.
         stop = lastindex(orig.arguments),
+        # The world to call `func` in, a `UInt` object, if not the current one.
+        world = nothing,
     )
     width = get_width(gutils)
     mode = get_mode(gutils)
@@ -2718,7 +2720,13 @@ function generic_setup(
         end
     end
 
-    cal = emit_apply_generic!(B, vals)
+    cal = if world === nothing
+        emit_apply_generic!(B, vals)
+    else
+        called = emit_call_in_world!(B, world, vals)
+        called.metadata[RUNTIME_RULE_MD] = MDNode(LLVM.Metadata[MDString(String(nameof(func)))])
+        called
+    end
 
     debug_from_orig!(gutils, cal, orig)
 
@@ -2952,7 +2960,28 @@ end
     return nothing
 end
 
-function common_apply_latest_fwd(offset, B, orig, gutils, normalR, shadowR)
+# The world Enzyme was loaded in. Its own methods, such as `runtime_generic_fwd`, exist from there on.
+const LOADED_WORLD = Ref{UInt}(0)
+
+# The world in which `Base.invoke_in_world(world, f, args...)` calls `f` now.
+function world_of_call(@nospecialize(world))::UInt
+    called = min(world::UInt, Base.get_world_counter())
+    called < LOADED_WORLD[] && throw(EnzymeWorldAgeError(called, LOADED_WORLD[]))
+    return called
+end
+
+# The world in which `orig` calls its function, as a `UInt` object. `world` is the operand of
+# `orig` that names it, or `nothing` if `orig` calls the function in the newest world.
+#
+# The rules for these calls find the method of the function, infer it and compile its derivative
+# in the world they run in. So they have to run in the world of the call, not in the one of the
+# caller, which may be older: the function may be redefined there, or not exist yet.
+function emit_world_of_call!(B::LLVM.IRBuilder, gutils, @nospecialize(world::Union{Nothing, LLVM.Value}))::LLVM.Value
+    world === nothing && return emit_newest_world!(B)
+    return emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, world_of_call), new_from_original(gutils, world)])
+end
+
+function common_apply_latest_fwd(offset, B, orig, gutils, normalR, shadowR; world = nothing)
     enzyme_ctx = enzyme_context()
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
@@ -2983,7 +3012,8 @@ function common_apply_latest_fwd(offset, B, orig, gutils, normalR, shadowR)
         offset + 1,
         B,
         false,
-        enzyme_ctx,
+        enzyme_ctx;
+        world = emit_world_of_call!(B, gutils, world),
     ) #=start=#
 
     if unsafe_load(shadowR) != C_NULL
@@ -3024,7 +3054,7 @@ function common_apply_latest_fwd(offset, B, orig, gutils, normalR, shadowR)
     return false
 end
 
-function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR)
+function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, tapeR; world = nothing)
     enzyme_ctx = enzyme_context()
     needsShadowP = Ref{UInt8}(0)
     needsPrimalP = Ref{UInt8}(0)
@@ -3047,6 +3077,7 @@ function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, t
 
     width = get_width(gutils)
     AT = LLVM.ArrayType(T_prjlvalue, 2 + Int(width))
+    world = emit_world_of_call!(B, gutils, world)
     # sret = generic_setup(orig, runtime_apply_latest_augfwd, AnyArray(2+Int(width)), gutils, #=start=#offset+1, ctx, B, false)
     sret = generic_setup(
         orig,
@@ -3056,7 +3087,8 @@ function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, t
         offset + 1,
         B,
         false,
-        enzyme_ctx,
+        enzyme_ctx;
+        world,
     ) #=start=#
 
     if unsafe_load(shadowR) != C_NULL
@@ -3086,7 +3118,12 @@ function common_apply_latest_augfwd(offset, B, orig, gutils, normalR, shadowR, t
         T_prjlvalue,
         LLVM.inbounds_gep!(B, AT, sret, [LLVM.ConstantInt(0), LLVM.ConstantInt(1 + width)]),
     )
-    unsafe_store!(tapeR, tape.ref)
+    # The reverse pass runs in the same world, so that it differentiates the method called here,
+    # also if the function has been redefined in the meantime.
+    pair = LLVM.UndefValue(LLVM.ArrayType(T_prjlvalue, 2))
+    pair = insert_value!(B, pair, world, 0)
+    pair = insert_value!(B, pair, tape, 1)
+    unsafe_store!(tapeR, pair.ref)
 
     if unsafe_load(normalR) != C_NULL
         normal = LLVM.load!(
@@ -3121,7 +3158,9 @@ function common_apply_latest_rev(offset, B, orig, gutils, tape)::Cvoid
     end
     if !is_constant_value(gutils, orig) || !is_constant_inst(gutils, orig)
         width = get_width(gutils)
-        generic_setup(orig, runtime_generic_rev, Nothing, gutils, offset + 1, B, true, enzyme_ctx; tape) #=start=#
+        world = extract_value!(B, tape, 0)
+        tape = extract_value!(B, tape, 1)
+        generic_setup(orig, runtime_generic_rev, Nothing, gutils, offset + 1, B, true, enzyme_ctx; tape, world) #=start=#
     end
 
     return nothing
@@ -3153,16 +3192,15 @@ end
 end
 
 # `invoke_in_world(world, f, args...)` (`_call_in_world` before Julia 1.12) is
-# `_call_latest` with the world in front; the runtime-generic path calls `f`
-# in the current world, as it does for `_call_latest`.
+# `_call_latest` with the world in front.
 @register_fwd function invoke_in_world_fwd(B, orig, gutils, normalR, shadowR)
     @assert orig.callconv == 37
-    return common_apply_latest_fwd(2, B, orig, gutils, normalR, shadowR)
+    return common_apply_latest_fwd(2, B, orig, gutils, normalR, shadowR; world = orig.operands[2])
 end
 
 @register_aug function invoke_in_world_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
     @assert orig.callconv == 37
-    return common_apply_latest_augfwd(2, B, orig, gutils, normalR, shadowR, tapeR)
+    return common_apply_latest_augfwd(2, B, orig, gutils, normalR, shadowR, tapeR; world = orig.operands[2])
 end
 
 @register_rev function invoke_in_world_rev(B, orig, gutils, tape)
