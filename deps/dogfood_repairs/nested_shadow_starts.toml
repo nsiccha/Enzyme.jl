@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, a second derivative of a function that reads a vector in a loop is right if the vector and its tangent start at different places in their memory, such as after popfirst!. Forward over Reverse, Reverse over Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over Reverse could also stop with an IllegalTypeAnalysisException, even if the starts were the same."
+tests = ["test/vector_starts.jl", "test/const_element_store.jl"]
