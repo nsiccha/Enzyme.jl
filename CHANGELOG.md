@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can now differentiate the weights in a vectorized product when the loop
+  carries the address of a constant input as an integer and uses masked loads.
+  Enzyme could stop at the pointer increment with `Could not keep minus one`
+  while testing a possible type for the address (`phi_address_increment`).
 - Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
   for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
