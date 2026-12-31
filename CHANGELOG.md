@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.12, static Reverse could raise `EnzymeRuntimeActivityError` when copying a
+  reshaped view into a nested broadcast. Julia passes the array reference separately,
+  leaving its word in the stack copy unwritten. Enzyme now checks that no write touches
+  the word before giving it a zero shadow. Check for `unwritten_slot_words` with
+  `Enzyme.has_dogfood_repair`.
 - A derivative through `Base.invokelatest(f, x)` is now always that of the method Julia calls, the newest one. If code that
   started before `f` was redefined took the derivative, as a function that redefines `f` with `eval` does, Enzyme
   differentiated the old method and **returned a wrong value and a wrong derivative without an error**. If `f` itself was new,

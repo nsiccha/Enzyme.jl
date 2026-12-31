@@ -1,0 +1,2 @@
+summary = "Static differentiation recognizes an unwritten word copied from a stack record whose references travel separately"
+tests = ["test/unwritten_slot_words.jl", "test/split_argument_padding.jl"]
