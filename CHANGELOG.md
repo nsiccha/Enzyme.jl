@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can now differentiate the weights in a vectorized product when the loop
+  carries the address of a constant input as an integer and uses masked loads.
+  Enzyme could stop at the pointer increment with `Could not keep minus one`
+  while testing a possible type for the address (`phi_address_increment`).
 - The derivative of `rem(x, y)`, `mod(x, y)` and `divrem(x, y)[2]` in `y` was off by one where `x` is just below a multiple of
   `y`, as at `x = 1.0` and `y = 0.1`: Forward and Reverse gave -10 instead of -9. `rem(x, y, RoundNearest)` could be off by
   two. `rem(x, y)` is `x - n * y`, and Enzyme took the whole number `n` from the rounded quotient `x / y`, which is `10.0`
