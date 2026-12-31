@@ -850,6 +850,91 @@ end
     ces_check(f, CES_REVERSE, CES_FORWARD)
 end
 
+# An array that grows through the error, or in the function that throws, and is read after the `catch`. Reverse once
+# read the length and the elements from before the `try` where the array was made in the function itself.
+mutable struct CESHolder
+    w::Vector{Float64}
+end
+ces_grow!(b) = (
+    try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; nothing
+)
+ces_made_length(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x^2
+)
+ces_made_sum(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+ces_made_last(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; b[3] * x^2
+)
+ces_made_changed(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        (e::CESError).b[2] = 9.0
+    end; b[2] * x^2
+)
+ces_made_grown_by_callee(x) = (
+    b = [3.0, 4.0]; try
+        ces_grow_and_throw(b)
+    catch
+    end; b[3] * x^2
+)
+ces_made_in_field(x) = (
+    h = CESHolder([3.0, 4.0]); try
+        ces_throw(h.w)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(h.w) * x^2
+)
+ces_made_either(x) = (
+    b = x > 0 ? [3.0, 4.0] : [1.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+@noinline ces_grown_argument(b) = (ces_grow!(b); length(b) * b[3])
+ces_made_by_caller(x) = ces_grown_argument([3.0, 4.0]) * x^2
+ces_store!(o, f, y) = (o[] = f(y[]); nothing)
+ces_slope(f, x) = autodiff(Reverse, f, Active, Active(x))[1][1]
+
+@testset "An array that changed through the error: $f" for (f, factor, twice) in (
+        (ces_made_length, 3.0, true), (ces_made_sum, 14.0, true), (ces_made_last, 7.0, true),
+        (ces_made_in_field, 14.0, true), (ces_made_either, 14.0, true), (ces_made_grown_by_callee, 7.0, true),
+        # Not differentiated twice: from Julia 1.12 on that raises an error, also without a change of the array's length.
+        (ces_made_changed, 9.0, false), (ces_made_by_caller, 21.0, false),
+    )
+    x = 0.7
+    for mode in (ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
+        found = autodiff(mode, f, Active, Active(x))
+        @test found[2] ≈ factor * x^2
+        @test found[1][1] ≈ 2 * factor * x
+    end
+    out = BatchDuplicated(Ref(0.0), (Ref(1.0), Ref(2.0)))
+    y = BatchDuplicated(Ref(x), (Ref(0.0), Ref(0.0)))
+    autodiff(Reverse, ces_store!, Const, out, Const(f), y)
+    @test y.dval[1][] ≈ 2 * factor * x
+    @test y.dval[2][] ≈ 4 * factor * x
+    twice && @test autodiff(Forward, ces_slope, Const(f), Duplicated(x, 1.0))[1] ≈ 2 * factor
+end
+
 @testset "A function that calls itself, differentiated directly" begin
     want = ces_differences(z -> ces_calls_itself([z[1], z[2]], z[3], 1), [1.2, 2.6, 1.3])
     for mode in CES_REVERSE

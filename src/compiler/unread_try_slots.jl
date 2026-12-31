@@ -297,6 +297,33 @@ function saved_reference(slots::TrySlots, stores::Vector{LLVM.StoreInst})::Union
     return source
 end
 
+# Whether `value` may be an object that this function made. LLVM takes such an object to stay as it is until other
+# code can reach it, and the call that throws is not on LLVM's path to the `catch`. A read there of the reference
+# itself then gives the length and the elements from before the `try`, also if the `catch` or the call changed them
+# through the error. The volatile reload hides which object it is. What an argument or a loaded reference leads to
+# can change in any call, such as the one that enters the `try`.
+function may_be_made_here(@nospecialize(value::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[value]
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if isa(val, LLVM.PHIInst)
+            for (from, _) in val.incoming
+                push!(todo, from)
+            end
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst)
+            push!(todo, val.operands[1])
+        elseif !(isa(val, LLVM.Argument) || isa(val, LLVM.LoadInst) || isa(val, LLVM.Constant))
+            return true
+        end
+    end
+    return false
+end
+
 # If both exits pass on the same reference, Reverse must see the same
 # activity on both sides of the phi. Leave other nullable loads alone.
 # In particular, adding a select to a direct read from a saved root in a
@@ -317,6 +344,7 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
             slot in slots.zeroed && continue
             store = saved_reference(slots, stores)
             store === nothing && continue
+            may_be_made_here(store.operands[1]) && continue
             cleared = false
             for other in stores
                 other == store && continue
@@ -329,7 +357,7 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
         isempty(saved) && return nothing
         for (load, (slot, bytes)) in slots.places
             isa(load, LLVM.LoadInst) && load.volatile && load.value_type == object_type() || continue
-            haskey(saved, slot) && haskey(slots.needed, load) || continue
+            haskey(saved, slot) || continue
             store, cleared = saved[slot]
             # This includes the path straight from entering the handler to
             # its catch, even when the try itself is in a loop.
@@ -348,12 +376,6 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
                 end
             else
                 replace_uses!(load, value)
-                # Nothing needs the load now, but its slot still counts as read: only the
-                # store into it tells LLVM that other code can reach an object made in this
-                # function. Without the store, LLVM gave a read after the `catch` what the
-                # object held before the `try`, though the `catch` had changed it through
-                # the error.
-                delete!(slots.needed, load)
             end
         end
     end
@@ -362,11 +384,11 @@ end
 
 function remove_unread_slots!(f::LLVM.Function, reverse::Bool)::Nothing
     slots = TrySlots(f)
-    find_reads!(slots, f)
     # Forward keeps the implicit edge from a throwing call to its catch.
     # Without the volatile reload, LLVM can fold a read in the catch to
     # the value a mutable object held before the try.
     reverse && forward_try_references!(slots, f)
+    find_reads!(slots, f)
     unread = LLVM.Instruction[]
     for bb in f.blocks, inst in collect(bb.instructions)
         if isa(inst, LLVM.StoreInst) && haskey(slots.places, inst)

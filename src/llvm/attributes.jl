@@ -1123,6 +1123,17 @@ function annotate!(mod::LLVM.Module)
         end
     end
 
+    # From Julia 1.11 on, the element index is worked out from two addresses. Without its
+    # type, Reverse takes that arithmetic for active and refuses the shift in it.
+    for fname in ("jl_genericmemoryref", "ijl_genericmemoryref")
+        if haskey(funcs, fname)
+            for fn in funcs[fname]
+                push!(fn.parameter_attributes[2], LLVM.StringAttribute("enzyme_inactive"))
+                push!(fn.parameter_attributes[2], LLVM.StringAttribute("enzyme_type", "{[-1]:Integer}"))
+            end
+        end
+    end
+
     for fname in ("jl_reshape_array", "ijl_reshape_array")
         if haskey(funcs, fname)
             for fn in funcs[fname]
