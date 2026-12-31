@@ -1,2 +1,2 @@
 summary = "Split Forward reports the unsupported indirect call of a callback that passes its own address on, instead of aborting the compiler"
-libenzyme_build = "cbd1ec6bb53c057cc38e8a74c417be9409437487"
+libenzyme_build = "e5815b8e2f8d83fc609f3a7eeb9e7c7423cad7f6"

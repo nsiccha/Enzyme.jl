@@ -15,16 +15,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   integer or have several types, for example `copyto!(a, b)` with a `Const` array `b` of
   `struct S; n::Int; x::Float64; end`. If the count was known only at run time, it took the numbers in `b` for derivatives
   without an error. With runtime activity, `copyto!` inside one array of such structs no longer stops with an
-  `EnzymeNoTypeError`. Reverse was right. Forward now copies these arrays field by field, as Reverse does.
+  `EnzymeNoTypeError`. Reverse was right. `copyto!` and slices now copy these arrays field by field in Forward too.
   Check for `mixed_number_forward_copies` with `Enzyme.has_dogfood_repair`.
   - Structs with a raw pointer (`Ptr`) beside a number are copied as before: Forward still gives a wrong derivative
     without an error if they come from a constant array and the count is known only at run time.
 - Several C and C++ derivatives need the new libEnzyme build. Use `Enzyme.has_dogfood_repair` to check for each repair.
   - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of the numbers in a struct that also has an
-    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time
-    (`indexed_record_copies`). A struct that also has an array of pointers or integers can still lose them without a
-    warning. So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of
-    whatever the first field is.
+    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time.
+    Forward could take the numbers of a constant `b` for derivatives (`indexed_record_copies`). A struct that also has
+    an array of pointers or integers, a union or plain bytes can still give a wrong derivative without a warning.
+    So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of whatever
+    the first field is.
   - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
     it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
     constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
