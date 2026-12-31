@@ -1094,12 +1094,29 @@ function least_squares_gradient(b, X, y)
     return db
 end
 
+# The shadow of `start` is an array that Enzyme keeps between calls (repair `unread_zero_shadows`).
+function carried(x, start, a, b)
+    state = start
+    for out in (a, b)
+        out .= 0.5 .* state .+ x
+        state = out
+    end
+    return sum(state)
+end
+function carried_gradient(x, start)
+    dx = zero(x)
+    buffer() = Duplicated(zero(x), zero(x))
+    Enzyme.autodiff(Reverse, carried, Active, Duplicated(x, dx), Const(start), buffer(), buffer())
+    return dx
+end
+
 function workload()
     x = [1.0, 2.0, 3.0]
     return (
         gradient_of(through_callee, x), gradient_of(through_forced, x), gradient_of(through_middle, x),
         gradient_of(through_rule, x), split_gradient(x), hessian_vector(x, [1.0, 0.0, 0.0]),
         least_squares_gradient([1.0, 2.0], [1.0 0.0; 0.0 1.0; 1.0 1.0], [1.0, 2.0, 3.0]),
+        carried_gradient(x, [1.0, 1.0, 1.0]),
     )
 end
 
@@ -1130,6 +1147,7 @@ results = (
     R.gradient_of(R.through_callee, x), R.gradient_of(R.through_forced, x), R.gradient_of(R.through_middle, x),
     R.gradient_of(R.through_rule, x), R.split_gradient(x), R.hessian_vector(x, [1.0, 1.0, 0.0, 0.0]),
     R.least_squares_gradient([1.0, 2.0, 3.0], [1.0 2.0 3.0; 4.0 5.0 6.0; 7.0 8.0 10.0; 1.0 0.0 1.0; 0.0 1.0 0.0], [1.0, 0.0, 1.0, 0.0, 1.0]),
+    R.carried_gradient(x, [1.0, 2.0, 3.0, 4.0]),
 )
 stats = Enzyme.Compiler.retained_derivative_stats()
 print(stats.compiled, " ", stats.materialized, " ", isempty(stats.rejected), " ", isempty(stats.absent), " ")
@@ -1145,7 +1163,7 @@ function retained_expected(; changed::Bool)
     d2_callee = changed ? [2.0, 2.0, 0.0, 0.0] : [6 * x[1], 6 * x[2], 0.0, 0.0]
     return vcat(
         d_callee, fill(changed ? 3.0 : 2.0, 4), fill(changed ? 7.0 : 5.0, 4),
-        fill(changed ? 9.0 : 4.0, 4), d_callee, d2_callee, X' * (X * b .- y),
+        fill(changed ? 9.0 : 4.0, 4), d_callee, d2_callee, X' * (X * b .- y), fill(1.5, 4),
     )
 end
 
@@ -1174,7 +1192,7 @@ function retained_session(load_path, setup, expected; threads = 1, preload = "")
 end
 
 # The number of derivatives `RETAINED_CHECK` takes from the image.
-const RETAINED_KINDS = 7
+const RETAINED_KINDS = 8
 
 const RETAINED_ANOTHER_TYPE = """
 using Enzyme, EnzymeRetained
@@ -1216,14 +1234,14 @@ print(stats.compiled, " ", stats.materialized, " ", reason, " ", join(g, " "))
         @testset "a method defined before its first call reaches it" begin
             s = retained_session(load_path, RETAINED_CHANGES, changed)
             @test s.close
-            # Only the least squares gradient does not depend on what changed.
-            retained && @test s.linked == 1
+            # Only the last two gradients do not depend on what changed.
+            retained && @test s.linked == 2
         end
 
         @testset "a package that changes a method reaches it" begin
             s = retained_session(load_path, "using EnzymeRetainedPirate", changed)
             @test s.close
-            retained && @test s.linked == 1
+            retained && @test s.linked == 2
         end
 
         @testset "a method defined after its first call reaches it" begin
@@ -1796,7 +1814,7 @@ end
         @testset "and a method the derivative depends on still reaches it" begin
             s = retained_session(load_path, "$load\n$RETAINED_CHANGES", retained_expected(; changed = true))
             @test s.close
-            retained && @test s.linked == 1
+            retained && @test s.linked == 2
         end
     end
 end
