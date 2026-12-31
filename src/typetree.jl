@@ -481,21 +481,28 @@ function typetree_inner(::Type{Core.SimpleVector}, ctx, dl, seen::TypeTreeTable)
     return tt
 end
 
-function typetree_inner(
-        ::Type{<:Union{Ptr{T}, Core.LLVMPtr{T}}},
-        ctx,
-        dl,
-        seen::TypeTreeTable,
-    ) where {T}
+# The structs of CHOLMOD are mutable types, but a `Ptr` to one never points to an array of references.
+@static if Base.USE_GPL_LIBS
+    is_cholmod_struct(@nospecialize(T))::Bool = T === SparseArrays.LibSuiteSparse.cholmod_dense_struct ||
+        T === SparseArrays.LibSuiteSparse.cholmod_sparse_struct || T === SparseArrays.LibSuiteSparse.cholmod_factor_struct
+else
+    is_cholmod_struct(@nospecialize(T))::Bool = false
+end
+
+# Whether a `Ptr{T}` can point to two kinds of memory: to the fields of a `T`, which is how `unsafe_load` reads it,
+# or, as `pointer(v)` for a `v::Vector{T}`, to references. Before Julia 1.11, no `Ptr` gives the fields of an `Array`.
+function is_ambiguous_pointee(@nospecialize(T))::Bool
+    VERSION < v"1.11-" && T <: Array && return false
+    return Base.isconcretetype(T) && !allocatedinline(T) && !is_cholmod_struct(T)
+end
+
+# The memory that holds the elements of an array with the element type `T`. If they are not stored inline, it
+# holds references to them.
+function element_storage_typetree(@nospecialize(T), ctx, dl, seen::TypeTreeTable)
     tt = copy(typetree(T == UInt8 ? Nothing : T, ctx, dl, seen))
-    @static if Base.USE_GPL_LIBS
-        cholmod_exception = T != SparseArrays.LibSuiteSparse.cholmod_dense_struct && T != SparseArrays.LibSuiteSparse.cholmod_sparse_struct && T != SparseArrays.LibSuiteSparse.cholmod_factor_struct
-    else
-        cholmod_exception = true
-    end
     # Before Julia 1.11, `Array{Float64}` and a union of arrays are described by the array header too.
     described = Base.isconcretetype(T) || (VERSION < v"1.11-" && T <: Array && T != Union{})
-    if !allocatedinline(T) && described && cholmod_exception
+    if !allocatedinline(T) && described && !is_cholmod_struct(T)
         merge!(tt, TypeTree(API.DT_Pointer, ctx))
         only!(tt, -1)
     end
@@ -504,11 +511,24 @@ function typetree_inner(
     return tt
 end
 
+function typetree_inner(
+        ::Type{<:Union{Ptr{T}, Core.LLVMPtr{T}}},
+        ctx,
+        dl,
+        seen::TypeTreeTable,
+    ) where {T}
+    is_ambiguous_pointee(T) || return element_storage_typetree(T, ctx, dl, seen)
+    # The loads and copies through the pointer tell which memory it is.
+    tt = TypeTree(API.DT_Pointer, ctx)
+    only!(tt, -1)
+    return tt
+end
+
 @static if VERSION < v"1.11-"
     function typetree_inner(::Type{<:Array{T}}, ctx, dl, seen::TypeTreeTable) where {T}
         offset = 0
 
-        tt = copy(typetree(Ptr{T}, ctx, dl, seen))
+        tt = element_storage_typetree(T, ctx, dl, seen)
         if !allocatedinline(T) && T != Union{}
             st0 = TypeTree(API.DT_Pointer, -1, ctx)
             only!(st0, -1)
@@ -535,7 +555,7 @@ else
             dl,
             seen::TypeTreeTable,
         ) where {kind, T}
-        tt = copy(typetree(Ptr{T}, ctx, dl, seen))
+        tt = element_storage_typetree(T, ctx, dl, seen)
 
         if !allocatedinline(T) && T != Union{}
             st0 = TypeTree(API.DT_Pointer, -1, ctx)
