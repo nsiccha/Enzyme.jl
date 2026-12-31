@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
+  They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
+  for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
+  function makes itself still stops with these errors. Check for `sleep_calls` with `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations

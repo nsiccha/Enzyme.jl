@@ -136,6 +136,12 @@ end
 function EnzymeRules.inactive_noinl(::typeof(Base.time), args...)
     return nothing
 end
+# `sleep` only waits and returns `nothing`. Its body makes a `Timer` with calls into
+# Julia's event loop that have no derivative rule, so it must not be inlined.
+# `wait` is not inactive: it can run other tasks whose work has a derivative.
+function EnzymeRules.inactive(::typeof(Base.sleep), args...)
+    return nothing
+end
 import Printf as _EnzymePrintf
 function EnzymeRules.inactive_noinl(::typeof(_EnzymePrintf.format), args...)
     return nothing
