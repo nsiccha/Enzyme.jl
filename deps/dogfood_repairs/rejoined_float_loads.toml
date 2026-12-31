@@ -1,0 +1,2 @@
+summary = "Reverse can choose between a Float32 and a Float64 when LLVM reassembles the double from two halves or packs the single into part of a wider value. A read uses the original load if it takes all that load's bits in order."
+tests = ["test/mixed_float_payloads.jl"]

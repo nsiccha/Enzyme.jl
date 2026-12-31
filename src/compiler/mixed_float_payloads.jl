@@ -1436,9 +1436,11 @@ function record_float_facts!(cx::MixedFloats, fn::LLVM.Function)
 end
 
 # Record the floats read from the bits of a merge, a select or a mixed slot, and the PHIs and selects
-# they reach. Returns them in program order, those they reach last.
-function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM.Value}
+# they reach. Return them in program order, those they reach last, and the number of reads
+# restored to a single load.
+function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Tuple{Vector{LLVM.Value}, Int}
     order = LLVM.Value[]
+    rejoined = 0
     # The integer loads, each with the first type of float it is read as, the reads of each load,
     # and the loads that are read as another type as well.
     read_as = Dict{LLVM.LoadInst, LLVM.LLVMType}()
@@ -1457,6 +1459,17 @@ function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM
                     # The bits of the other type, which LLVM may compute before the tag is tested.
                     suspect |= source isa LLVM.Value && is_payload_float(source.value_type) && source.value_type != inst.value_type
                     source isa LLVM.LoadInst || continue
+                    # A choice of Float32 or Float64 can rejoin two halves of the double
+                    # (or), or discard the upper bits of a previous iteration (trunc).
+                    # In either case one run covering the original load in order means
+                    # the cast can use it directly. No second read, and no derivative
+                    # for half a double or for the unused bits carried around the loop.
+                    input = inst.operands[1]
+                    if input isa Union{LLVM.OrInst, LLVM.TruncInst} && length(bits) == 1 && run.kind == FLOAT_BITS_VALUE &&
+                            run.from == 0 && source.value_type == input.value_type
+                        LLVM.API.LLVMSetOperand(inst, 0, source)
+                        rejoined += 1
+                    end
                     push!(reads, (source, inst))
                     get!(read_as, source, inst.value_type) == inst.value_type || push!(read_twice, source)
                 end
@@ -1487,7 +1500,7 @@ function record_float_suspects!(cx::MixedFloats, fn::LLVM.Function)::Vector{LLVM
             push!(order, user)
         end
     end
-    return order
+    return order, rejoined
 end
 
 # What holds where `user`, which reads `read`, has an effect, or `nothing` if it never has one. LLVM
@@ -1602,9 +1615,8 @@ function split_mixed_float_stores!(builder::IRBuilder, cx::MixedFloats, fn::LLVM
 end
 
 function split_mixed_float_reads!(cx::MixedFloats, fn::LLVM.Function)::Int
-    order = record_float_suspects!(cx, fn)
+    order, changed = record_float_suspects!(cx, fn)
     record_float_facts!(cx, fn)
-    changed = 0
     @dispose builder = IRBuilder() begin
         for read in order, use in collect(read.uses)
             user = use.user
