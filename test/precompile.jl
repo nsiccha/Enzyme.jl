@@ -1095,10 +1095,13 @@ function least_squares_gradient(b, X, y)
 end
 
 # The shadow of `start` is an array that Enzyme keeps between calls (repair `unread_zero_shadows`).
-function carried(x, start, a, b)
+function carried(x, start, a, b, steps)
     state = start
-    for out in (a, b)
-        out .= 0.5 .* state .+ x
+    for k in 1:steps
+        out = isodd(k) ? a : b
+        for i in eachindex(state, x, out)
+            out[i] = 0.5 * state[i] + x[i]
+        end
         state = out
     end
     return sum(state)
@@ -1106,7 +1109,7 @@ end
 function carried_gradient(x, start)
     dx = zero(x)
     buffer() = Duplicated(zero(x), zero(x))
-    Enzyme.autodiff(Reverse, carried, Active, Duplicated(x, dx), Const(start), buffer(), buffer())
+    Enzyme.autodiff(Reverse, carried, Active, Duplicated(x, dx), Const(start), buffer(), buffer(), Const(2))
     return dx
 end
 
@@ -1148,6 +1151,8 @@ results = (
     R.gradient_of(R.through_rule, x), R.split_gradient(x), R.hessian_vector(x, [1.0, 1.0, 0.0, 0.0]),
     R.least_squares_gradient([1.0, 2.0, 3.0], [1.0 2.0 3.0; 4.0 5.0 6.0; 7.0 8.0 10.0; 1.0 0.0 1.0; 0.0 1.0 0.0], [1.0, 0.0, 1.0, 0.0, 1.0]),
     R.carried_gradient(x, [1.0, 2.0, 3.0, 4.0]),
+    # Whether that gradient left its shadow for the next one.
+    Float64[any(kept -> any(a -> a isa Vector{Float64} && length(a) == 4, kept.arrays), Enzyme.Compiler.UNREAD_SHADOWS)],
 )
 stats = Enzyme.Compiler.retained_derivative_stats()
 print(stats.compiled, " ", stats.materialized, " ", isempty(stats.rejected), " ", isempty(stats.absent), " ")
@@ -1163,7 +1168,7 @@ function retained_expected(; changed::Bool)
     d2_callee = changed ? [2.0, 2.0, 0.0, 0.0] : [6 * x[1], 6 * x[2], 0.0, 0.0]
     return vcat(
         d_callee, fill(changed ? 3.0 : 2.0, 4), fill(changed ? 7.0 : 5.0, 4),
-        fill(changed ? 9.0 : 4.0, 4), d_callee, d2_callee, X' * (X * b .- y), fill(1.5, 4),
+        fill(changed ? 9.0 : 4.0, 4), d_callee, d2_callee, X' * (X * b .- y), fill(1.5, 4), 1.0,
     )
 end
 

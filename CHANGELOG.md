@@ -17,8 +17,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   Reverse only adds to that copy, and nothing reads what it added, so the derivative now uses an array that an earlier call
   left. Each thread keeps up to 16 such arrays; the GC can free those above 64 KiB. This needs an array of floating-point or
   complex numbers. Forward, runtime activity and derivatives that are differentiated again make a new copy as before, and so
-  does Reverse if a custom rule or a function known only at run time gets the array. A `Const` array used as temporary
-  storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with `Enzyme.has_dogfood_repair`.
+  does Reverse if `reshape`, a custom rule or a function known only at run time gets the array. A `Const` array used as
+  temporary storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations
