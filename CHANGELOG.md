@@ -45,6 +45,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
   for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. Check for
   `sleep_calls` with `Enzyme.has_dogfood_repair`.
+- With the option `Enzyme.API.strictAliasing!(false)`, Reverse could stop on Julia 1.12 with an `EnzymeNoTypeError`
+  ("Cannot deduce type of memset") for a function that broadcasts into an array, such as `b .= 0.5 .* a .+ x`. Julia passes
+  the arrays of such a broadcast in a stack slot that it clears first, and Enzyme did not know that the slot holds
+  references. Enzyme can still print "Cannot deduce type of store" or "of load" with that option off. Check for
+  `cleared_reference_slots` with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
