@@ -82,7 +82,7 @@ end
 # Reuse the check for a box filled only from constant arguments (`boxed_constant_argument`).
 # Before differentiation the proof for its stores and payload copies comes from
 # `ConstantFields`.
-is_constant_value(cf::ConstantFields, arg::LLVM.Argument) = constant_field_derived(cf, arg)
+is_constant_value(cf::ConstantFields, @nospecialize(value::LLVM.Value)) = constant_field_derived(cf, value)
 constant_argument_data(cf::ConstantFields, @nospecialize(ptr::LLVM.Value), enzyme_ctx) =
     constant_field_derived(cf, ptr)
 

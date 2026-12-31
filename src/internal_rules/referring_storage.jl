@@ -8,6 +8,9 @@
 #
 # The numbers in the elements follow the rules for vectors of numbers. The incoming ones are seeds for the final positions, so they
 # stay where they are when the elements move. Reverse moves the derivatives back to where the numbers were.
+#
+# The same holds for elements with integers beside their numbers, such as `struct P; k::Int; w::Float64; end`. The integers move as
+# references do.
 @static if VERSION >= v"1.11-"
     import .Compiler: clear_numbers!, move_numbers!, return_numbers!, has_output_seeds
 
@@ -79,6 +82,24 @@
         return nothing
     end
 
+    # If the derivative is differentiated again, a seed can be zero and its own derivative not. It belongs to a final position, too.
+    # Forward sees it. Reverse finds it only later.
+    function EnzymeRules.forward(
+            config::EnzymeRules.FwdConfig, ::Const{typeof(has_output_seeds)}, ::Type{RT}, shadow::Annotation{<:Vector},
+        ) where {RT}
+        EnzymeRules.needs_primal(config) || return nothing
+        return has_output_seeds(shadow.val) || any(has_output_seeds, array_storage_shadows(shadow))
+    end
+    function EnzymeRules.augmented_primal(
+            config::EnzymeRules.RevConfig, ::Const{typeof(has_output_seeds)}, ::Type{RT}, shadow::Annotation{<:Vector},
+        ) where {RT}
+        primal = EnzymeRules.needs_primal(config) ? !isempty(array_storage_shadows(shadow)) || has_output_seeds(shadow.val) : nothing
+        return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+    end
+    EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(has_output_seeds)}, ::Type{RT}, tape, shadow::Annotation{<:Vector},
+    ) where {RT} = (nothing,)
+
     # Change the shadow as the operation has changed the vector, whose elements began at `old` and begin at `new` now. The shadow can
     # have other room than the vector: `push!` has reserved some in a shadow that it has built. If the shadow stayed in its `Memory`
     # while the vector took a new one, it would delete references that another array on the old `Memory` still needs. So the shadow
@@ -94,6 +115,15 @@
         # The elements after the gap get other positions, but the seeds do not.
         seeds = Memory{T}(undef, rest < n && width != 0 && has_output_seeds(shadow) ? n : 0)
         isempty(seeds) || Base.unsafe_copyto!(seeds, 1, mem, start, n)
+        if isbitstype(T)
+            # Without references, Julia leaves the elements in the places that the vector gives up. Another array can read them, and
+            # Reverse then finds its derivatives there. So no seed stays.
+            if !isempty(seeds)
+                clear_numbers!(mem, start, n)
+            elseif width < 0
+                clear_numbers!(mem, start + count, -width)
+            end
+        end
         shift = Base.memoryrefoffset(new) - Base.memoryrefoffset(old)
         stays = old.mem === new.mem && 1 <= start + shift <= max(length(mem), 1) && start + shift + count - 1 <= length(mem)
         changed = stays ? changed_places(start, n, prefix, width, shift) : (1:0)
@@ -123,21 +153,22 @@
         return ReferringStorage{T}(shadow, before, after, n, prefix, width, first(changed), saved, false)
     end
 
-    function restore_array_storage_shadow(change::ReferringStorage, final_length)
+    function restore_array_storage_shadow(change::ReferringStorage{T}, final_length) where {T}
         change.inactive && return nothing
         shadow, before, after, n = change.shadow, change.before, change.after, change.length
         prefix, width, saved = change.prefix, change.width, change.saved
         # The vector can be longer at the end than it was before. The new elements at its end then need what they refer to.
-        # That is known before the first operation is undone.
-        length(shadow) == final_length && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
+        # That is known before the first operation is undone. Without references, they are zero.
+        grown = isbitstype(T) ? n < final_length || before.mem !== after.mem : length(shadow) == final_length
+        grown && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         rest = prefix - min(width, 0)
         dst, src = Base.memoryrefoffset(before), Base.memoryrefoffset(after)
         # Inside one `Memory`, at most one of the two parts has moved. The derivatives at the places of the new elements belong to the
         # elements of another array that were there before. A store of a new element has taken its own.
         return_numbers!(before.mem, dst, after.mem, src, prefix)
         return_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
-        # The deleted elements have not had a derivative since then.
-        clear_numbers!(before.mem, dst + prefix, rest - prefix)
+        # The deleted elements have not had a derivative since then, unless another array can still read them.
+        isbitstype(T) || clear_numbers!(before.mem, dst + prefix, rest - prefix)
         if !isempty(saved)
             move_numbers!(saved, 1, before.mem, change.first, length(saved))
             Base.unsafe_copyto!(before.mem, change.first, saved, 1, length(saved))

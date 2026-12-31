@@ -56,7 +56,10 @@
     const ARRAY_OWNER_FIELD = ARRAY_MAXSIZE_FIELD + sizeof(Csize_t)
     # `jl_array_flags_t`: how:2, ndims:9, pooled:1, ptrarray:1, hasptr:1, isshared:1, isaligned:1.
     const ARRAY_HOW = 0x0003
+    const ARRAY_DIMENSIONS = 0x07fc
+    const ARRAY_ONE_DIMENSION = 0x0004
     const ARRAY_POINTERS = 0x3000
+    const ARRAY_PTRARRAY = 0x1000
     const ARRAY_ISSHARED = 0x4000
     const ARRAY_ISALIGNED = 0x8000
 
@@ -103,8 +106,10 @@
     # Where the numbers in an element are, for a vector whose elements hold numbers beside references. `nothing` for all other
     # vectors. It does not dispatch, also if the derivative does not know the type of `a`.
     const ElementPlaces = Union{Nothing, Vector{Tuple{Int, DataType}}}
+    # With an argument other than `Any`, Julia would look for the compiled function at run time.
+    @inline element_type_unknown(a) = Base.inferencebarrier((typeof(a)::DataType).parameters[1])
     @inline element_places(a::Vector) =
-        array_field(a, UInt16, ARRAY_FLAGS_FIELD) & ARRAY_POINTERS == 0 ? nothing : element_type_places((typeof(a)::DataType).parameters[1])
+        array_field(a, UInt16, ARRAY_FLAGS_FIELD) & ARRAY_POINTERS == 0 ? nothing : element_type_places(element_type_unknown(a))
     @noinline function element_type_places(@nospecialize(T))::ElementPlaces
         T isa DataType || return nothing
         return Interpreter.holds_references(T) ? number_places(T) : nothing
@@ -119,6 +124,99 @@
     function clear_places!(to::Ptr{Cvoid}, n::UInt, elsz::UInt, places::Vector{Tuple{Int, DataType}})
         for k in 0:(Int(n) - 1), (offset, F) in places
             ccall(:memset, Ptr{Cvoid}, (Ptr{Cvoid}, Cint, Csize_t), to + k * Int(elsz) + offset, 0, Core.sizeof(F))
+        end
+        return nothing
+    end
+    # Where the numbers in the elements of any vector are. As `element_places`, this does not dispatch.
+    @noinline function all_number_places(@nospecialize(T))::Vector{Tuple{Int, DataType}}
+        places = Tuple{Int, DataType}[]
+        T isa DataType || return places
+        if T <: Base.IEEEFloat
+            push!(places, (0, T))
+        elseif Base.allocatedinline(T)
+            number_places!(places, T, 0)
+        end
+        return places
+    end
+    @inline number_places_in(a) = all_number_places(element_type_unknown(a))
+    function add_places!(to::Ptr{Cvoid}, from::Ptr{Cvoid}, n::UInt, elsz::UInt, places::Vector{Tuple{Int, DataType}})
+        for k in 0:(Int(n) - 1), (offset, F) in places
+            at = k * Int(elsz) + offset
+            if F === Float64
+                add_number!(Ptr{Float64}(to + at), Ptr{Float64}(from + at))
+            elseif F === Float32
+                add_number!(Ptr{Float32}(to + at), Ptr{Float32}(from + at))
+            else
+                add_number!(Ptr{Float16}(to + at), Ptr{Float16}(from + at))
+            end
+        end
+        return nothing
+    end
+    @inline add_number!(to::Ptr{F}, from::Ptr{F}) where {F} = unsafe_store!(to, unsafe_load(to) + unsafe_load(from))
+    function places_are_zero(from::Ptr{Cvoid}, n::UInt, elsz::UInt, places::Vector{Tuple{Int, DataType}})::Bool
+        for k in 0:(Int(n) - 1), (offset, F) in places
+            at = from + k * Int(elsz) + offset
+            zero = F === Float64 ? iszero(unsafe_load(Ptr{Float64}(at))) :
+                F === Float32 ? iszero(unsafe_load(Ptr{Float32}(at))) : iszero(unsafe_load(Ptr{Float16}(at)))
+            zero || return false
+        end
+        return true
+    end
+
+    # Whether the last `count` elements hold no seeds. Most vectors have none, and a program can take one element after the other
+    # from a long one. This knows the type of the elements, so it needs no list of places, which takes memory.
+    @inline function last_numbers_are_zero(shadow::Vector{T}, count::Int) where {T}
+        T isa DataType && Base.allocatedinline(T) || return true
+        n, zeros = length(shadow), true
+        GC.@preserve shadow for k in max(0, n - count):(n - 1)
+            zeros &= zero_numbers_at(Ptr{Cvoid}(pointer(shadow)) + k * Base.elsize(shadow), T)
+        end
+        return zeros
+    end
+    last_numbers_are_zero(shadow, count::Int) = true
+
+    # `hide_output_seeds!` and `restore_output_seeds!` for a vector whose elements hold numbers, but are none. The type of the
+    # elements can be unknown to the derivative, so no call here depends on it. A caller passes `Base.inferencebarrier(shadow)`:
+    # with a type other than `Any`, Julia would look for the compiled function at run time. The seeds of what an element refers to
+    # are elsewhere, and its integers are no seeds.
+    @noinline function hide_record_seeds!(@nospecialize(shadow), removed::Int)
+        shadow isa Vector || return nothing
+        state = growth_state()
+        state isa Union{GrowthActive, OutputSeeds} || return nothing
+        places = number_places_in(shadow)
+        isempty(places) && return nothing
+        GC.@preserve shadow begin
+            n, elsz = array_field(shadow, UInt, ARRAY_NROWS_FIELD), UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+            0 < removed <= n || return nothing
+            last = array_field(shadow, Ptr{Cvoid}, 0) + (n - UInt(removed)) * elsz
+            places_are_zero(last, UInt(removed), elsz, places) && return nothing
+            seeds = shared_output_seeds!()::OutputSeeds
+            found = Base.@lock seeds.lock get(seeds.data, shadow, nothing)
+            if found === nothing
+                snapshot = ccall(:jl_array_copy, Any, (Any,), shadow)::Vector
+                Base.@lock seeds.lock begin
+                    @inline setindex!(seeds.data, snapshot, shadow)
+                end
+            end
+            clear_places!(last, UInt(removed), elsz, places)
+        end
+        return nothing
+    end
+    @noinline function restore_record_seeds!(@nospecialize(shadow), added::Int)
+        shadow isa Vector || return nothing
+        state = growth_state()
+        state isa OutputSeeds || return nothing
+        saved = Base.@lock state.lock get(state.data, shadow, nothing)
+        saved === nothing && return nothing
+        saved = saved::Vector
+        places = number_places_in(shadow)
+        GC.@preserve shadow saved begin
+            elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+            n = Int(array_field(shadow, UInt, ARRAY_NROWS_FIELD))
+            first, last = n - added, min(n, Int(array_field(saved, UInt, ARRAY_NROWS_FIELD)))
+            0 <= first < last || return nothing
+            to, from = array_field(shadow, Ptr{Cvoid}, 0) + first * elsz, array_field(saved, Ptr{Cvoid}, 0) + first * elsz
+            copy_places!(to, from, UInt(last - first), elsz, places)
         end
         return nothing
     end
@@ -175,6 +273,43 @@
         return nothing
     end
 
+    # In place of the array that owns the memory of a shadow, and keeps it alive: the derivative has made this shadow itself, as
+    # for `v = vec(m)`. The caller does not know it, so numbers in that memory before the reverse pass are weights of `m`.
+    mutable struct ReshapedShadow
+        const owner::Any
+    end
+
+    """
+        mark_reshaped_shadow!(shadow, primal)
+
+    In an augmented forward pass, after `jl_reshape_array` has made `shadow` of another shadow: let `relocate_grown_shadow!` know.
+    A store of a reference tells the collector about the owner of the memory. So the owner stays if the elements hold references.
+    """
+    function mark_reshaped_shadow!(shadow::Vector, primal)
+        shadow === primal && return nothing
+        GC.@preserve shadow begin
+            flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
+            # A derivative that does not know the type passes arrays with more dimensions, too. They cannot change their length.
+            flags & ARRAY_DIMENSIONS == ARRAY_ONE_DIMENSION || return nothing
+            flags & ARRAY_HOW == 0x0003 && flags & ARRAY_POINTERS == 0 || return nothing
+            owner = unsafe_pointer_to_objref(array_field(shadow, Ptr{Cvoid}, ARRAY_OWNER_FIELD))
+            owner isa Union{String, ReshapedShadow} && return nothing
+            made = ReshapedShadow(owner)
+            GC.@preserve made begin
+                set_array_field!(shadow, ARRAY_OWNER_FIELD, pointer_from_objref(made))
+                mark_array_again!(shadow)
+            end
+        end
+        return nothing
+    end
+    mark_reshaped_shadow!(shadow, primal) = nothing
+
+    @noinline refuse_shared_weights(@nospecialize(T)) = error(
+        "Enzyme cannot tell to which array the derivatives in the shadow of a $T belong: to this vector, which now changes its ",
+        "length, or to an array that it shared its memory with, such as `m` for `vec(m)`. Pass a copy of the vector or shadows ",
+        "that hold only zeros, or use Julia 1.11 or later.",
+    )
+
     """
         relocate_grown_shadow!(shadow, primal, inc, lane, earlier)
 
@@ -182,6 +317,10 @@
     batch lane `lane`: when the shadow must move to grow, move it here and return the record
     `restore_grown_shadow!` needs, linked to `earlier` (the record of the lanes before it, or
     `NO_GROWN_SHADOW_STORAGE`). Else return `earlier` and leave the grow to Julia.
+
+    A vector that shares its memory with another array, such as `vec(m)`, gets memory of its own from Julia when its length
+    changes. Its shadow does so here, also for `inc == 0`, before a function makes the vector shorter. What the reverse pass
+    then adds there belongs to the elements of both arrays, so `restore_grown_shadow!` adds it to the shared memory.
     """
     function relocate_grown_shadow!(shadow::Vector, primal, inc::Int, lane::Int, earlier)
         # A derivative may pass the record untyped; the result's type is that of a record.
@@ -194,22 +333,27 @@
         stores_bits_union(shadow) && return earlier
         GC.@preserve shadow begin
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
-            flags & ARRAY_ISSHARED == 0 || return earlier
+            shared = flags & ARRAY_ISSHARED != 0
+            # Julia raises an error for the array that owns the memory.
+            shared && flags & ARRAY_HOW != 0x0003 && return earlier
             references = flags & ARRAY_POINTERS != 0
             offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
             n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
             maxsize = array_field(shadow, UInt, ARRAY_MAXSIZE_FIELD)
             needed = offset + n + UInt(inc)
-            needed <= maxsize && return earlier
+            !shared && needed <= maxsize && return earlier
             references && element_places(shadow) === nothing && return earlier
             how = flags & ARRAY_HOW
             data = array_field(shadow, Ptr{Cvoid}, 0)
+            elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
+            made_here = false
             keep = if how == 0x0001
                 gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0001)
             elseif how == 0x0003
                 owner = unsafe_pointer_to_objref(array_field(shadow, Ptr{Cvoid}, ARRAY_OWNER_FIELD))
                 # Julia reallocates a String it shares in place of the old one.
                 owner isa String && return earlier
+                made_here = owner isa ReshapedShadow
                 references ? Any[owner, gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002)] : owner
             elseif references
                 keeper = gc_buffer_keeper(shadow, data, offset, maxsize, n, 0x0002)
@@ -218,8 +362,9 @@
             else
                 nothing
             end
-            elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
-            capacity = max(grown_capacity(maxsize), needed)
+            places = shared ? number_places_in(shadow) : nothing
+            places !== nothing && references && !places_are_zero(data, n, elsz, places) && refuse_shared_weights(typeof(shadow))
+            capacity = needed <= maxsize ? maxsize : max(grown_capacity(maxsize), needed)
             # Julia keeps a NUL after byte arrays.
             nbytes = capacity * elsz + (elsz == 1 ? UInt(1) : UInt(0))
             buffer = Libc.malloc(nbytes)
@@ -227,13 +372,38 @@
             elsz == 1 && unsafe_store!(Ptr{UInt8}(buffer + nbytes - 1), 0x00)
             moved = buffer + offset * elsz
             unsafe_copyto!(Ptr{UInt8}(moved), Ptr{UInt8}(data), n * elsz)
+            # Weights that the caller has put there belong to this vector if it is the caller's, else to the other array.
+            places === nothing || clear_places!(made_here ? moved : data, n, elsz, places)
             set_array_field!(shadow, 0, moved)
             set_array_field!(shadow, ARRAY_MAXSIZE_FIELD, capacity)
-            set_array_field!(shadow, ARRAY_FLAGS_FIELD, (flags & ~(ARRAY_HOW | ARRAY_ISALIGNED)) | 0x0002)
+            set_array_field!(shadow, ARRAY_FLAGS_FIELD, (flags & ~(ARRAY_HOW | ARRAY_ISALIGNED | ARRAY_ISSHARED)) | 0x0002)
+            # The collector has looked for the references in shared memory through its owner until now.
+            references && mark_array_again!(shadow)
         end
         return GrownShadowStorage(data, offset, flags, maxsize, n, keep, lane, pointer_from_objref(shadow), earlier)
     end
     relocate_grown_shadow!(shadow, primal, inc, lane, earlier) = earlier
+
+    """
+        separate_hinted_shadow!(shadow, primal, hint, lane, earlier)
+
+    Before `jl_array_sizehint(primal, hint)` in an augmented forward pass: if Julia gives `primal` memory of its own there, do the
+    same for `shadow`, as `relocate_grown_shadow!` does. A hint that needs no more room leaves the memory shared.
+    """
+    function separate_hinted_shadow!(shadow::Vector, primal, hint::Int, lane::Int, earlier)
+        earlier = earlier::GrownShadowStorage
+        shadow === primal && return earlier
+        GC.@preserve shadow primal begin
+            array_field(shadow, UInt16, ARRAY_FLAGS_FIELD) & (ARRAY_ISSHARED | ARRAY_HOW) == ARRAY_ISSHARED | 0x0003 || return earlier
+            used = array_field(primal, UInt32, ARRAY_OFFSET_FIELD) + array_field(primal, UInt, ARRAY_NROWS_FIELD)
+            max(hint % UInt, used) > array_field(primal, UInt, ARRAY_MAXSIZE_FIELD) || return earlier
+        end
+        separate = relocate_grown_shadow!(shadow, primal, 0, lane, earlier)
+        # Vectors of nothing but references. The derivatives are in what these refer to, so there is nothing to put back.
+        separate === earlier && ccall(:jl_array_grow_end, Cvoid, (Any, UInt), shadow, 0)
+        return separate
+    end
+    separate_hinted_shadow!(shadow, primal, hint, lane, earlier) = earlier
 
     """
         restore_grown_shadow!(shadow, lane, moved)
@@ -246,7 +416,8 @@
     function restore_grown_shadow!(shadow::Vector, lane::Int, moved)
         moved = moved::GrownShadowStorage
         while moved !== NO_GROWN_SHADOW_STORAGE
-            moved.lane == lane && moved.array == pointer_from_objref(shadow) &&
+            # A record of deleted elements has no storage.
+            moved.lane == lane && moved.array == pointer_from_objref(shadow) && moved.data != C_NULL &&
                 return restore_grown_storage!(shadow, moved)
             moved = moved.next
         end
@@ -261,7 +432,9 @@
             offset = array_field(shadow, UInt32, ARRAY_OFFSET_FIELD)
             flags = array_field(shadow, UInt16, ARRAY_FLAGS_FIELD)
             places = element_places(shadow)
-            if places !== nothing
+            if saved.flags & ARRAY_ISSHARED != 0
+                add_places!(saved.data, data, saved.retained, elsz, number_places_in(shadow))
+            elseif places !== nothing
                 copy_places!(saved.data, data, saved.retained, elsz, places)
             else
                 unsafe_copyto!(Ptr{UInt8}(saved.data), Ptr{UInt8}(data), saved.retained * elsz)
@@ -284,8 +457,8 @@
     """
         save_deleted_elements(shadow, primal, removed, lane, earlier)
 
-    Before `jl_array_del_end(shadow, removed)` in an augmented forward pass: if the elements hold numbers beside references,
-    return a record of the elements that it deletes, linked to `earlier` as in `relocate_grown_shadow!`. Else return `earlier`.
+    Before `jl_array_del_end(shadow, removed)` in an augmented forward pass: if the elements hold references,
+    return a record of the elements that it deletes, with zeros for the numbers beside them, linked to `earlier` as in `relocate_grown_shadow!`. Else return `earlier`.
     """
     function save_deleted_elements(shadow::Vector, primal, removed::Int, lane::Int, earlier)
         earlier = earlier::GrownShadowStorage
@@ -293,7 +466,7 @@
         GC.@preserve shadow begin
             places = element_places(shadow)
             n = array_field(shadow, UInt, ARRAY_NROWS_FIELD)
-            places === nothing && return earlier
+            array_field(shadow, UInt16, ARRAY_FLAGS_FIELD) & ARRAY_POINTERS == 0 && return earlier
             0 < removed <= n || return earlier
             deleted = ccall(:jl_alloc_array_1d, Any, (Any, Int), typeof(shadow), removed)::typeof(shadow)
             GC.@preserve deleted begin
@@ -301,7 +474,7 @@
                 to, from = array_field(deleted, Ptr{Cvoid}, 0), array_field(shadow, Ptr{Cvoid}, 0) + (n - removed) * elsz
                 # `deleted` is new, so this needs no write barrier.
                 unsafe_copyto!(Ptr{UInt8}(to), Ptr{UInt8}(from), removed * elsz)
-                clear_places!(to, UInt(removed), elsz, places)
+                places === nothing || clear_places!(to, UInt(removed), elsz, places)
             end
         end
         return GrownShadowStorage(C_NULL, 0, 0, 0, n, deleted, lane, pointer_from_objref(shadow), earlier)
@@ -316,7 +489,7 @@
     function restore_deleted_elements!(shadow::Vector, lane::Int, saved)
         saved = saved::GrownShadowStorage
         while saved !== NO_GROWN_SHADOW_STORAGE
-            if saved.lane == lane && saved.array == pointer_from_objref(shadow)
+            if saved.lane == lane && saved.array == pointer_from_objref(shadow) && saved.data == C_NULL
                 deleted = saved.keep::typeof(shadow)
                 GC.@preserve shadow deleted begin
                     elsz = UInt(array_field(shadow, UInt16, ARRAY_ELSIZE_FIELD))
@@ -354,7 +527,8 @@
     EnzymeRules.inactive_type(::Type{GrownShadowStorage}) = true
 
     function EnzymeRules.forward(
-            config::EnzymeRules.FwdConfig, f::Const{<:Union{typeof(relocate_grown_shadow!), typeof(save_deleted_elements)}}, ::Type{RT},
+            config::EnzymeRules.FwdConfig, f::Const{<:Union{typeof(relocate_grown_shadow!), typeof(separate_hinted_shadow!), typeof(save_deleted_elements)}},
+            ::Type{RT},
             shadow::Annotation, primal::Annotation, inc::Annotation, lane::Annotation,
             earlier::Annotation,
         ) where {RT}
@@ -370,6 +544,29 @@
         end
         return EnzymeRules.needs_primal(config) ? moved : nothing
     end
+
+    # Each tangent is an array that the outer derivative has made of the tangent of the other shadow. An outer Reverse finds this
+    # call for each reshaped array, whether it changes its length or not.
+    function mark_reshaped_tangents!(shadow::Annotation, primal::Annotation)
+        mark_reshaped_shadow!(shadow.val, primal.val)
+        tangents = grown_shadow_tangents(shadow)
+        for w in eachindex(tangents)
+            tangents[w] === shadow.val || mark_reshaped_shadow!(tangents[w], grown_shadow_tangent(primal, w))
+        end
+        return nothing
+    end
+    EnzymeRules.forward(
+        ::EnzymeRules.FwdConfig, ::Const{typeof(mark_reshaped_shadow!)}, ::Type{RT}, shadow::Annotation, primal::Annotation,
+    ) where {RT} = mark_reshaped_tangents!(shadow, primal)
+    function EnzymeRules.augmented_primal(
+            ::EnzymeRules.RevConfig, ::Const{typeof(mark_reshaped_shadow!)}, ::Type{RT}, shadow::Annotation, primal::Annotation,
+        ) where {RT}
+        mark_reshaped_tangents!(shadow, primal)
+        return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+    end
+    EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(mark_reshaped_shadow!)}, ::Type{RT}, tape, shadow::Annotation, primal::Annotation,
+    ) where {RT} = (nothing, nothing)
 
     function EnzymeRules.forward(
             config::EnzymeRules.FwdConfig, f::Const{<:Union{typeof(restore_grown_shadow!), typeof(restore_deleted_elements!)}}, ::Type{RT},

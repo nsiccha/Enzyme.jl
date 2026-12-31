@@ -114,12 +114,10 @@ end
 @testset "Reverse through vector growth, $T" for T in (Float64, Float32)
     h = T(0.125)
     k = T(0.7)
-    # Before Julia 1.11 front and middle growth call separate C runtime
-    # functions. The MemoryRef rules only apply to Julia's implementations.
-    shifted = VERSION >= v"1.11-" ? (
-            :pushfirst, :prepend, :insert, :insert_third, :hint_front,
-            :hint_end, :hint_prepend, :hint_insert, :single_front,
-        ) : ()
+    shifted = (:pushfirst, :prepend, :insert, :insert_third, :single_front)
+    if VERSION >= v"1.11-"
+        shifted = (shifted..., :hint_front, :hint_end, :hint_prepend, :hint_insert)
+    end
     @testset "$op" for op in (
             :tuple, :singleton, :pair, :vector, :generator, :separate, :resize,
             :literal, :local_vector, :local_tuple, :hint, :once, :undef, :kept, shifted...,
@@ -156,97 +154,108 @@ end
     @test dx2 ≈ expected
 end
 
-@static if VERSION >= v"1.11-"
-    function insert_and_sum!(v, k, ::Val{op}) where {op}
-        if op === :push
-            push!(v, k)
-        elseif op === :front
-            pushfirst!(v, k)
-        else
-            insert!(v, op, k)
-        end
-        return sum_squares(v)
+function insert_and_sum!(v, k, ::Val{op}) where {op}
+    if op === :push
+        push!(v, k)
+    elseif op === :front
+        pushfirst!(v, k)
+    else
+        insert!(v, op, k)
     end
+    return sum_squares(v)
+end
 
-    # Start at either end of a larger Memory. Growth can shift elements
-    # through overlapping ranges, or move them without allocating.
-    function at_offset(values, offset)
+# Start at either end of a larger Memory. Growth can shift elements
+# through overlapping ranges, or move them without allocating.
+function at_offset(values, offset)
+    @static if VERSION >= v"1.11-"
         mem = zeros(eltype(values), 32).ref.mem
         v = Base.wrap(Array, Base.memoryref(mem, offset), length(values))
-        return copyto!(v, values)
+    else
+        v = zeros(eltype(values), 32)
+        # Julia moves a vector back if more than 13 of 20 elements in front of it are unused.
+        Base._deletebeg!(v, min(offset, 20) - 1)
+        resize!(v, length(values))
     end
+    return copyto!(v, values)
+end
 
-    @testset "Insertion restores the caller's shadow" begin
-        for (op, offset) in ((:push, 27), (:front, 1), (:front, 7), (2, 7), (5, 1), (3, 27))
-            values = collect(1.0:6.0)
-            x, dx = at_offset(values, offset), at_offset(zero(values), offset)
-            before = dx.ref
-            g = autodiff(Reverse, insert_and_sum!, Active, Duplicated(x, dx), Active(4.0), Const(Val(op)))
-            @test g[1][2] ≈ 8.0
+@testset "Insertion restores the caller's shadow" begin
+    for (op, offset) in ((:push, 27), (:front, 1), (:front, 7), (2, 7), (5, 1), (3, 27))
+        values = collect(1.0:6.0)
+        x, dx = at_offset(values, offset), at_offset(zero(values), offset)
+        before = @static VERSION >= v"1.11-" ? dx.ref : pointer(dx)
+        g = autodiff(Reverse, insert_and_sum!, Active, Duplicated(x, dx), Active(4.0), Const(Val(op)))
+        @test g[1][2] ≈ 8.0
+        @static if VERSION >= v"1.11-"
             if offset + length(values) <= length(before.mem)
                 @test dx.ref === before
             end
-            @test dx ≈ [2 .* values; 0.0]
-            @test length(x) == 7
+        else
+            if min(offset, 20) + length(values) <= 32
+                @test pointer(dx) === before
+            end
         end
+        @test dx ≈ [2 .* values; 0.0]
+        @test length(x) == 7
     end
+end
 
-    # These vectors start with three elements and no spare capacity. Exercise
-    # both reusing the slots and forcing the next growth to move the storage.
-    function regrow(x, ::Val{op}, ::Val{move}) where {op, move}
-        v = [x[1], 2 * x[1], 3 * x[1]]
-        if op === :pop_push
-            a = pop!(v)
-            push!(v, a * x[2])
-            move && push!(v, a)
-        elseif op === :push_pop
-            move || sizehint!(v, 8)
-            push!(v, x[2])
-            a = pop!(v)
-            return a * sum(abs2, v)
-        elseif op === :resize
-            resize!(v, 2)
-            resize!(v, move ? 4 : 3)
-            v[3] = x[2]
-            move && (v[4] = x[1])
-        elseif op === :front
-            a = popfirst!(v)
-            pushfirst!(v, a * x[2])
-            move && pushfirst!(v, a)
-        elseif op === :empty
-            empty!(v)
-            push!(v, x[2])
-            move && push!(v, x[1], x[1], x[2])
-        end
-        return sum(abs2, v)
+# These vectors start with three elements and no spare capacity. Exercise
+# both reusing the slots and forcing the next growth to move the storage.
+function regrow(x, ::Val{op}, ::Val{move}) where {op, move}
+    v = [x[1], 2 * x[1], 3 * x[1]]
+    if op === :pop_push
+        a = pop!(v)
+        push!(v, a * x[2])
+        move && push!(v, a)
+    elseif op === :push_pop
+        move || sizehint!(v, 8)
+        push!(v, x[2])
+        a = pop!(v)
+        return a * sum(abs2, v)
+    elseif op === :resize
+        resize!(v, 2)
+        resize!(v, move ? 4 : 3)
+        v[3] = x[2]
+        move && (v[4] = x[1])
+    elseif op === :front
+        a = popfirst!(v)
+        pushfirst!(v, a * x[2])
+        move && pushfirst!(v, a)
+    elseif op === :empty
+        empty!(v)
+        push!(v, x[2])
+        move && push!(v, x[1], x[1], x[2])
     end
+    return sum(abs2, v)
+end
 
-    function regrow_outputs!(out, x, op, move)
-        out[1] = regrow(x, op, move)
-        out[2] = 3 * out[1]
-        return nothing
-    end
+function regrow_outputs!(out, x, op, move)
+    out[1] = regrow(x, op, move)
+    out[2] = 3 * out[1]
+    return nothing
+end
 
-    function check_regrowth(x, op, move)
-        expected = similar(x)
-        for i in eachindex(x)
-            lo, hi = copy(x), copy(x)
-            h = eltype(x)(0.125)
-            lo[i] -= h
-            hi[i] += h
-            expected[i] = (regrow(hi, op, move) - regrow(lo, op, move)) / (2h)
-        end
-        dx = zero(x)
-        autodiff(Reverse, regrow, Active, Duplicated(x, dx), Const(op), Const(move))
-        out = BatchDuplicated(zero(x), (eltype(x)[1, 0], eltype(x)[0, 1]))
-        lanes = (zero(x), zero(x))
-        autodiff(Reverse, regrow_outputs!, Const, out, BatchDuplicated(x, lanes), Const(op), Const(move))
-        @test dx ≈ expected
-        @test lanes[1] ≈ expected
-        @test lanes[2] ≈ 3 .* expected
+function check_regrowth(x, op, move)
+    expected = similar(x)
+    for i in eachindex(x)
+        lo, hi = copy(x), copy(x)
+        h = eltype(x)(0.125)
+        lo[i] -= h
+        hi[i] += h
+        expected[i] = (regrow(hi, op, move) - regrow(lo, op, move)) / (2h)
     end
+    dx = zero(x)
+    autodiff(Reverse, regrow, Active, Duplicated(x, dx), Const(op), Const(move))
+    out = BatchDuplicated(zero(x), (eltype(x)[1, 0], eltype(x)[0, 1]))
+    lanes = (zero(x), zero(x))
+    autodiff(Reverse, regrow_outputs!, Const, out, BatchDuplicated(x, lanes), Const(op), Const(move))
+    @test dx ≈ expected
+    @test lanes[1] ≈ expected
+    return @test lanes[2] ≈ 3 .* expected
+end
 
-    @testset "Growth and shortening, $T, $op, reallocate=$move" for T in (Float64, Float32), op in (:pop_push, :push_pop, :resize, :front, :empty), move in (false, true)
-        check_regrowth(T[0.6, 1.3], Val(op), Val(move))
-    end
+@testset "Growth and shortening, $T, $op, reallocate=$move" for T in (Float64, Float32), op in (:pop_push, :push_pop, :resize, :front, :empty), move in (false, true)
+    check_regrowth(T[0.6, 1.3], Val(op), Val(move))
 end

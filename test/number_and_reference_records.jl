@@ -2,8 +2,8 @@ using Enzyme, Test, Random
 
 # A vector of structs that hold a number and an array: the numbers are in the memory of the vector, and so are their derivatives.
 # Reverse lost them, or left them in another element, if the function made the vector longer or shorter.
-# On Julia 1.10, Reverse has no rules for `popfirst!`, `pushfirst!`, `insert!` and `deleteat!`, and the shadow does not get longer.
-const NAR_ALL = VERSION >= v"1.11-"
+# On Julia 1.10, the shadow does not get longer. Julia raises an error if the array whose memory another one shares changes its length.
+const NAR_LONGER = VERSION >= v"1.11-"
 struct NARPoint
     w::Float64
     v::Vector{Float64}
@@ -29,9 +29,17 @@ struct NARGap
     v::Vector{Float64}
 end
 NARGap(w, v::Vector{Float64}) = NARGap(0.5f0, w, v)
+# An integer beside the numbers, and no array.
+struct NARCounted
+    k::Int
+    w::Float64
+    a::Float64
+end
+NARCounted(w, v::Vector{Float64}) = NARCounted(7, w, v[1])
 nar_number(x) = x.w
 nar_number(x::NARNested) = x.p[2]
 nar_array(x) = x.v
+nar_array(x::NARCounted) = (x.a,)
 nar_array(x::NARNested) = x.u::Vector{Float64}
 nar_value(x) = nar_number(x) * nar_array(x)[1]
 @noinline nar_first(v) = nar_value(v[1])
@@ -169,18 +177,18 @@ function nar_untyped_mix(v)
     return a * nar_sum(v)
 end
 const NAR_PROGRAMS = (
-    nar_pop, nar_push, nar_append, nar_resize, nar_stack, nar_sizehint, nar_untyped_pushes, nar_untyped_fill, (
-        NAR_ALL ? (
-                nar_task_pushes, nar_untyped_popfirst, nar_untyped_mix,
-                nar_popfirst, nar_sum_popfirst, nar_popfirst_twice, nar_deleteat, nar_delete_range, nar_pushfirst, nar_insert, nar_loop,
-                nar_queue,
-            ) : ()
-    )...,
+    nar_pop, nar_push, nar_append, nar_resize, nar_stack, nar_sizehint, nar_untyped_pushes, nar_untyped_fill,
+    nar_task_pushes, nar_untyped_popfirst, nar_untyped_mix,
+    nar_popfirst, nar_sum_popfirst, nar_popfirst_twice, nar_deleteat, nar_delete_range, nar_pushfirst, nar_insert, nar_loop,
+    nar_queue,
 )
 # The function makes the vector itself.
 nar_inside(v, f) = f(copy(v))
 
 nar_elements(::Type{T}, ws, as) where {T} = T[T(w, [a, a]) for (w, a) in zip(ws, as)]
+# The derivatives of the arrays, which were in `arrays` before the call, or those of the numbers in their place.
+nar_array_slopes(arrays, d) = first.(arrays)
+nar_array_slopes(arrays, d::Vector{NARCounted}) = first.(nar_array.(d))
 nar_numbers(v, n) = [(nar_number(v[i]), nar_array(v[i])[1]) for i in 1:n]
 const NAR_W, NAR_A = [1.5, 2.5, 3.5, 4.5], [0.7, -0.4, 1.1, 0.9]
 function nar_slopes(f, ::Type{T}) where {T}
@@ -204,7 +212,7 @@ const NAR_COPIES = filter(in((nar_push, nar_insert, nar_queue, nar_resize)), col
         v, d = nar_elements(T, NAR_W, NAR_A), zeros4()
         autodiff(Reverse, f, Active, Duplicated(v, d))
         @test right(d)
-        @test length(d) == (NAR_ALL ? max(4, length(v)) : 4)
+        @test length(d) == (NAR_LONGER ? max(4, length(v)) : 4)
         # The elements past those of the input have derivatives of zero, and what they refer to.
         @test all(i -> iszero(nar_number(d[i])) && length(nar_array(d[i])) == 2, 5:length(d))
     end
@@ -272,7 +280,7 @@ function nar_random_program(rng, n, m)
     numbers, arrays = zeros(n + m), zeros(n + m)
     for _ in 1:rand(rng, 1:20)
         len = length(at)
-        k = rand(rng, NAR_ALL ? (len == 0 ? (2, 5, 11) : 1:11) : (len == 0 ? (2, 11) : (1, 1, 2, 3, 3, 8, 11)))
+        k = rand(rng, len == 0 ? (2, 5, 11) : 1:11)
         i, j, c = rand(rng, 1:max(len, 1)), rand(rng, 1:m), rand(rng, 1:3)
         if k == 1
             numbers[at[i]] += c
@@ -325,12 +333,12 @@ function nar_random_check(::Type{T}, seed, mode, removed, weighted) where {T}
     # `v[i] = v[j]` puts the array of another element into the shadow, too.
     darrays = [nar_array.(d); nar_array.(dpool)]
     autodiff(mode, nar_program!, Active, Duplicated(v, d), Duplicated(pool, dpool), Const(ops))
-    length(d) == (NAR_ALL ? max(n, length(at)) : n) || return false
-    return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && first.(darrays) == arrays
+    length(d) == (NAR_LONGER ? max(n, length(at)) : n) || return false
+    return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && nar_array_slopes(darrays, [d[1:n]; dpool]) == arrays
 end
-@testset "random programs with $T, runtime activity $(mode != Reverse)" for T in (NARPoint, NARNested, NARGap),
+@testset "random programs with $T, runtime activity $(mode != Reverse)" for T in (NARPoint, NARNested, NARGap, NARCounted),
         mode in (Reverse, set_runtime_activity(Reverse))
-    @testset "$removed removed elements, weights $weighted" for removed in (0, 5), weighted in (NAR_ALL ? (false, true) : (false,))
+    @testset "$removed removed elements, weights $weighted" for removed in (0, 5), weighted in (false, true)
         @test filter(seed -> !nar_random_check(T, seed, mode, removed, weighted), 1:200) == []
     end
 end
@@ -410,10 +418,10 @@ function nar_shared_check(::Type{T}, seed, mode, weighted, room = 0) where {T}
     darrays = [nar_array.(d); nar_array.(dpool)]
     nar_with_room!(d, room)
     autodiff(mode, nar_shared_program!, Active, Duplicated(v, d), Duplicated(pool, dpool), Const(ops))
-    return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && first.(darrays) == arrays
+    return [nar_number.(d[1:n]); nar_number.(dpool)] == numbers && nar_array_slopes(darrays, [d[1:n]; dpool]) == arrays
 end
-@static if NAR_ALL
-    @testset "random programs with a second array, weights $weighted, $T" for T in (NARPoint, NARMiddle), weighted in (false, true)
+@static if VERSION >= v"1.11-"
+    @testset "random programs with a second array, weights $weighted, $T" for T in (NARPoint, NARMiddle, NARCounted), weighted in (false, true)
         @test filter(seed -> !nar_shared_check(T, seed, Reverse, weighted), 1:200) == []
         @test filter(seed -> !nar_shared_check(T, seed, Reverse, weighted, mod(seed, 3) + 1), 201:500) == []
     end
@@ -432,7 +440,7 @@ end
         end
         return s
     end
-    @testset "a shadow with room $room, $T, $f" for T in (NARPoint, NARMiddle), room in 0:3,
+    @testset "a shadow with room $room, $T, $f" for T in (NARPoint, NARMiddle, NARCounted), room in 0:3,
             f in (nar_first_leaves, nar_hint_moves, nar_front_then_grow)
 
         v, d = nar_elements(T, [2.0, 3.0, 5.0, 7.0], [1.5, 0.5, 2.5, 0.8]), nar_elements(T, zeros(4), zeros(4))
@@ -440,9 +448,9 @@ end
         nar_with_room!(d, room)
         autodiff(Reverse, f, Active, Duplicated(v, d))
         @test nar_number.(d[1:4]) == [1.5 * 3 * 0.5, 0.5 * 2 * 1.5, 0, 0]
-        @test first.(darrays) == [2 * 3 * 0.5, 3 * 2 * 1.5, 0, 0]
+        @test nar_array_slopes(darrays, d[1:4]) == [2 * 3 * 0.5, 3 * 2 * 1.5, 0, 0]
     end
-    @testset "two calls with one shadow, $T" for T in (NARPoint, NARMiddle)
+    @testset "two calls with one shadow, $T" for T in (NARPoint, NARMiddle, NARCounted)
         d = nar_elements(T, zeros(4), zeros(4))
         for _ in 1:2
             # The first call leaves the shadow with room at its end.
@@ -451,7 +459,7 @@ end
             darrays = nar_array.(d)
             autodiff(Reverse, nar_front_then_grow, Active, Duplicated(nar_elements(T, [2.0, 3.0, 5.0, 7.0], [1.5, 0.5, 2.5, 0.8]), d))
             @test nar_number.(d[1:4]) == [2.25, 1.5, 0, 0]
-            @test first.(darrays) == [3, 9, 0, 0]
+            @test nar_array_slopes(darrays, d[1:4]) == [3, 9, 0, 0]
         end
     end
 end
@@ -460,8 +468,8 @@ end
 nar_hint!(v, first, shrink) = (sizehint!(v, 50; first, shrink); nothing)
 nar_hint_first!(v, first, shrink) = (sizehint!(v, 50; first = true); pushfirst!(v, v[2]); nothing)
 nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothing)
-@static if NAR_ALL
-    @testset "weights and sizehint! with first = $first, shrink = $shrink, $T, $f" for T in (NARPoint, NARNested, NARMiddle),
+@static if VERSION >= v"1.11-"
+    @testset "weights and sizehint! with first = $first, shrink = $shrink, $T, $f" for T in (NARPoint, NARNested, NARMiddle, NARCounted),
             first in (false, true), shrink in (false, true), (f, want) in (
                 (nar_hint!, [1, 2, 3, 4]), (nar_hint_first!, [2, 1 + 3, 4, 0]), (nar_prepend!, [2 + 3, 1 + 4, 0, 0]),
             )
@@ -484,7 +492,7 @@ nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothin
         push!(v, v[1])
         return 3 * nar_number(m[7]) + nar_number(v[1]) + 5 * nar_number(v[2]) + 7 * nar_number(v[3])
     end
-    @testset "another array at the old places, $T" for T in (NARPoint, NARMiddle)
+    @testset "another array at the old places, $T" for T in (NARPoint, NARMiddle, NARCounted)
         v, d = nar_elements(T, 1.0:8.0, ones(8)), nar_elements(T, zeros(8), zeros(8))
         autodiff(Reverse, nar_old_places, Active, Duplicated(v, d))
         @test nar_number.(d) == [0, 0, 0, 0, 0, 0, 3 + 1 + 7, 5]
@@ -499,7 +507,7 @@ nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothin
         push!(v, v[1])
         return 3 * nar_total(m[7]) * nar_total(v[1]) + nar_total(v[3])^2
     end
-    @testset "another array reads the old elements, room $room, weights $weighted, $T" for T in (NARPoint, NARMiddle), room in 0:3,
+    @testset "another array reads the old elements, room $room, weights $weighted, $T" for T in (NARPoint, NARMiddle, NARCounted), room in 0:3,
             weighted in (false, true)
 
         v, weights = nar_elements(T, 1.0:8.0, fill(0.5, 8)), weighted ? collect(1.0:8.0) : zeros(8)
@@ -509,7 +517,7 @@ nar_prepend!(v, first, shrink) = (prepend!(v, (x for x in (v[2], v[1]))); nothin
         autodiff(Reverse, nar_old_elements, Active, Duplicated(v, d))
         # 4 t^2 with t = 7.0 * 0.5. The final vector has the elements 7, 8 and 7.
         @test nar_number.(d[1:8]) == [0, 0, 0, 0, 0, 0, 14 + weights[1] + weights[3], weights[2]]
-        @test first.(darrays) == [0, 0, 0, 0, 0, 0, 196, 0]
+        @test nar_array_slopes(darrays, d[1:8]) == [0, 0, 0, 0, 0, 0, 196, 0]
     end
 
     # Two forward parts for the same vector, and a vector that the caller makes longer between the two halves.
@@ -594,8 +602,6 @@ nar_const_queue(x, u) = (
 @testset "$f, a new vector of structs with a constant array, $mode" for (f, factor) in (
             (nar_const_pushed, 1.0), (nar_const_loop, 55.0), (nar_const_front, 1.0), (nar_const_appended, 5.0), (nar_const_queue, 55.0),
         ), mode in (Reverse, set_runtime_activity(Reverse))
-    # Julia 1.10 has no rule for these two.
-    VERSION < v"1.11-" && f in (nar_const_front, nar_const_queue) && continue
     d, u = [0.0], [0.5]
     autodiff(mode, Const(f), Active, Duplicated([1.3], d), Const(u))
     @test d ≈ [factor * 2 * 1.3 * 0.5]

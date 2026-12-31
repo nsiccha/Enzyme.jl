@@ -7,6 +7,37 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.10, Enzyme now differentiates `insert!`, `pushfirst!`, `popfirst!`, `deleteat!` and other functions that add or
+  remove elements in front of others, in Forward and Reverse. They stopped with an `EnzymeNoDerivativeError`, and so did
+  functions that call them, such as some products of sparse matrices. As on later versions of Julia, the shadow of an
+  argument has the elements of the input at their old positions after Reverse. The functions still stop with an error if
+  the elements are a small union of numbers, such as `Union{Float64, Missing}`. Check for `julia110_array_shifts` with
+  `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Forward over Reverse no longer loses the derivative of a copy such as `copyto!` or `append!` if the type of the
+  vector is only known when the program runs, as for `v = r[]` with `r::Ref{Any}`. **The second derivative was wrong, without an
+  error.** The reverse step of the copy keeps only addresses, and the outer derivative took them for constants. Julia 1.11 and
+  later did not have this error. Check for `copied_address_tangents` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer writes into constant data if the program puts it into one of several wrapper types, chosen at run time, and
+  passes that on. On Julia 1.10, `mul!` does this with a constant `Symmetric` or `Hermitian` sparse matrix. The gradient was right, but
+  **Reverse added derivatives to the entries of the constant matrix itself, without an error**, so every later result with that
+  matrix was wrong. With `set_runtime_activity`, this did not happen. Check for `merged_constant_boxes` with
+  `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse no longer loses gradients if a vector shares its memory with a matrix, as after `v = vec(m)`, and then
+  changes its length with `push!`, `pop!`, `resize!`, `sizehint!` or the like. Julia gives the vector memory of its own at that point, and
+  what Reverse had collected there did not get back to `m`. **Such a function now returns another gradient**: it was wrong
+  before, without an error. Check for `julia110_array_shifts`, too.
+- On Julia 1.10, Reverse keeps the derivatives that the shadow of an argument already holds if the function removes elements of
+  that vector and adds others, also for complex numbers, tuples and structs. Only vectors of floating-point numbers kept them;
+  for the others, **the gradient was silently too small**. Check for `julia110_array_shifts`, too.
+- On Julia 1.11 and later, Reverse no longer gives a wrong gradient if a vector shares its memory with another array, as after
+  `v = vec(m)`, its elements hold an integer beside a number, as in `struct P; k::Int; w::Float64; end`, and `popfirst!`,
+  `deleteat!` or the like removes elements in front of others. If the function read `m` afterwards, **its gradient was shifted
+  by one place, without an error**. Such vectors now follow the rules for elements that hold references. For both, Forward over
+  Reverse also keeps the derivative of a weight in the shadow that is zero itself. Check for
+  `shared_integer_records` with `Enzyme.has_dogfood_repair`.
+- Forward over Reverse no longer stops with an `EnzymeNoDerivativeError` ("cannot handle unknown binary operator") if only one
+  branch of a function needs an integer for its reverse pass. This happened on Julia 1.12 for the length of a vector in
+  `insert!(v, length(v), a)` if another branch removes elements. Check for `repeated_tape_reads` with `Enzyme.has_dogfood_repair`.
 - Reverse could raise `EnzymeNoTypeError` in a loop that selects a `Float32` or a `Float64`. LLVM can split
   the double into two integers and put its bits back together (Julia 1.10), or pack the single into the
   low half of a wider value (Julia 1.12). Enzyme now uses the original load when all its bits reach the
@@ -38,8 +69,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   decides this for each read, and gives no type to one that can be either. On Julia 1.10, it also differentiates a function
   that is not inlined and reads such a reference as a `Ptr{Cvoid}`. Reverse also silently lost a gradient if
   `unsafe_copyto!(p, q, 1)` copied a reference to a mutable object into a `Const` array. It now raises an
-  `EnzymeRuntimeActivityError`, except on Julia 1.10 if a function that is not inlined does the copy. Check for
-  `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
+  `EnzymeRuntimeActivityError`. Check for `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
 - Repeated Forward over Reverse calls now release each direction's copy of the
   buffers that Reverse uses for nested loops with variable trip counts. A lookup
   such as `findfirst` inside a loop could retain native memory on every call
