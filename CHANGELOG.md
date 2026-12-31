@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can differentiate a loop that chooses between an integer and a floating-point number at run time,
+  for example `c == 1 ? x[1] : x[2]` for a tuple `x::Tuple{Int8,Float64}`. When the loop carried the chosen
+  number and the test separately, Enzyme could report that a floating-point number was copied in parts
+  (Julia 1.10) or that it could not deduce a type (Julia 1.12). It now uses the test to separate the two
+  values before type analysis. Check for this repair with `Enzyme.has_dogfood_repair(:loop_selected_payloads)`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an

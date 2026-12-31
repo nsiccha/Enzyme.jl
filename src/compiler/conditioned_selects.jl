@@ -646,6 +646,32 @@ function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM
     return edge
 end
 
+# Loop rotation can move the selection to each incoming edge. The loop then
+# carries both the selected bits and their test:
+#   bits = phi(select(a, x, i), select(b, y, j))
+#   test = phi(a, b)
+# A use on the true arm of test reads phi(x, y), and the false arm reads
+# phi(i, j). Match the edges by predecessor, not by their order. Keep the
+# PHI even on a backedge whose operand is also available in this iteration.
+function conditioned_select_phi!(edge_phis, phi::LLVM.PHIInst, test::LLVM.PHIInst, taken::Bool)
+    phi.parent == test.parent && 2 <= length(phi.incoming) <= 8 || return phi
+    number_payload(phi) || return phi
+    for (input, pred) in phi.incoming
+        input isa LLVM.SelectInst && input.operands[1] == phi_value_from(test, pred) || return phi
+    end
+    key = (phi, taken)
+    haskey(edge_phis, key) && return edge_phis[key]
+    @dispose builder = IRBuilder() begin
+        position!(builder, LLVM.before(phi))
+        edge = phi!(builder, phi.value_type, "phi.selected")
+        for (input, pred) in phi.incoming
+            push!(edge.incoming, (input.operands[taken ? 2 : 3], pred))
+        end
+        edge_phis[key] = edge
+        return edge
+    end
+end
+
 # Arithmetic that has no effect but its result and cannot trap, whatever its operands:
 # every unary and binary operator but integer division and remainder.
 function nontrapping_arithmetic(@nospecialize(inst::LLVM.Instruction))
@@ -689,6 +715,8 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
             replacement === nothing || return replacement
         end
         return payload ? conditioned_edge_phi!(edge_phis, value, blocks, sides, selected) : value
+    elseif value isa LLVM.PHIInst && local_condition isa LLVM.PHIInst
+        return conditioned_select_phi!(edge_phis, value, local_condition, local_taken)
     elseif value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
         input = value.operands[1]
         replacement = specialize_conditioned_select!(builder, input, user, local_condition, local_taken, tree, tests, domains, proofs, phis, edge_phis, depth - 1)
