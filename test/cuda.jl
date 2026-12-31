@@ -287,6 +287,40 @@ end
     @test all(dA .≈ -sin(1.0f0))
 end
 
+# The rules give another derivative than the code of the functions, which is 2.
+cuda_ruled(x) = 2 * x
+@noinline cuda_ruled_kept(x) = 2 * x
+for f in (:cuda_ruled, :cuda_ruled_kept)
+    @eval begin
+        # The reverse pass reads what this saves.
+        Enzyme.EnzymeRules.augmented_primal(c, f::Const{typeof($f)}, ::Type{<:Active}, x::Active) =
+            Enzyme.EnzymeRules.AugmentedReturn(Enzyme.EnzymeRules.needs_primal(c) ? f.val(x.val) : nothing, nothing, sin(x.val))
+        Enzyme.EnzymeRules.reverse(c, ::Const{typeof($f)}, d::Active, tape, x::Active) = (6 * tape * d.val,)
+        Enzyme.EnzymeRules.forward(c, ::Const{typeof($f)}, ::Type{<:Annotation}, x::Duplicated) = 6 * sin(x.val) * x.dval
+    end
+end
+cuda_inactive(x) = 3 * x
+Enzyme.EnzymeRules.inactive(::typeof(cuda_inactive), args...) = nothing
+cuda_calls_ruled(x) = cuda_ruled(x) + cuda_inactive(x)
+cuda_calls_ruled_kept(x) = cuda_ruled_kept(x) + cuda_inactive(x)
+
+function rule_slopes!(rev, fwd, x, f)
+    i = threadIdx().x
+    if i <= length(x)
+        @inbounds rev[i] = autodiff_deferred(Reverse, Const(f), Active, Active(x[i]))[1][1]
+        @inbounds fwd[i] = autodiff_deferred(Forward, Const(f), Duplicated, Duplicated(x[i], one(x[i])))[1]
+    end
+    return nothing
+end
+
+@testset "custom rules in a kernel, $f, $T" for f in (cuda_ruled, cuda_ruled_kept, cuda_calls_ruled, cuda_calls_ruled_kept), T in (Float32, Float64)
+    x = T[0.3, 0.7]
+    rev, fwd = CUDA.zeros(T, 2), CUDA.zeros(T, 2)
+    @cuda threads = 2 rule_slopes!(rev, fwd, CuArray(x), f)
+    @test Array(rev) ≈ 6 .* sin.(x)
+    @test Array(fwd) ≈ 6 .* sin.(x)
+end
+
 function val_kernel!(_, ::Val{N}) where {N}
     return nothing
 end

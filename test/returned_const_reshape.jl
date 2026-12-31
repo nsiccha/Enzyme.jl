@@ -119,7 +119,29 @@ function rcr_product(data, out, x)
     return matrix[1, 2] * out[1]
 end
 
+@noinline function rcr_copy_and_reshape(a)
+    v = copy(a)
+    return v, reshape(v, (3, 1))
+end
+
+rcr_constant_copy(q, w) = sum(q .* first(rcr_copy_and_reshape(w)))
+rcr_active_copy(q, w) = sum(last(rcr_copy_and_reshape(q .* w)))
+
 @testset "A helper returns a reshaped constant array" begin
+    @testset "A copy and a reshape sharing its storage" begin
+        # Reverse needs to know that Julia 1.10's jl_reshape_array keeps the
+        # storage alive even when the caller uses only the unreshaped copy.
+        q = [1.0, 0.5, 2.0]
+        w = [1.5, 4.0, 1.2]
+        saved_q, saved_w = copy(q), copy(w)
+        for f in (rcr_constant_copy, rcr_active_copy)
+            dq = zero(q)
+            autodiff(Reverse, f, Active, Duplicated(q, dq), Const(w))
+            @test dq ≈ saved_w
+            @test q == saved_q
+            @test w == saved_w
+        end
+    end
     for kind in (:read, :field, :mixed, :write, :other, :external, :aggregate, :inactive)
         @testset "$kind" begin
             returned_reshape_marks(kind)
