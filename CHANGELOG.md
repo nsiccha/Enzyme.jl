@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
+  and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. LinearAlgebra leaves
+  such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
+  values stay the ones that Julia computes, also beside `Inf` and `NaN`, and a constant scale still takes the short way.
+  This needs a real or complex floating-point scale and an output `C` or `y` that is not sparse. Check for `scale_slopes`
+  with `Enzyme.has_dogfood_repair`.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
