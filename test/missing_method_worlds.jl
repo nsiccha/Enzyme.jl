@@ -87,8 +87,8 @@ end
 
 @testset "An ambiguous call that a later method decides" begin
     @testset "$g" for (g, right) in LOOKUPS
-        f = HIDDEN[] = Core.eval(Module(gensym(:Fresh)), :(f(x::AbstractVector{Float64}) = 1.0))
-        define(f, :(x::Vector{<:Any}), :(2.0))
+        f = HIDDEN[] = Core.eval(Module(gensym(:Fresh)), :(f(x::Union{Vector{Float64}, Int}) = 1.0))
+        define(f, :(x::Union{Vector{Float64}, String}), :(2.0))
         @test Base.invokelatest(outcome, g, f) === MethodError
         define(f, :(x::Vector{Float64}), SQUARE)
         @test Base.invokelatest(outcome, g, f) == right
