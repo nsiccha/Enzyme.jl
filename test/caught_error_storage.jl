@@ -1047,12 +1047,36 @@ ces_grown_length(b, x) = (
 )
 ces_grown_slope(x) = autodiff(Reverse, ces_grown_length, Active, Const([3.0, 4.0]), Active(x))[1][2]
 
+# The struct comes from a function with a rule, whose code the derivative of the derivative inlines.
+struct CESTwoMade
+    w::Vector{Float64}
+    v::Vector{Float64}
+end
+ces_make_with_rule(x) = CESTwoMade([x, 4.0], [x])
+function EnzymeRules.augmented_primal(config, ::Const{typeof(ces_make_with_rule)}, ::Type{<:Annotation}, x::Active)
+    shadow = CESTwoMade(zeros(2), zeros(1))
+    primal = EnzymeRules.needs_primal(config) ? ces_make_with_rule(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, EnzymeRules.needs_shadow(config) ? shadow : nothing, shadow)
+end
+function EnzymeRules.reverse(config, ::Const{typeof(ces_make_with_rule)}, ::Type{<:Annotation}, tape, x::Active)
+    return (tape.w[1] + tape.v[1],)
+end
+ces_from_rule(x) = (
+    m = ces_make_with_rule(x); b = m.w; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+
 @testset "An array that grew in an inner derivative" begin
     @test ces_grown_slope(0.7) ≈ 4.2
     @test autodiff(Forward, ces_grown_slope, Duplicated(0.7, 1.0))[1] ≈ 6
     @test autodiff(Reverse, ces_grown_slope, Active, Active(0.7))[1][1] ≈ 6
     @test ces_slope(ces_from_struct, 0.7) ≈ 4.2
     @test autodiff(Forward, ces_slope, Const(ces_from_struct), Duplicated(0.7, 1.0))[1] ≈ 6
+    @test ces_slope(ces_from_rule, 0.7) ≈ 3 * 0.7^2 + 22 * 0.7
+    @test autodiff(Forward, ces_slope, Const(ces_from_rule), Duplicated(0.7, 1.0))[1] ≈ 6 * 0.7 + 22
 end
 
 @testset "A function that calls itself, differentiated directly" begin
