@@ -51,6 +51,8 @@ import Enzyme:
     add_method_set_edge!,
     lookup_world,
     bound_worlds!,
+    tracked_generated_body,
+    missing_method_body,
     splatcall,
     _safe_string,
     _safe_show_backtrace
