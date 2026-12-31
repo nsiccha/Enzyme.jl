@@ -127,6 +127,33 @@ end
     end
 end
 
+# The reverse of copyto! replaces a temporary packed cache with the one
+# on the tape. Its final free still reads the temporary buffer's pointer
+# until the compiler removes that free.
+function repeated_block_copy(x, n)
+    y = copy(x)
+    for k in 2:n
+        copyto!(y, 1:(k - 1), 2:k, y, 2:k, 1:(k - 1))
+    end
+    return sum(abs2, y)
+end
+
+@testset "Replacing a local packed cache with a tape during copyto!" begin
+    x = [sin(i * j) for i in 1:6, j in 1:6]
+    g = zero(x)
+    autodiff(Reverse, Const(repeated_block_copy), Active, Duplicated(x, g), Const(6))
+    # Apply the same copies to linear indices to count where each element ends up.
+    source = collect(LinearIndices(x))
+    for k in 2:6
+        source[1:(k - 1), 2:k] = source[2:k, 1:(k - 1)]
+    end
+    expected = zero(x)
+    for i in source
+        expected[i] += 2x[i]
+    end
+    @test g ≈ expected
+end
+
 function augmented_allocation_sites(f, argtypes)
     io = IOBuffer()
     Enzyme.Compiler.enzyme_code_llvm(io, f, Active, argtypes; raw = true, dump_module = true, debuginfo = :none, mode = Enzyme.API.DEM_ReverseModePrimal)

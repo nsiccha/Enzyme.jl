@@ -17,6 +17,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_copyto!(p, q, 1)` copied a reference to a mutable object into a `Const` array. It now raises an
   `EnzymeRuntimeActivityError`, except on Julia 1.10 if a function that is not inlined does the copy. Check for
   `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
+- Repeated Forward over Reverse calls now release each direction's copy of the
+  buffers that Reverse uses for nested loops with variable trip counts. A lookup
+  such as `findfirst` inside a loop could retain native memory on every call
+  even when the gradient and its directional derivatives were correct.
+  Check with `Enzyme.has_dogfood_repair(:packed_cache_buffer_frees)`.
 - `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
   `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
   and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a

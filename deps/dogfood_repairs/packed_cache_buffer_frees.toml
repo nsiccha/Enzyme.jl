@@ -1,0 +1,3 @@
+summary = "Forward over Reverse frees each direction's copy of a packed loop cache even when its offset table is constant"
+libenzyme_build = "b6486132aee052209452f6386de13697ccbaf662"
+tests = ["test/forward_over_reverse_memory.jl", "test/split_cache_groups.jl"]
