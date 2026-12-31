@@ -14,6 +14,8 @@ struct TrySlots
     # checks the derivative of a slot after an exception: see `LOST_UPDATE_CHECK`.
     places::Dict{LLVM.Instruction, Tuple{LLVM.AllocaInst, UnitRange{Int}}}
     stores::Dict{LLVM.AllocaInst, Vector{LLVM.StoreInst}}
+    # A memset is a write too, even though it carries no derivative.
+    zeroed::Set{LLVM.AllocaInst}
     read::Dict{LLVM.AllocaInst, BitSet}
     # The bytes of each value that are used for more than a copy, and those whose sources are not known yet.
     needed::Dict{LLVM.Instruction, BitSet}
@@ -27,6 +29,7 @@ function TrySlots(f::LLVM.Function)
         LLVM.datalayout(f.parent),
         Dict{LLVM.Instruction, Tuple{LLVM.AllocaInst, UnitRange{Int}}}(),
         Dict{LLVM.AllocaInst, Vector{LLVM.StoreInst}}(),
+        Set{LLVM.AllocaInst}(),
         Dict{LLVM.AllocaInst, BitSet}(),
         Dict{LLVM.Instruction, BitSet}(),
         Tuple{LLVM.Instruction, BitSet}[],
@@ -60,7 +63,9 @@ function add_slot!(slots::TrySlots, slot::LLVM.AllocaInst)::Nothing
                 push!(found, (user, slot_bytes(slots.dl, at, user.operands[1].value_type)))
             elseif called_function_name(user) == LOST_UPDATE_CHECK && length(user.arguments) == 2
                 push!(found, (user, slot_bytes(slots.dl, at, user.arguments[2].value_type)))
-            elseif !(isa(user, LLVM.CallInst) && ignores_frame(user, ptr))
+            elseif isa(user, LLVM.CallInst) && ignores_frame(user, ptr)
+                startswith(called_function_name(user), "llvm.memset.") && push!(slots.zeroed, slot)
+            else
                 return nothing
             end
         end
@@ -252,12 +257,12 @@ function load_used_members!(slots::TrySlots, load::LLVM.LoadInst)::Nothing
 end
 
 """
-    remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+    remove_unread_try_slots!(mod::LLVM.Module, reverse::Bool)::Nothing
 
 In each function with a `try`, remove the stores into stack slots, and the parts of them, that the
 function only copies to other slots.
 """
-function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
+function remove_unread_try_slots!(mod::LLVM.Module, reverse::Bool)::Nothing
     entries = handler_entries(mod)
     isempty(entries) && return nothing
     seen = Set{LLVM.Function}()
@@ -265,13 +270,186 @@ function remove_unread_try_slots!(mod::LLVM.Module)::Nothing
         f = entry.parent.parent
         f in seen && continue
         push!(seen, f)
-        remove_unread_slots!(f)
+        remove_unread_slots!(f, reverse)
     end
     return nothing
 end
 
-function remove_unread_slots!(f::LLVM.Function)::Nothing
+# Julia saves even an unchanged reference for a catch. When the only use of
+# the saved array is to overwrite an element with a constant, activity
+# analysis can discard the shadow of the slot. Reverse then leaves the old
+# element's adjoint in place, or sees different activities on the two paths.
+#
+# Look for a single store of a reference, apart from initialisation and
+# clears of exactly the same bytes. In particular, do not forward a reference
+# if the try can assign another object to the variable.
+function saved_reference(slots::TrySlots, stores::Vector{LLVM.StoreInst})::Union{Nothing, LLVM.StoreInst}
+    isempty(stores) && return nothing
+    bytes = last(slots.places[first(stores)])
+    source = nothing
+    for store in stores
+        last(slots.places[store]) == bytes || return nothing
+        value = store.operands[1]
+        isa(value, LLVM.Constant) && LLVM.isnull(value) && continue
+        source === nothing && store.volatile && value.value_type == object_type() || return nothing
+        source = store
+    end
+    return source
+end
+
+# Whether `value` may be an object that this function made. LLVM takes such an object to stay as it is until other
+# code can reach it, and the call that throws is not on LLVM's path to the `catch`. A read there of the reference
+# itself then gives the length and the elements from before the `try`, also if the `catch` or the call changed them
+# through the error. A reference in a stack slot, such as in a returned struct, counts too: LLVM can turn a load of it
+# into the object. What an argument or any other loaded reference leads to can change in any call, such as the one that
+# enters the `try`, and a volatile load hides which object it gives.
+function may_be_made_here(@nospecialize(value::LLVM.Value))::Bool
+    seen = Set{LLVM.Value}()
+    todo = LLVM.Value[value]
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if isa(val, LLVM.PHIInst)
+            for (from, _) in val.incoming
+                push!(todo, from)
+            end
+        elseif isa(val, LLVM.SelectInst)
+            push!(todo, val.operands[2], val.operands[3])
+        elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst)
+            push!(todo, val.operands[1])
+        elseif isa(val, LLVM.LoadInst)
+            val.volatile || !isa(first(constant_field_pointer(val.operands[1])), LLVM.AllocaInst) || return true
+        elseif !(isa(val, LLVM.Argument) || isa(val, LLVM.Constant))
+            return true
+        end
+    end
+    return false
+end
+
+# Take out of `stores` one that no other one in there dominates.
+function take_first_store!(stores::Vector{LLVM.StoreInst}, tree::LLVM.DomTree)::LLVM.StoreInst
+    first_store = stores[1]
+    for store in stores
+        store != first_store && instruction_dominates(tree, store, first_store) && (first_store = store)
+    end
+    return popat!(stores, findfirst(==(first_store), stores)::Int)
+end
+
+# Read the reference that `store` saves in `slot` back once, right after the store, and use it from there on in place of
+# the stored one. The reloads for the `catch` then give the same reference as every other use, and LLVM still does not
+# know which object it is (`may_be_made_here`). `nothing` if no reload of it has a use.
+function read_saved_reference!(
+        slots::TrySlots, tree::LLVM.DomTree, slot::LLVM.AllocaInst, store::LLVM.StoreInst,
+    )::Union{Nothing, LLVM.LoadInst}
+    bytes = last(slots.places[store])
+    reloaded = false
+    for (load, (from, at)) in slots.places
+        isa(load, LLVM.LoadInst) && from == slot && at == bytes && load.volatile || continue
+        load.value_type == object_type() && !isempty(load.uses) && instruction_dominates(tree, store, load) || continue
+        reloaded = true
+        break
+    end
+    reloaded || return nothing
+    value = store.operands[1]
+    users = LLVM.Instruction[use.user for use in value.uses]
+    early = @dispose builder = LLVM.IRBuilder() begin
+        position!(builder, LLVM.after(store))
+        load!(builder, value.value_type, store.operands[2])
+    end
+    early.volatile = true
+    LLVM.alignment!(early, LLVM.alignment(store))
+    slots.places[early] = (slot, bytes)
+    for user in users
+        user == store && continue
+        if isa(user, LLVM.PHIInst)
+            for (i, (from, block)) in enumerate(collect(user.incoming))
+                from == value && instruction_dominates(tree, early, block.terminator) && (user.operands[i] = early)
+            end
+        elseif instruction_dominates(tree, early, user)
+            for i in eachindex(user.operands)
+                user.operands[i] == value && (user.operands[i] = early)
+            end
+        end
+    end
+    return early
+end
+
+# If both exits pass on the same reference, Reverse must see the same
+# activity on both sides of the phi. Leave other nullable loads alone.
+# In particular, adding a select to a direct read from a saved root in a
+# nested catch can make type analysis fail to converge (ts_around).
+function rejoins_reference(load::LLVM.LoadInst, @nospecialize(value::LLVM.Value))::Bool
+    isempty(load.uses) && return false
+    for use in load.uses
+        phi = use.user
+        isa(phi, LLVM.PHIInst) && length(phi.operands) == 2 && value in phi.operands || return false
+    end
+    return true
+end
+
+function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
+    saved = Dict{LLVM.AllocaInst, Tuple{LLVM.StoreInst, Bool}}()
+    @dispose tree = LLVM.DomTree(f) begin
+        for (slot, stores) in slots.stores
+            slot in slots.zeroed && continue
+            store = saved_reference(slots, stores)
+            store === nothing && continue
+            cleared = false
+            for other in stores
+                other == store && continue
+                other.parent == first(f.blocks) && instruction_dominates(tree, other, store) && continue
+                cleared = true
+                break
+            end
+            saved[slot] = (store, cleared)
+        end
+        isempty(saved) && return nothing
+        references = Dict{LLVM.AllocaInst, LLVM.Value}()
+        # From the first store on: if two variables hold the same array, the second one then saves what the first one
+        # gave, and both use the same read.
+        stores = LLVM.StoreInst[first(entry) for entry in values(saved)]
+        while !isempty(stores)
+            store = take_first_store!(stores, tree)
+            may_be_made_here(store.operands[1]) || continue
+            slot = first(slots.places[store])
+            early = read_saved_reference!(slots, tree, slot, store)
+            early === nothing || (references[slot] = early)
+        end
+        for (load, (slot, bytes)) in slots.places
+            isa(load, LLVM.LoadInst) && load.volatile && load.value_type == object_type() || continue
+            haskey(saved, slot) || continue
+            store, cleared = saved[slot]
+            # This includes the path straight from entering the handler to
+            # its catch, even when the try itself is in a loop.
+            last(slots.places[store]) == bytes && instruction_dominates(tree, store, load) || continue
+            value = get(references, slot, store.operands[1])
+            load == value && continue
+            if cleared && !haskey(load.metadata, "nonnull")
+                rejoins_reference(load, value) || continue
+                # Julia 1.13 clears the slot on both exits. Keep the actual
+                # load for the null test, since LLVM cannot see a throw's edge.
+                @dispose builder = LLVM.IRBuilder() begin
+                    position!(builder, LLVM.after(load))
+                    test = icmp!(builder, LLVM.IntPredicate.EQ, load, no_object())
+                    chosen = select!(builder, test, no_object(), value)
+                    replace_uses!(load, chosen)
+                    test.operands[1] = load
+                end
+            else
+                replace_uses!(load, value)
+            end
+        end
+    end
+    return nothing
+end
+
+function remove_unread_slots!(f::LLVM.Function, reverse::Bool)::Nothing
     slots = TrySlots(f)
+    # Forward keeps the implicit edge from a throwing call to its catch.
+    # Without the volatile reload, LLVM can fold a read in the catch to
+    # the value a mutable object held before the try.
+    reverse && forward_try_references!(slots, f)
     find_reads!(slots, f)
     unread = LLVM.Instruction[]
     for bb in f.blocks, inst in collect(bb.instructions)

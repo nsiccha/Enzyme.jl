@@ -149,6 +149,83 @@ end
     end
 end
 
+@testset "A loop carries the selected number and its test separately" begin
+    LLVM.Context() do ctx
+        # The two PHIs list the same edges in opposite orders. Only a test
+        # that agrees on both edges can separate the two kinds of number.
+        for matched in (true, false)
+            tag = matched ? "%next" : "%other"
+            mod = parse(
+                LLVM.Module, """
+                declare void @observe(i64)
+                define double @test(i1 %first, i1 %next, i1 %other, i1 %again, i64 %x, i64 %y, i64 %i, i64 %j) {
+                entry:
+                    %start = select i1 %first, i64 %x, i64 %i
+                    br label %loop
+                loop:
+                    %payload = phi i64 [ %start, %entry ], [ %step, %back ]
+                    %tag = phi i1 [ $tag, %back ], [ %first, %entry ]
+                    call void @observe(i64 %payload)
+                    %asfloat = bitcast i64 %payload to double
+                    %asint = sitofp i64 %payload to double
+                    %result = select i1 %tag, double %asfloat, double %asint
+                    br i1 %again, label %back, label %exit
+                back:
+                    %step = select i1 %next, i64 %y, i64 %j
+                    br label %loop
+                exit:
+                    ret double %result
+                }
+                """
+            )
+            @test Enzyme.Compiler.simplify_conditioned_selects!(mod) == (matched ? 2 : 0)
+            LLVM.verify(mod)
+            insts = named_instructions(mod)
+            @test only(calls_in(mod, "loop")).operands[1] == insts["payload"]
+            result = insts["result"]
+            floats = result.operands[2].operands[1]
+            integers = result.operands[3].operands[1]
+            if matched
+                @test incoming_from(floats, "entry").name == "x"
+                @test incoming_from(floats, "back").name == "y"
+                @test incoming_from(integers, "entry").name == "i"
+                @test incoming_from(integers, "back").name == "j"
+            else
+                @test floats == integers == insts["payload"]
+            end
+        end
+    end
+end
+
+@inline payload_column(x, c) = c == 1 ? x[1] : x[2]
+
+# Keep the tuple in memory in the callee. The bounds check on the second
+# read lets LLVM rotate the loop between choosing and using a column.
+@noinline function payload_squares(x, columns, offsets)
+    total = 0.0
+    for c in columns
+        total += (payload_column(x, c) - offsets[c])^2
+    end
+    return total
+end
+
+payload_total(x, columns, offsets) = payload_squares(x, columns, offsets)
+
+@testset "Integer and floating-point columns in a loop" begin
+    x = (Int8(-2), 3.25)
+    offsets = [0.5, 1.0]
+    for columns in (Int[], [1], [2], [1, 2, 2, 1, 2], [2, 1, 1, 2, 1])
+        n1, n2 = count(==(1), columns), count(==(2), columns)
+        doffsets = zero(offsets)
+        grad, result = autodiff(
+            ReverseWithPrimal, payload_total, Active, Active(x), Const(columns), Duplicated(offsets, doffsets),
+        )
+        @test result == 2.5^2 * n1 + 2.25^2 * n2
+        @test grad[1] == (0, 4.5 * n2)
+        @test doffsets == [5.0 * n1, -4.5 * n2]
+    end
+end
+
 # Only a number that is read as both an integer and a float is the payload of a
 # union. A merge of two floats, or of two references, keeps the treatment it had:
 # nothing here has two layouts.

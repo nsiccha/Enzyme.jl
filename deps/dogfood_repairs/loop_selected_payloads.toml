@@ -1,0 +1,2 @@
+summary = "Reverse differentiates a loop that chooses an integer or a float at run time, such as a column of a tuple, when the loop carries the selected number and the test that chose it separately"
+tests = ["test/branch_union_payloads.jl"]

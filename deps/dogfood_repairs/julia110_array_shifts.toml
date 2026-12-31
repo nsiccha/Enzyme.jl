@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Enzyme differentiates insert!, pushfirst!, popfirst! and deleteat!, and other functions that add or remove elements in front of others, instead of raising EnzymeNoDerivativeError. Reverse keeps the gradients of a vector that shares its memory with a matrix and changes its length, and the derivatives that the shadow of a vector of complex numbers, tuples or structs holds before the call"
+tests = ["test/array_shifts.jl", "test/vector_growth.jl", "test/vector_resize.jl", "test/number_and_reference_records.jl", "test/rules/internal_rules/sorting.jl"]

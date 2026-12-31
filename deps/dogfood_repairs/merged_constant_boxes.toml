@@ -1,0 +1,2 @@
+summary = "Reverse leaves constant data alone if a call whose method is chosen at run time gets it in one of several wrappers, as in a product with a constant Symmetric sparse matrix"
+tests = ["test/typeunstable.jl"]

@@ -125,7 +125,10 @@ end
 @noinline function hide_output_seeds!(shadow, primal, removed::Int)
     shadow === primal && return nothing
     @static if VERSION < v"1.11-"
-        shadow isa FloatWorkspaceVector || return nothing
+        if !(shadow isa FloatWorkspaceVector)
+            last_numbers_are_zero(shadow, removed) && return nothing
+            return hide_record_seeds!(Base.inferencebarrier(shadow), removed)
+        end
     end
     state = growth_state()
     state isa Union{GrowthActive, OutputSeeds} || return nothing
@@ -155,11 +158,11 @@ end
 
 @noinline function restore_output_seeds!(shadow, primal, added::Int)
     shadow === primal && return nothing
-    @static if VERSION < v"1.11-"
-        shadow isa FloatWorkspaceVector || return nothing
-    end
     state = growth_state()
     state isa OutputSeeds || return nothing
+    @static if VERSION < v"1.11-"
+        shadow isa FloatWorkspaceVector || return restore_record_seeds!(Base.inferencebarrier(shadow), added)
+    end
     saved = (Base.@lock state.lock get(state.data, shadow, nothing))::Union{Nothing, typeof(shadow)}
     saved === nothing && return nothing
     Base.@lock state.lock delete!(state.zeros, shadow)

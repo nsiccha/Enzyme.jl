@@ -10,6 +10,70 @@ using Enzyme.Compiler: LLVM
 
 mixed_float_changes(mod) = Enzyme.Compiler.split_mixed_float_payloads!(mod.functions["test"])
 
+@testset "A double reassembled from the two halves of a load" begin
+    LLVM.Context() do ctx
+        for high in ("%x", "%y")
+            mod = parse(
+                LLVM.Module, """
+                define double @test(i64* %a, i64* %b, i32 %small, i1 %which) {
+                entry:
+                    %x = load i64, i64* %a
+                    %y = load i64, i64* %b
+                    %lo = trunc i64 %x to i32
+                    %shift = lshr i64 $high, 32
+                    %hi = trunc i64 %shift to i32
+                    %upper = zext i32 %hi to i64
+                    %left = shl i64 %upper, 32
+                    %right = zext i32 %lo to i64
+                    %joined = or i64 %left, %right
+                    %wide = bitcast i64 %joined to double
+                    %single = bitcast i32 %small to float
+                    %narrow = fpext float %single to double
+                    %result = select i1 %which, double %wide, double %narrow
+                    ret double %result
+                }
+                """
+            )
+            @test mixed_float_changes(mod) == (high == "%x" ? 1 : 0)
+            LLVM.verify(mod)
+            insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
+            @test insts["wide"].operands[1] == insts[high == "%x" ? "x" : "joined"]
+            @test haskey(insts, "lo") == (high != "%x")
+        end
+    end
+end
+
+@testset "A single packed into the low bits of a wider value" begin
+    LLVM.Context() do ctx
+        # A mask that keeps even one low bit can change the number.
+        for mask in (-4294967296, -4294967295)
+            mod = parse(
+                LLVM.Module, """
+                define double @test(i32* %a, i64 %prev, i64 %big, i1 %which) {
+                entry:
+                    %x = load i32, i32* %a
+                    %extended = zext i32 %x to i64
+                    %upper = and i64 %prev, $mask
+                    %packed = or i64 %upper, %extended
+                    %low = trunc i64 %packed to i32
+                    %single = bitcast i32 %low to float
+                    %narrow = fpext float %single to double
+                    %wide = bitcast i64 %big to double
+                    %result = select i1 %which, double %wide, double %narrow
+                    ret double %result
+                }
+                """
+            )
+            clean = iseven(mask)
+            @test mixed_float_changes(mod) == (clean ? 1 : 0)
+            LLVM.verify(mod)
+            insts = Dict(inst.name => inst for bb in (mod.functions["test"]).blocks for inst in bb.instructions)
+            @test insts["single"].operands[1] == insts[clean ? "x" : "low"]
+            @test haskey(insts, "packed") == !clean
+        end
+    end
+end
+
 function integers_left(mod)
     count = 0
     for bb in (mod.functions["test"]).blocks, inst in bb.instructions
@@ -1024,4 +1088,5 @@ end
 @testset "The repair is registered" begin
     @test Enzyme.has_dogfood_repair(:mixed_float_payloads)
     @test Enzyme.has_dogfood_repair(:mixed_float_integer_stores)
+    @test Enzyme.has_dogfood_repair(:rejoined_float_loads)
 end

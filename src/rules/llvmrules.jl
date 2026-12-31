@@ -1293,7 +1293,12 @@ end
 end
 
 @register_aug function arrayreshape_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
-    arrayreshape_fwd(B, orig, gutils, normalR, shadowR)
+    needed = unsafe_load(shadowR) != C_NULL
+    constant = arrayreshape_fwd(B, orig, gutils, normalR, shadowR)
+    @static if VERSION < v"1.11-"
+        needed && !constant && mark_reshaped_shadows!(B, gutils, orig, LLVM.Value(unsafe_load(shadowR)))
+    end
+    return constant
 end
 
 @register_rev function arrayreshape_rev(B, orig, gutils, tape)
@@ -1809,16 +1814,19 @@ end
     width = get_width(gutils)
 
     shadowin = invert_pointer(gutils, orig.operands[1], B)
-    args = LLVM.Value[
-        shadowin,
-        new_from_original(gutils, orig.operands[2]),
-    ]
+    args = LLVM.Value[shadowin]
+    valTys = API.CValueType[API.VT_Shadow]
+    # How many elements, and before that their position for the calls that take one.
+    for op in orig.arguments[2:end]
+        push!(args, new_from_original(gutils, op))
+        push!(valTys, API.VT_Primal)
+    end
     batch_call_same_with_inverted_arg_if_active!(
         B,
         gutils,
         orig,
         args,
-        [API.VT_Shadow, API.VT_Primal],
+        valTys,
         false,
         "array_grow_end";
         need_result = false
@@ -1861,8 +1869,8 @@ end
     # known. `Any`: through `jl_apply_generic`, where an outer derivative may differentiate this
     # one (`enzyme_no_tape_arena`): that differentiates them where they run, rather than
     # compiling their derivatives whether a vector moves or not.
-    function grown_shadow_relocation(B::LLVM.IRBuilder, orig::LLVM.CallInst)
-        found, P, _ = abs_typeof(orig.operands[1], enzyme_context())
+    function grown_shadow_relocation(B::LLVM.IRBuilder, orig::LLVM.CallInst, vector::LLVM.Value = orig.operands[1])
+        found, P, _ = abs_typeof(vector, enzyme_context())
         T = grown_vector_type(found ? P : Any)
         T isa DataType && !isbitstype(eltype(T)) && !Interpreter.holds_references(eltype(T)) && return nothing
         mod = LLVM.parent(LLVM.parent(B.insert_block))
@@ -1872,6 +1880,53 @@ end
         # an argument of the abstract type `Vector` (`BatchDuplicated{Vector, 2}`).
         found && P == T || mark_tracked_tape_pool!(mod, "enzyme_grown_shadow_slot")
         return T
+    end
+
+    # As `grown_shadow_relocation`, but also for vectors of nothing but references.
+    function hinted_vector_type(B::LLVM.IRBuilder, orig::LLVM.CallInst)
+        T = grown_shadow_relocation(B, orig)
+        return T === nothing ? grown_vector_type(abs_typeof(orig.operands[1], enzyme_context())[2]) : T
+    end
+
+    # `orig` makes an array that shares the memory of another one, and `shadows` are its shadows. If it is a vector, it can get
+    # memory of its own later (see `mark_reshaped_shadow!`).
+    function mark_reshaped_shadows!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, shadows::LLVM.Value)
+        # Enzyme has emitted an error, or the array is its own shadow.
+        is_constant_value(gutils, orig.operands[2]) && return nothing
+        found, P, _ = abs_typeof(orig, enzyme_context())
+        found && typeintersect(P, Vector) === Union{} && return nothing
+        if found && P isa DataType
+            (isempty(all_number_places(eltype(P))) || Interpreter.holds_references(eltype(P))) && return nothing
+        end
+        T = grown_shadow_relocation(B, orig, orig)
+        T === nothing && return nothing
+        primal = new_from_original(gutils, orig)
+        # The calls below read the new array. With runtime activity, it already comes before its shadow.
+        get_runtime_activity(gutils) || API.moveBefore(primal, shadows, B)
+        width = get_width(gutils)
+        for lane in 1:width
+            shadow = width == 1 ? shadows : extract_value!(B, shadows, lane - 1)
+            grown_shadow_helper_call!(B, gutils, T, mark_reshaped_shadow!, Any[T, T], LLVM.Value[shadow, primal])
+        end
+        return nothing
+    end
+
+    # Before a deletion: let the shadow have memory of its own if it shares its memory (see `relocate_grown_shadow!`).
+    own_shared_storage!(B, gutils, @nospecialize(T), shadow, primal, lane::Integer, earlier)::LLVM.Value = grown_shadow_helper_call!(
+        B, gutils, T, relocate_grown_shadow!, Any[T, T, Int, Int, GrownShadowStorage],
+        LLVM.Value[shadow, primal, LLVM.ConstantInt(Int64(0)), LLVM.ConstantInt(Int64(lane)), earlier],
+    )
+
+    # Before a deletion of `removed` elements: the shadow is as long as the primal and no longer holds derivatives for them.
+    function hide_removed_seeds!(B, gutils, @nospecialize(T), shadow, primal, removed)
+        if typeintersect(T, LegacyWorkspaceVector) !== Union{}
+            grown_shadow_helper_call!(B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal])
+        end
+        if keeps_output_seeds(T)
+            require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+            grown_shadow_helper_call!(B, gutils, T, hides_seeds(T), Any[T, T, Int], LLVM.Value[shadow, primal, removed])
+        end
+        return nothing
     end
 
     # Whether the vector of `grown_shadow_relocation` can have elements for `save_deleted_elements`.
@@ -1890,8 +1945,9 @@ end
     # A slot such as Union{Vector{Float32}, Vector{Float64}} can leave
     # only Vector in the LLVM call's signature. Narrow the element type
     # before the seed helper indexes the vector, to avoid boxing each entry.
-    struct FloatSeedChange{F} end
-    function (::FloatSeedChange{F})(shadow, primal, n::Int) where {F}
+    # `F` is for vectors of numbers, `G` for those of other elements.
+    struct SeedChange{F, G} end
+    function (::SeedChange{F, G})(shadow, primal, n::Int) where {F, G}
         shadow === primal && return nothing
         if shadow isa Vector{Float64}
             F(shadow, nothing, n)
@@ -1899,9 +1955,18 @@ end
             F(shadow, nothing, n)
         elseif shadow isa Vector{Float16}
             F(shadow, nothing, n)
+        else
+            G(Base.inferencebarrier(shadow), n)
         end
         return nothing
     end
+    hides_seeds(@nospecialize(T)) = T === Vector ? SeedChange{hide_output_seeds!, hide_record_seeds!}() : hide_output_seeds!
+    restores_seeds(@nospecialize(T)) = T === Vector ? SeedChange{restore_output_seeds!, restore_record_seeds!}() : restore_output_seeds!
+
+    # Whether the elements of the vector of `grown_shadow_relocation` can hold numbers. Its shadow can then hold derivatives before
+    # the call, for the elements at the end of it.
+    keeps_output_seeds(@nospecialize(T))::Bool = T !== nothing && !enzyme_context().without_growth_frame &&
+        (T === Any || T === Vector || !isempty(all_number_places(eltype(T))))
 
     # An outer derivative differentiates a direct call of a helper with its forward rule
     # (src/rules/array_grow_storage.jl), which needs every parameter: keep dead-argument
@@ -2015,8 +2080,8 @@ end
     ) #=lookup=#
 
     @static if VERSION < v"1.11-"
-        if T !== nothing && typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
-            restore = T === Vector ? FloatSeedChange{restore_output_seeds!}() : restore_output_seeds!
+        if keeps_output_seeds(T)
+            restore = restores_seeds(T)
             for idx in 1:width
                 shadow = width == 1 ? shadowin : extract_value!(B, shadowin, idx - 1)
                 grown_shadow_helper_call!(
@@ -2122,28 +2187,19 @@ end
     @static if VERSION < v"1.11-"
         if !is_constant_value(gutils, orig.operands[1])
             T = grown_shadow_relocation(B, orig)
-            if T !== nothing && typeintersect(T, LegacyWorkspaceVector) !== Union{}
+            saved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
+            if T !== nothing
                 shadows = invert_pointer(gutils, orig.operands[1], B)
                 primal = new_from_original(gutils, orig.operands[1])
                 for lane in 1:get_width(gutils)
                     shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
-                    grown_shadow_helper_call!(
-                        B, gutils, T, trim_workspace!, Any[T, T], LLVM.Value[shadow, primal],
-                    )
-                    if typeintersect(T, FloatWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
-                        require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
-                        removed = new_from_original(gutils, orig.operands[2])
-                        hide = T === Vector ? FloatSeedChange{hide_output_seeds!}() : hide_output_seeds!
-                        grown_shadow_helper_call!(
-                            B, gutils, T, hide, Any[T, T, Int], LLVM.Value[shadow, primal, removed],
-                        )
-                    end
+                    saved = own_shared_storage!(B, gutils, T, shadow, primal, lane, saved)
+                    hide_removed_seeds!(B, gutils, T, shadow, primal, new_from_original(gutils, orig.operands[2]))
                 end
             end
             if saves_deleted_elements(T)
                 shadows = invert_pointer(gutils, orig.operands[1], B)
                 primal, removed = new_from_original(gutils, orig.operands[1]), new_from_original(gutils, orig.operands[2])
-                saved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
                 for lane in 1:get_width(gutils)
                     shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
                     saved = grown_shadow_helper_call!(
@@ -2151,8 +2207,8 @@ end
                         LLVM.Value[shadow, primal, removed, LLVM.ConstantInt(Int64(lane)), saved],
                     )
                 end
-                unsafe_store!(tapeR, saved.ref)
             end
+            T === nothing || unsafe_store!(tapeR, saved.ref)
         end
     end
     jl_array_del_end_fwd(B, orig, gutils, normalR, shadowR)
@@ -2238,10 +2294,13 @@ end
             @static if VERSION < v"1.11-"
                 if tape !== nothing
                     T = grown_shadow_relocation(B, orig)
-                    grown_shadow_helper_call!(
-                        B, gutils, T, restore_deleted_elements!, Any[T, Int, GrownShadowStorage],
-                        LLVM.Value[anti, LLVM.ConstantInt(Int64(idx)), tape],
-                    )
+                    for restore! in (restore_deleted_elements!, restore_grown_shadow!)
+                        restore! === restore_grown_shadow! || saves_deleted_elements(T) || continue
+                        grown_shadow_helper_call!(
+                            B, gutils, T, restore!, Any[T, Int, GrownShadowStorage],
+                            LLVM.Value[anti, LLVM.ConstantInt(Int64(idx)), tape],
+                        )
+                    end
                 end
             end
 
@@ -2254,6 +2313,116 @@ end
         end
     end
     return nothing
+end
+
+@static if VERSION < v"1.11-"
+    # The rules of `jl_array_grow_beg`, `jl_array_grow_at`, `jl_array_del_beg` and `jl_array_del_at` (src/rules/array_shifts.jl).
+
+    # How many elements stay in front of the place where `orig` adds or removes some, and how many it adds or removes.
+    function shifted_range(gutils::GradientUtils, orig::LLVM.CallInst)
+        ops = orig.arguments
+        count = new_from_original(gutils, ops[end])
+        first = length(ops) == 2 ? LLVM.ConstantInt(count.value_type, 0) : new_from_original(gutils, ops[2])
+        return first, count
+    end
+
+    # As `grown_shadow_relocation`, but the type of the vector also if its elements hold no numbers: its references move, too.
+    function shifted_vector_type(B::LLVM.IRBuilder, orig::LLVM.CallInst)
+        T = grown_shadow_relocation(B, orig)
+        T === nothing || return T, true
+        found, P, _ = abs_typeof(orig.operands[1], enzyme_context())
+        return grown_vector_type(found ? P : Any), false
+    end
+
+    # The shadow of each batch lane. In the reverse pass if `lookup` is set.
+    function shifted_shadows(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst; lookup::Bool = false)
+        shadow = invert_pointer(gutils, orig.operands[1], B)
+        lookup && (shadow = lookup_value(gutils, shadow, B))
+        width = get_width(gutils)
+        width == 1 && return LLVM.Value[shadow]
+        return LLVM.Value[extract_value!(B, shadow, lane - 1) for lane in 1:width]
+    end
+
+    @register_aug function jl_array_grow_shift_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+        is_constant_value(gutils, orig.operands[1]) && return true
+        T, moves = shifted_vector_type(B, orig)
+        primal = new_from_original(gutils, orig.operands[1])
+        first, count = shifted_range(gutils, orig)
+        moved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
+        for (lane, shadow) in enumerate(shifted_shadows(B, gutils, orig))
+            if moves
+                moved = grown_shadow_helper_call!(
+                    B, gutils, T, relocate_grown_shadow!, Any[T, T, Int, Int, GrownShadowStorage],
+                    LLVM.Value[shadow, primal, count, LLVM.ConstantInt(Int64(lane)), moved],
+                )
+            end
+            grown_shadow_helper_call!(
+                B, gutils, T, open_shadow_gap!, Any[T, T, Int, Int], LLVM.Value[shadow, primal, first, count],
+            )
+            if moves && keeps_output_seeds(T)
+                grown_shadow_helper_call!(B, gutils, T, restores_seeds(T), Any[T, T, Int], LLVM.Value[shadow, primal, count])
+            end
+        end
+        # What the reverse pass gets must be the result of an instruction. References alone need no record.
+        moves && unsafe_store!(tapeR, moved.ref)
+        return false
+    end
+
+    @register_rev function jl_array_grow_shift_rev(B, orig, gutils, @nospecialize(tape))
+        is_constant_value(gutils, orig.operands[1]) && return nothing
+        T, moves = shifted_vector_type(B, orig)
+        primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
+        first, count = shifted_range(gutils, orig)
+        first, count = lookup_value(gutils, first, B), lookup_value(gutils, count, B)
+        moved = tape === nothing ? unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE) : tape
+        for (lane, shadow) in enumerate(shifted_shadows(B, gutils, orig; lookup = true))
+            grown_shadow_helper_call!(
+                B, gutils, T, undo_shadow_gap!, Any[T, T, Int, Int, Int, GrownShadowStorage],
+                LLVM.Value[shadow, primal, first, count, LLVM.ConstantInt(Int64(lane)), moved],
+            )
+            if moves && typeintersect(T, LegacyWorkspaceVector) !== Union{} && !enzyme_context().without_growth_frame
+                require_growth_frame!(LLVM.parent(LLVM.parent(B.insert_block)))
+                grown_shadow_helper_call!(B, gutils, T, track_workspace_length!, Any[T, T], LLVM.Value[shadow, primal])
+            end
+        end
+        return nothing
+    end
+
+    @register_aug function jl_array_del_shift_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+        is_constant_value(gutils, orig.operands[1]) && return true
+        T, moves = shifted_vector_type(B, orig)
+        primal = new_from_original(gutils, orig.operands[1])
+        first, count = shifted_range(gutils, orig)
+        saved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
+        for (lane, shadow) in enumerate(shifted_shadows(B, gutils, orig))
+            if moves
+                saved = own_shared_storage!(B, gutils, T, shadow, primal, lane, saved)
+                hide_removed_seeds!(B, gutils, T, shadow, primal, count)
+            end
+            saved = grown_shadow_helper_call!(
+                B, gutils, T, close_shadow_gap!, Any[T, T, Int, Int, Int, GrownShadowStorage],
+                LLVM.Value[shadow, primal, first, count, LLVM.ConstantInt(Int64(lane)), saved],
+            )
+        end
+        unsafe_store!(tapeR, saved.ref)
+        return false
+    end
+
+    @register_rev function jl_array_del_shift_rev(B, orig, gutils, @nospecialize(tape))
+        is_constant_value(gutils, orig.operands[1]) && return nothing
+        T, _ = shifted_vector_type(B, orig)
+        primal = lookup_value(gutils, new_from_original(gutils, orig.operands[1]), B)
+        first, count = shifted_range(gutils, orig)
+        first, count = lookup_value(gutils, first, B), lookup_value(gutils, count, B)
+        saved = tape === nothing ? unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE) : tape
+        for (lane, shadow) in enumerate(shifted_shadows(B, gutils, orig; lookup = true))
+            grown_shadow_helper_call!(
+                B, gutils, T, undo_closed_gap!, Any[T, T, Int, Int, Int, GrownShadowStorage],
+                LLVM.Value[shadow, primal, first, count, LLVM.ConstantInt(Int64(lane)), saved],
+            )
+        end
+        return nothing
+    end
 end
 
 @register_fwd function jl_array_ptr_copy_fwd(B, orig, gutils, normalR, shadowR)
@@ -2557,11 +2726,43 @@ end
 # resizing the shadow can move it to new storage (it grows or shrinks the buffer), and the
 # reverse code of what ran before the hint adds its adjoints into the storage it read then.
 # A later grow of the shadow moves it when it needs room (`jl_array_grow_end_augfwd`).
+#
+# If the vector shares its memory with another array, as `vec(m)` does on Julia 1.10, the hint
+# can give it memory of its own. A later store does not change the other array then, so the
+# shadow needs its own memory, too.
 @register_aug function jl_array_sizehint_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
-    return is_constant_value(gutils, orig.operands[1])
+    is_constant_value(gutils, orig.operands[1]) && return true
+    @static if VERSION < v"1.11-"
+        T = hinted_vector_type(B, orig)
+        shadows = invert_pointer(gutils, orig.operands[1], B)
+        primal, hint = new_from_original(gutils, orig.operands[1]), new_from_original(gutils, orig.operands[2])
+        saved = unsafe_to_llvm(B, NO_GROWN_SHADOW_STORAGE)
+        for lane in 1:get_width(gutils)
+            shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
+            saved = grown_shadow_helper_call!(
+                B, gutils, T, separate_hinted_shadow!, Any[T, T, Int, Int, GrownShadowStorage],
+                LLVM.Value[shadow, primal, hint, LLVM.ConstantInt(Int64(lane)), saved],
+            )
+        end
+        unsafe_store!(tapeR, saved.ref)
+    end
+    return false
 end
 
-@register_rev function jl_array_sizehint_rev(B, orig, gutils, tape)
+@register_rev function jl_array_sizehint_rev(B, orig, gutils, @nospecialize(tape))
+    @static if VERSION < v"1.11-"
+        if tape !== nothing && !is_constant_value(gutils, orig.operands[1])
+            T = hinted_vector_type(B, orig)
+            shadows = lookup_value(gutils, invert_pointer(gutils, orig.operands[1], B), B)
+            for lane in 1:get_width(gutils)
+                shadow = get_width(gutils) == 1 ? shadows : extract_value!(B, shadows, lane - 1)
+                grown_shadow_helper_call!(
+                    B, gutils, T, restore_grown_shadow!, Any[T, Int, GrownShadowStorage],
+                    LLVM.Value[shadow, LLVM.ConstantInt(Int64(lane)), tape],
+                )
+            end
+        end
+    end
     return nothing
 end
 
@@ -3138,6 +3339,20 @@ end
         @revfunc(jl_array_del_end_rev),
         @fwdfunc(jl_array_del_end_fwd),
     )
+    @static if VERSION < v"1.11-"
+        register_handler!(
+            ("jl_array_grow_beg", "ijl_array_grow_beg", "jl_array_grow_at", "ijl_array_grow_at"),
+            @augfunc(jl_array_grow_shift_augfwd),
+            @revfunc(jl_array_grow_shift_rev),
+            @fwdfunc(jl_array_grow_end_fwd),
+        )
+        register_handler!(
+            ("jl_array_del_beg", "ijl_array_del_beg", "jl_array_del_at", "ijl_array_del_at"),
+            @augfunc(jl_array_del_shift_augfwd),
+            @revfunc(jl_array_del_shift_rev),
+            @fwdfunc(jl_array_del_end_fwd),
+        )
+    end
     register_handler!(
         ("jl_f_getfield", "ijl_f_getfield"),
         @augfunc(jl_getfield_augfwd),

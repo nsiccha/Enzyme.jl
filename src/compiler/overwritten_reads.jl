@@ -2410,6 +2410,11 @@ is_tracked_object(@nospecialize(val::LLVM.Value))::Bool =
 function argument_arrays(fn::LLVM.Function, i::Int, source::ArraySource)::Vector{ArgumentArray}
     found = ArgumentArray[]
     T, _ = enzyme_extract_parm_type(fn, i, false)
+    @static if VERSION < v"1.11-"
+        # It keeps a shadow and its old storage alive. The helpers of src/rules/array_grow_storage.jl put back what they read there,
+        # in a shadow as in each of its tangents.
+        T === GrownShadowStorage && return found
+    end
     if is_number_array(T)
         push!(found, ArgumentArray(source, i, ARGUMENT_ITSELF, T, true, nothing))
     elseif isa(T, DataType) && isconcretetype(T)
