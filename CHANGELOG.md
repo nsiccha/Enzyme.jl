@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative through `Base.invokelatest(f, x)` is now always that of the method Julia calls, the newest one. If code that
+  started before `f` was redefined took the derivative, as a function that redefines `f` with `eval` does, Enzyme
+  differentiated the old method and **returned a wrong value and a wrong derivative without an error**. If `f` itself was new,
+  it stopped with a `MethodError` ("method too new to be called from this world context"). `Base.invoke_in_world(world, f, x)`
+  had the same fault, because Enzyme ignored `world`. It now differentiates the method that `f` has in that world. The reverse
+  pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
+  loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
+  records the world. Check for `latest_world_callees` with `Enzyme.has_dogfood_repair`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an

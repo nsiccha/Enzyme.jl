@@ -471,6 +471,32 @@ function emit_apply_generic!(B::LLVM.IRBuilder, args::Vector{LLVM.Value})::LLVM.
     return res
 end
 
+# Call `args[1]` on the rest of `args` in the world `world`, a `UInt` object, as `Base.invoke_in_world` does.
+function emit_call_in_world!(B::LLVM.IRBuilder, @nospecialize(world::LLVM.Value), args::Vector{LLVM.Value})::LLVM.CallInst
+    mod = B.insert_block.parent.parent
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    gen_FT = LLVM.FunctionType(T_prjlvalue, [T_prjlvalue, LLVM.PointerType(T_prjlvalue), LLVM.Int32Type()])
+    builtin = isdefined(Core, :invoke_in_world) ? "jl_f_invoke_in_world" : "jl_f__call_in_world"
+    call_in_world, _ = get_function!(mod, builtin, gen_FT)
+    julia_call, FT = get_function!(
+        mod,
+        "julia.call",
+        LLVM.FunctionType(T_prjlvalue, [LLVM.PointerType(gen_FT), T_prjlvalue]; vararg = true),
+    )
+    return call!(B, FT, julia_call, LLVM.Value[call_in_world, LLVM.PointerNull(T_prjlvalue), world, args...])
+end
+
+# The newest world, as a `UInt` object.
+function emit_newest_world!(B::LLVM.IRBuilder)::LLVM.Value
+    mod = B.insert_block.parent.parent
+    T_prjlvalue = LLVM.PointerType(LLVM.StructType(LLVMType[]), Tracked)
+    T_uint = convert(LLVMType, UInt)
+    counter, FT = get_function!(mod, "ijl_get_world_counter", LLVM.FunctionType(T_uint, LLVMType[]))
+    world = call!(B, FT, counter, LLVM.Value[])
+    box, FT = get_function!(mod, "ijl_box_uint$(Sys.WORD_SIZE)", LLVM.FunctionType(T_prjlvalue, [T_uint]))
+    return call!(B, FT, box, LLVM.Value[world])
+end
+
 function declare_invoke!(mod::LLVM.Module)
     T_jlvalue = LLVM.StructType(LLVMType[])
     T_prjlvalue = LLVM.PointerType(T_jlvalue, Tracked)

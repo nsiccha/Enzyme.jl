@@ -615,6 +615,11 @@ end
 
 const READONLY_OPERANDS_MD = "enzymejl_readonly_operands"
 
+# On a call of a run-time rule through `Base.invoke_in_world`: the name of the rule. Julia lowers
+# the call to one that takes its arguments from memory, so the derivative report cannot read the
+# rule off the call itself.
+const RUNTIME_RULE_MD = "enzymejl_runtime_rule"
+
 """
     dynamic_call_operands(call::LLVM.CallInst)
 

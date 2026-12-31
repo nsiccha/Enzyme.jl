@@ -3855,11 +3855,13 @@ for (k, v) in (
         ("enz_runtime_error_if_differentiable", Enzyme.Compiler.error_if_differentiable),
         ("enz_runtime_error_if_active", Enzyme.Compiler.error_if_active),
         ("enz_add_one_in_place", Enzyme.Compiler.add_one_in_place),
+        ("enz_world_of_call", Enzyme.Compiler.world_of_call),
     )
     JuliaEnzymeNameMap[k] = v
 end
 
 function __init__()
+    LOADED_WORLD[] = Base.get_world_counter()
     API.memmove_warning!(false)
     API.typeWarning!(false)
     API.EnzymeNonPower2Cache!(false)
