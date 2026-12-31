@@ -240,12 +240,13 @@ end
     @test_throws LOPError lop_kept_gradient(keep, shared, shared)
 end
 
-# The function reads an array of the object only before an error, which it catches.
+# The function reads an array of the object only before an error, which it catches. It keeps the sum in a variable, or
+# takes it from the error: that has no derivative, and Enzyme cannot see here that the sum is a constant.
 struct LOPFound <: Exception
     sum::Float64
 end
 @noinline lop_throw_sum(o) = throw(LOPFound(sum(abs2, o.a)))
-@noinline function lop_caught_sum(o)
+@noinline function lop_sum_from_error(o)
     try
         lop_throw_sum(o)
     catch err
@@ -253,26 +254,39 @@ end
     end
     return 0.0
 end
-function lop_caught(h, x)
+@noinline lop_sum(o) = sum(abs2, o.a)
+@noinline lop_stop() = throw(LOPFound(0.0))
+@noinline function lop_caught_sum(o)
+    s = 0.0
+    try
+        s = lop_sum(o)
+        lop_stop()
+    catch err
+        err isa LOPFound || rethrow()
+    end
+    return s
+end
+function lop_caught(caught_sum, h, x)
     v = Vector{typeof(h.own)}(undef, 1)
     v[1] = h.own
     for i in eachindex(x)
         x[i] = 2 * x[i]
     end
-    return x[1] * h.now.meta[1]::Float64 + x[1] * lop_caught_sum(v[1])
+    return x[1] * h.now.meta[1]::Float64 + x[1] * caught_sum(v[1])
 end
-function lop_caught_gradient(a, x)
+function lop_caught_gradient(caught_sum, a, x)
     h = LOPHolder(LOPOwner(Any[0.25], a), LOPOwner(Any[0.25], zero(a)), LOPOwner{Vector{Any}}[])
     dx = zero(x)
-    autodiff(set_runtime_activity(Reverse), lop_caught, Active, Const(h), Duplicated(x, dx))
+    autodiff(set_runtime_activity(Reverse), lop_caught, Active, Const(caught_sum), Const(h), Duplicated(x, dx))
     return dx
 end
 
 @testset "The object is read before an error that is caught" begin
     x, y = [1.0, 2.0, 1.5], [0.5, 2.5, 3.0]
-    @test lop_caught_gradient(copy(y), copy(x)) ≈ [2 * sum(abs2, y) + 0.5, 0.0, 0.0]
+    @test lop_caught_gradient(lop_caught_sum, copy(y), copy(x)) ≈ [2 * sum(abs2, y) + 0.5, 0.0, 0.0]
     shared = copy(x)
-    @test_throws LOPError lop_caught_gradient(shared, shared)
+    @test_throws LOPError lop_caught_gradient(lop_caught_sum, shared, shared)
+    @test_throws Enzyme.Compiler.EnzymeExceptionPayloadError lop_caught_gradient(lop_sum_from_error, copy(y), copy(x))
 end
 
 # Code that Enzyme treats apart reads the array: a function with a custom rule, a threaded loop, a task, and a function that

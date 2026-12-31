@@ -587,7 +587,8 @@ This also holds for a function that calls `autodiff` in a `try` and is itself di
 The exception object has no derivative. Forward and Reverse raise `EnzymeExceptionPayloadError`
 when they detect a direct floating-point read from the exception, such as
 `(e::Rejected).value` or `(e::Rejected).array[1]`. Enzyme allows some reads that it can
-prove constant, such as a `BoundsError` on an array filled with literals. Checking the
+prove constant, such as a `BoundsError` on an array filled with literals. It cannot prove
+that for data from an argument marked `Const`, so such a read raises the error too. Checking the
 type, an integer code or a message is fine. Enzyme cannot tell whether data returned by
 an arbitrary function came from the exception. An indirect read can still silently lose
 the derivative.

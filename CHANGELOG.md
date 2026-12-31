@@ -18,8 +18,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
   active numbers from a caught exception or an array it carries. Those reads used to
-  give a silent zero derivative. Indirect reads through other calls can still lose the
-  derivative (`caught_exception_reads`).
+  give a silent zero derivative. The error also appears if the number comes from an
+  argument marked `Const`, for which the derivative was right before. Indirect reads
+  through other calls can still lose the derivative (`caught_exception_reads`).
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an
