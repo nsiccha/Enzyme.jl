@@ -80,6 +80,10 @@ const nofreefns = Set{String}(
         "ijl_get_nth_field_checked",
         "jl_array_del_end",
         "ijl_array_del_end",
+        "jl_array_del_beg",
+        "ijl_array_del_beg",
+        "jl_array_del_at",
+        "ijl_array_del_at",
         "jl_get_world_counter",
         "ijl_get_world_counter",
         "memhash32_seed",
@@ -187,6 +191,10 @@ const nofreefns = Set{String}(
         "sigsetjmp",
         "jl_array_grow_end",
         "ijl_array_grow_end",
+        "jl_array_grow_beg",
+        "ijl_array_grow_beg",
+        "jl_array_grow_at",
+        "ijl_array_grow_at",
         "jl_f_getfield",
         "ijl_f_getfield",
         "jl_pop_handler",
@@ -1119,6 +1127,17 @@ function annotate!(mod::LLVM.Module)
             for fn in funcs[fname]
                 push!(fn.parameter_attributes[2], LLVM.StringAttribute("enzyme_inactive"))
                 fn.memory_effects = LLVM.MemoryEffects(argmem = :read)
+            end
+        end
+    end
+
+    # From Julia 1.11 on, the element index is worked out from two addresses. Without its
+    # type, Reverse takes that arithmetic for active and refuses the shift in it.
+    for fname in ("jl_genericmemoryref", "ijl_genericmemoryref")
+        if haskey(funcs, fname)
+            for fn in funcs[fname]
+                push!(fn.parameter_attributes[2], LLVM.StringAttribute("enzyme_inactive"))
+                push!(fn.parameter_attributes[2], LLVM.StringAttribute("enzyme_type", "{[-1]:Integer}"))
             end
         end
     end

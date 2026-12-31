@@ -444,6 +444,8 @@ end
         table = LLVM.PointerType(LLVM.PointerType(LLVM.DoubleType()))
         buffer = LLVM.PointerType(LLVM.DoubleType())
         @test Compiler.tape_type(LLVM.StructType([LLVM.Int64Type(), table])) == Tuple{UInt64, Memory}
+        # `memmove` takes an address of bytes, whatever is there
+        @test Compiler.tape_type(LLVM.StructType([LLVM.Int64Type(), LLVM.PointerType(LLVM.Int8Type())])) == Tuple{UInt64, Memory}
         if LLVM.isopaque(buffer)
             @test Compiler.tape_type(LLVM.StructType([LLVM.Int64Type(), buffer])) == Tuple{UInt64, Memory}
         else

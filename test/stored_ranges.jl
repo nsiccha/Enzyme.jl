@@ -243,8 +243,7 @@ sr_back_gemv(c, b) = (mul!(sr_part(c, 2), sr_matrix(b, 0, 2, 2), view(b, 1:2)); 
     end
     @testset "arrays that change their size" begin
         sr_check(sr_grown, 8; lost = (6,))
-        # Julia 1.10 deletes an element in its runtime, which has no derivative.
-        VERSION >= v"1.11" && sr_check(sr_deleted, 8; lost = (5,))
+        sr_check(sr_deleted, 8; lost = (5,))
     end
     @testset "broadcasts and BLAS" begin
         sr_check(sr_broadcast, 12; right = (8,), lost = (4,))

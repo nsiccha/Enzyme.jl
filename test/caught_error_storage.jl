@@ -497,6 +497,29 @@ ces_grown_with_constant(x) = (
         push!((e::CESError).b, 7.0)
     end; b[3] * x[1]
 )
+# The length and the elements of an array that grew are read after the `catch`. An array made in the function itself
+# can change through the error, or in the function that throws.
+ces_length_after_growth(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x[1]
+)
+ces_sum_after_growth(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x[1]
+)
+@noinline ces_grow_and_throw(b) = (push!(b, 7.0); throw(CESError(b)))
+ces_grown_by_callee(x) = (
+    b = [3.0, 4.0]; try
+        ces_grow_and_throw(b)
+    catch
+    end; b[3] * x[1]
+)
 # What a dynamic call gets holds the error and numbers with a derivative: a tuple, keyword arguments, or many arrays.
 @noinline ces_get_or_stop(b, i) = i == -7 ? error("no") : b[i]
 @noinline ces_second_product(t) = t[2][1] * t[2][2]
@@ -736,7 +759,7 @@ const CES_RIGHT = (
     ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
     ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
     ces_copy_recursive, ces_calls_itself, ces_counted, ces_notes_text, ces_notes_integers, ces_notes_in_state,
-    ces_counts_in_state,
+    ces_counts_in_state, ces_length_after_growth, ces_sum_after_growth, ces_grown_by_callee,
     # libEnzyme cannot differentiate this exchange on Julia 1.10.
     (VERSION >= v"1.11" ? (ces_exchanged,) : ())...,
 )
@@ -825,6 +848,235 @@ end
 
 @testset "A program that catches an error: $f" for f in CES_RIGHT
     ces_check(f, CES_REVERSE, CES_FORWARD)
+end
+
+# An array that grows through the error, or in the function that throws, and is read after the `catch`. Reverse once
+# read the length and the elements from before the `try` where the array was made in the function itself.
+mutable struct CESHolder
+    w::Vector{Float64}
+end
+ces_grow!(b) = (
+    try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; nothing
+)
+ces_made_length(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x^2
+)
+ces_made_sum(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+ces_made_last(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; b[3] * x^2
+)
+ces_made_changed(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        (e::CESError).b[2] = 9.0
+    end; b[2] * x^2
+)
+ces_made_grown_by_callee(x) = (
+    b = [3.0, 4.0]; try
+        ces_grow_and_throw(b)
+    catch
+    end; b[3] * x^2
+)
+ces_made_in_field(x) = (
+    h = CESHolder([3.0, 4.0]); try
+        ces_throw(h.w)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(h.w) * x^2
+)
+ces_made_either(x) = (
+    b = x > 0 ? [3.0, 4.0] : [1.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+@noinline ces_grown_argument(b) = (ces_grow!(b); length(b) * b[3])
+ces_made_by_caller(x) = ces_grown_argument([3.0, 4.0]) * x^2
+ces_store!(o, f, y) = (o[] = f(y[]); nothing)
+ces_slope(f, x) = autodiff(Reverse, f, Active, Active(x))[1][1]
+
+@testset "An array that changed through the error: $f" for (f, factor, twice) in (
+        (ces_made_length, 3.0, true), (ces_made_sum, 14.0, true), (ces_made_last, 7.0, true),
+        (ces_made_in_field, 14.0, true), (ces_made_either, 14.0, true), (ces_made_grown_by_callee, 7.0, true),
+        # Not differentiated twice: from Julia 1.12 on that raises an error, also without a change of the array's length.
+        (ces_made_changed, 9.0, false), (ces_made_by_caller, 21.0, false),
+    )
+    x = 0.7
+    for mode in (ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
+        found = autodiff(mode, f, Active, Active(x))
+        @test found[2] ≈ factor * x^2
+        @test found[1][1] ≈ 2 * factor * x
+    end
+    out = BatchDuplicated(Ref(0.0), (Ref(1.0), Ref(2.0)))
+    y = BatchDuplicated(Ref(x), (Ref(0.0), Ref(0.0)))
+    autodiff(Reverse, ces_store!, Const, out, Const(f), y)
+    @test y.dval[1][] ≈ 2 * factor * x
+    @test y.dval[2][] ≈ 4 * factor * x
+    twice && @test autodiff(Forward, ces_slope, Const(f), Duplicated(x, 1.0))[1] ≈ 2 * factor
+end
+
+# An active array made in the function, in which the `catch` overwrites an element with a constant. The first one reads
+# the array through a second variable afterwards: Reverse once kept the derivative of the overwritten element.
+@noinline ces_fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
+EnzymeRules.inactive(::typeof(ces_fail), args...) = nothing
+@noinline ces_put_constant!(w) = (w[2] = 1.5; nothing)
+ces_overwritten_alias(x, k) = (
+    w = [x, x]; v = w; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; sum(v)
+)
+function ces_overwritten_second(x, k)
+    v = [x, x]
+    w = v
+    try
+        ces_fail(k)
+        return 2x
+    catch
+        w[2] = 1.5
+    end
+    return sum(v)
+end
+ces_overwritten_three(x, k) = (
+    u = [x, x]; v = u; w = u; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; u[1] * v[2] + v[1]
+)
+ces_overwritten(x, k) = (
+    w = [x, 2x]; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; w[1] * w[2]
+)
+ces_overwritten_by_callee(x, k) = (
+    w = [x, 2x]; try
+        ces_fail(k)
+    catch
+        ces_put_constant!(w)
+    end; w[1] * w[2]
+)
+ces_overwritten_in_loop(x, k) = (
+    w = [x, x]; for i in 1:2
+        try
+            ces_fail(k)
+        catch
+            w[i] = 1.5
+        end
+    end; w[1] + 3w[2]
+)
+ces_store!(o, f, y, k) = (o[] = f(y[], k); nothing)
+
+@testset "A constant overwrites an element of an array made here: $f" for (f, kept, overwritten) in (
+        (ces_overwritten_alias, 2.0, 1.0), (ces_overwritten_second, 2.0, 1.0), (ces_overwritten_three, 2.4, 2.5),
+        (ces_overwritten, 2.8, 1.5), (ces_overwritten_by_callee, 2.8, 1.5), (ces_overwritten_in_loop, 4.0, 0.0),
+    )
+    for (k, want) in ((1, kept), (5, overwritten))
+        for mode in (ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
+            found = autodiff(mode, f, Active, Active(0.7), Const(k))
+            @test found[2] ≈ f(0.7, k)
+            @test found[1][1] ≈ want
+        end
+        out = BatchDuplicated(Ref(0.0), (Ref(1.0), Ref(2.0)))
+        y = BatchDuplicated(Ref(0.7), (Ref(0.0), Ref(0.0)))
+        autodiff(Reverse, ces_store!, Const, out, Const(f), y, Const(k))
+        @test y.dval[1][] ≈ want
+        @test y.dval[2][] ≈ 2 * want
+    end
+end
+
+# The array comes out of a list that the function is given, and is read from there again afterwards.
+ces_overwritten_in_list(ws, k) = (
+    w = ws[1]; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; sum(ws[1])
+)
+
+@testset "A constant overwrites an element of an array in a list" begin
+    for (k, want) in ((1, [1.0, 1.0]), (5, [1.0, 0.0])), mode in CES_REVERSE
+        dws = [zeros(2)]
+        autodiff(mode, ces_overwritten_in_list, Active, Duplicated([[0.7, 0.7]], dws), Const(k))
+        @test dws[1] ≈ want
+    end
+end
+
+# The array is an argument of the inner derivative and is made in the function around it, or comes out of a struct.
+struct CESMade
+    w::Vector{Float64}
+    s::Float64
+end
+@noinline ces_make(x) = CESMade([3.0, 4.0], x)
+ces_from_struct(x) = (
+    m = ces_make(x); b = m.w; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * m.s^2
+)
+ces_grown_length(b, x) = (
+    try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x^2
+)
+ces_grown_slope(x) = autodiff(Reverse, ces_grown_length, Active, Const([3.0, 4.0]), Active(x))[1][2]
+
+# The struct comes from a function with a rule, whose code the derivative of the derivative inlines.
+struct CESTwoMade
+    w::Vector{Float64}
+    v::Vector{Float64}
+end
+ces_make_with_rule(x) = CESTwoMade([x, 4.0], [x])
+function EnzymeRules.augmented_primal(config, ::Const{typeof(ces_make_with_rule)}, ::Type{<:Annotation}, x::Active)
+    shadow = CESTwoMade(zeros(2), zeros(1))
+    primal = EnzymeRules.needs_primal(config) ? ces_make_with_rule(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, EnzymeRules.needs_shadow(config) ? shadow : nothing, shadow)
+end
+function EnzymeRules.reverse(config, ::Const{typeof(ces_make_with_rule)}, ::Type{<:Annotation}, tape, x::Active)
+    return (tape.w[1] + tape.v[1],)
+end
+ces_from_rule(x) = (
+    m = ces_make_with_rule(x); b = m.w; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x^2
+)
+
+@testset "An array that grew in an inner derivative" begin
+    @test ces_grown_slope(0.7) ≈ 4.2
+    @test autodiff(Forward, ces_grown_slope, Duplicated(0.7, 1.0))[1] ≈ 6
+    @test autodiff(Reverse, ces_grown_slope, Active, Active(0.7))[1][1] ≈ 6
+    @test ces_slope(ces_from_struct, 0.7) ≈ 4.2
+    @test autodiff(Forward, ces_slope, Const(ces_from_struct), Duplicated(0.7, 1.0))[1] ≈ 6
+    @test ces_slope(ces_from_rule, 0.7) ≈ 3 * 0.7^2 + 22 * 0.7
+    @test autodiff(Forward, ces_slope, Const(ces_from_rule), Duplicated(0.7, 1.0))[1] ≈ 6 * 0.7 + 22
 end
 
 @testset "A function that calls itself, differentiated directly" begin

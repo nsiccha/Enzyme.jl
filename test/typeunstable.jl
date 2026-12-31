@@ -1,4 +1,5 @@
 using Enzyme, Test
+using LinearAlgebra, SparseArrays
 
 @eval construct_splatnew(T, fields) = $(Expr(:splatnew, :T, :fields))
 
@@ -650,6 +651,52 @@ batch_record() = BatchScore([0.5, 0.25, 2.0], (BatchColumn([1.0, -2.0, 0.5]), Ba
     @test d.batches[3].weights == w
     @test d.batches[3].columns[1].values == a
     @test d.batches[3].columns[2].values == b
+end
+
+# A value of one of several wrapper types, more than Julia splits a call for. It makes a box for each wrapper and merges them.
+struct ChoiceData
+    k::Int
+    weights::Vector{Float64}
+end
+struct ChoiceWrapper{S}
+    data::ChoiceData
+    place::Int32
+end
+@noinline choice_sum(w::ChoiceWrapper{S}, x) where {S} = S * sum(w.data.weights[i] * x[i]^2 for i in 1:(w.data.k + w.place))
+choice_wrap(d, c) =
+    c == 1 ? ChoiceWrapper{1}(d, Int32(1)) : c == 2 ? ChoiceWrapper{2}(d, Int32(1)) : c == 3 ? ChoiceWrapper{3}(d, Int32(0)) :
+    c == 4 ? ChoiceWrapper{4}(d, Int32(1)) : ChoiceWrapper{5}(d, Int32(0))
+@noinline choice_objective(d::ChoiceData, x, c) = choice_sum(choice_wrap(d, c), x)::Float64
+
+@testset "Merged boxes of a constant record at a dynamic call, wrapper $c" for c in 1:5
+    d = ChoiceData(1, [2.0, 3.0])
+    x = [0.5, -1.5]
+    want = 2c .* d.weights .* x .* [1, c in (3, 5) ? 0 : 1]
+    dx = zero(x)
+    autodiff(Reverse, choice_objective, Active, Const(d), Duplicated(x, dx), Const(c))
+    @test dx == want
+    @test d.weights == [2.0, 3.0]
+    dx1, dx2 = zero(x), zero(x)
+    autodiff(Reverse, choice_objective, Active, Const(d), BatchDuplicated(x, (dx1, dx2)), Const(c))
+    @test dx1 == want && dx2 == want
+    @test d.weights == [2.0, 3.0]
+    @test only(autodiff(Forward, choice_objective, Const(d), Duplicated(x, [1.0, 2.0]), Const(c))) == want[1] + 2 * want[2]
+    # The record can have a derivative, too.
+    dd, dx = ChoiceData(1, zeros(2)), zero(x)
+    autodiff(Reverse, choice_objective, Active, Duplicated(d, dd), Duplicated(x, dx), Const(c))
+    @test dx == want
+    @test dd.weights == c .* x .^ 2 .* [1, c in (3, 5) ? 0 : 1]
+end
+
+# `mul!` wraps a constant symmetric matrix again before it calls the general product.
+choice_product(x, Z) = (C = view(zeros(1, 3), :, :); mul!(C, reshape(x, 1, :), Z); C[1, 2])
+@testset "A row times a constant $W of a sparse matrix" for W in (Symmetric, Hermitian)
+    Z = W(sparse([1, 1, 2, 3], [1, 2, 2, 3], [2.0, 4.0, 3.0, -1.0]))
+    x = [1.0, 2.0, 3.0]
+    dx = zero(x)
+    autodiff(Reverse, choice_product, Active, Duplicated(x, dx), Const(Z))
+    @test dx == [4.0, 3.0, 0.0]
+    @test nonzeros(parent(Z)) == [2.0, 4.0, 3.0, -1.0]
 end
 
 struct SlotScale

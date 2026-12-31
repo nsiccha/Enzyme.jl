@@ -2,8 +2,8 @@
     TapeMemory
 
 What a pointer in a tape points to when its layout is not known: with opaque pointers
-(Julia 1.11 and later) that is every pointer of a tape, and with typed pointers the table
-of a cache's chunks. The first slot of such a table points to elements; where libEnzyme
+(Julia 1.11 and later) that is every pointer of a tape, and with typed pointers one to
+bytes, as `memmove` takes it, and the table of a cache's chunks. The first slot of such a table points to elements; where libEnzyme
 packs the chunks into one buffer, the slots after it hold offsets.
 
 Such memory may hold values that carry derivatives, so a pointer to it is not constant
@@ -46,6 +46,9 @@ function to_tape_type(@nospecialize(Type::LLVM.LLVMType))::Tuple{DataType, Bool}
                 return Core.LLVMPtr{Cvoid, Int(addrspace)}, false
             elseif e isa LLVM.PointerType && !(10 <= e.addrspace <= 12)
                 # The table of a cache's chunks (see `TapeMemory`)
+                return Core.LLVMPtr{TapeMemory, Int(addrspace)}, false
+            elseif e isa LLVM.IntegerType && e.width == 8
+                # An address as `memmove` takes it, whatever is there
                 return Core.LLVMPtr{TapeMemory, Int(addrspace)}, false
             else
                 return Core.LLVMPtr{to_tape_type(e)[1], Int(addrspace)}, false

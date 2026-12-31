@@ -102,33 +102,14 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         return nothing
     end
 
-    # A store into a gap may also overwrite the integer fields of the
-    # shadow at that position. A later refill may do the same to the tail
-    # removed by a deletion. Keep precisely the affected input records.
+    # An integer beside the numbers of an element moves with the element, as a reference does (see `referring_storage.jl`).
     @generated function has_integer_fields(::Type{T}) where {T}
         return Enzyme.Compiler.Interpreter.storage_fields(T) == 3
     end
-
-    function saved_records(shadow, f, args, gap, inactive)
-        has_integer_fields(eltype(shadow)) || return nothing
-        n = length(shadow)
-        if gap === nothing
-            f === Base._deleteend! || return nothing
-            start = n - Int(args[1]) + 1
-            stop = n
-        else
-            prefix, width = gap
-            start = width < 0 ? n + width + 1 : prefix + 1
-            stop = width < 0 ? n : min(n, prefix + width)
-        end
-        # The tape must have one concrete type even if the insertion is
-        # at the end or runtime activity makes this lane inactive.
-        inactive === true && return (1, similar(shadow, 0))
-        return (start, shadow[start:stop])
-    end
+    holds_more_than_numbers(::Type{T}) where {T} = Enzyme.Compiler.Interpreter.holds_references(T) || has_integer_fields(T)
 
     function restore_array_storage_shadow(tape, final_length)
-        before, dims, shadow, after, gap, inactive, together, saved = tape
+        before, dims, shadow, after, gap, inactive, together = tape
         inactive === true && return nothing
         # An operation that moves the vector to new memory counts too, for the shadow has to do the same at the end.
         (dims[1] < final_length || before.mem !== after.mem) && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
@@ -149,13 +130,6 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         end
         setfield!(shadow, :ref, before)
         setfield!(shadow, :size, dims)
-        if saved !== nothing
-            start, records = saved
-            for i in eachindex(records)
-                j = start + i - 1
-                @inbounds shadow[j] = storage_move(records[i], shadow[j])
-            end
-        end
         return nothing
     end
 
@@ -247,8 +221,6 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     # Memory, such as reshape(v, 2, :), and its elements stay where they are when popfirst! moves the start of v, or
     # push! moves v to the front.
     @noinline function move_zero_storage!(shadow, f, args, kwargs, moved)
-        # An integer in a record belongs to its position, so a record with integers cannot move.
-        has_integer_fields(eltype(shadow)) && return false
         (may_move(f, shadow, args; kwargs...) || moves_inside(moved)) && has_only_zeros(shadow) || return false
         n = length(shadow) + length_change(f, args)
         change_zero_storage!(shadow, start_beside(shadow, moved, n), moved[2], n)
@@ -262,8 +234,7 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
             shadow::Annotation{<:Vector}, f::Const, args::Const, kwargs::Const, moved::Annotation,
         ) where {RT}
         together = false
-        if !has_integer_fields(eltype(shadow.val)) &&
-                (may_move(f.val, shadow.val, args.val; kwargs.val...) || moves_inside(moved.val))
+        if may_move(f.val, shadow.val, args.val; kwargs.val...) || moves_inside(moved.val)
             together = has_only_zeros(shadow.val) && all(has_only_zeros, array_storage_shadows(shadow))
         end
         if together
@@ -361,13 +332,12 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
         # Save the fields directly. A push that fits in the existing capacity
         # needs no temporary array.
         before, dims = shadow.ref, size(shadow)
-        if A && Enzyme.Compiler.Interpreter.holds_references(eltype(shadow))
+        if A && holds_more_than_numbers(eltype(shadow))
             return change_referring_storage!(shadow, r.func, r.args, r.moved, inactive === true)
         elseif A
             gap = storage_gap(r.func, r.args)
-            saved = saved_records(shadow, r.func, r.args, gap, inactive)
             together = inactive !== true && resize_storage_shadow!(shadow, r.func, r.args, r.kwargs, r.moved, gap)
-            return (before, dims, shadow, shadow.ref, gap, inactive, together, saved)
+            return (before, dims, shadow, shadow.ref, gap, inactive, together)
         end
         inactive === true || r.func(shadow, r.args...; r.kwargs...)
         return nothing

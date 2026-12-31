@@ -853,6 +853,10 @@ EnzymeRules.inactive_type(::Type{OutputSeeds}) = true
 EnzymeRules.inactive(::typeof(shared_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(hide_output_seeds!), args...) = nothing
 EnzymeRules.inactive(::typeof(restore_output_seeds!), args...) = nothing
+@static if VERSION < v"1.11-"
+    EnzymeRules.inactive(::typeof(hide_record_seeds!), args...) = nothing
+    EnzymeRules.inactive(::typeof(restore_record_seeds!), args...) = nothing
+end
 EnzymeRules.inactive(::typeof(reclaim_growth_frame!), args...) = nothing
 EnzymeRules.inactive(::typeof(claim!), args...) = nothing
 EnzymeRules.inactive(::typeof(count_wait!), args...) = nothing

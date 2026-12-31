@@ -3815,6 +3815,7 @@ include("rules/allocrules.jl")
 include("compiler/record_numbers.jl")
 include("compiler/growth_frame.jl")
 include("rules/array_grow_storage.jl")
+include("rules/array_shifts.jl")
 include("rules/copied_numbers.jl")
 include("rules/llvmrules.jl")
 
@@ -4117,6 +4118,7 @@ include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/returned_slots.jl")
+include("compiler/tape_types.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
@@ -4174,7 +4176,8 @@ function enzyme!(
     separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod, enzyme_ctx)
     # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
-    remove_unread_try_slots!(mod)
+    reverse_mode = mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+    remove_unread_try_slots!(mod, reverse_mode)
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
@@ -4186,7 +4189,7 @@ function enzyme!(
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
-    if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+    if reverse_mode
         split_packed_floats!(mod)
         split_record_merges!(mod)
         split_record_loads!(mod)
@@ -4629,6 +4632,7 @@ function enzyme!(
         unmark_constant_storage!(mod, mode)
         unmark_lost_updates!(mod)
         unmark_returned_slot_reads!(mod)
+        type_repeated_tape_reads!(mod)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
