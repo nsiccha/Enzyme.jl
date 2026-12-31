@@ -1,0 +1,2 @@
+summary = "Differentiate functions that call `sleep`, instead of stopping at the timer that it makes"
+tests = ["test/sleep.jl"]

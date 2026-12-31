@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
+  They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
+  for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
+  function makes itself still stops with these errors. Check for `sleep_calls` with `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations
@@ -75,6 +79,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
   loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
   records the world. Check for `latest_world_callees` with `Enzyme.has_dogfood_repair`.
+- A derivative that failed with a `MethodError` because the call had no method works once a method exists. Enzyme kept the
+  error for that call until the end of the session. This happened to a function that was too new for the code that took the
+  first derivative ("method too new to be called from this world context"), and then failed from the newest world as well,
+  where Julia calls it. It also happened if the missing method was defined after the first attempt. Check for
+  `missing_method_worlds` with `Enzyme.has_dogfood_repair`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an

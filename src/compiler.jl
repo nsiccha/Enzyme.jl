@@ -51,6 +51,8 @@ import Enzyme:
     add_method_set_edge!,
     lookup_world,
     bound_worlds!,
+    tracked_generated_body,
+    missing_method_body,
     splatcall,
     _safe_string,
     _safe_show_backtrace
@@ -11461,7 +11463,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
 
     mi = my_methodinstance(Mode == API.DEM_ForwardMode ? Forward : Reverse, ft, primal_tt, world, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
+    mi === nothing && return missing_method_body(stub, world, source, ft, primal_tt, min_world, max_world)
 
     edges = Any[]
     add_edge!(edges, mi)
@@ -11642,7 +11644,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     interp = primal_interp_world(Mode == API.DEM_ForwardMode ? Forward : Reverse, world)
     mi = my_methodinstance(interp, ft, primal_tt, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError($ft, $primal_tt, $world))))
+    mi === nothing && return missing_method_body(stub, world, source, ft, primal_tt, min_world, max_world)
 
     activity_deps = Base.IdSet{Any}()
 
@@ -11659,9 +11661,8 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
         union!(activity_deps, rrt_activity.deps)
         if !(A <: Const) && rrt_activity.state == AnyState
             estr = "Return type `$rrt` not marked Const, but type is guaranteed to be constant"
-            return quote
-                error($estr)
-            end
+            edges = add_activity_edges!(Any[mi], activity_deps, world, min_world, max_world)
+            return tracked_generated_body(@__MODULE__, stub, world, source, :(error($estr)), edges, min_world, max_world)
         end
         instantiate_annotation(A, rrt, Width)
     else
