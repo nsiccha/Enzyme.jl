@@ -110,3 +110,18 @@ end
     define(f, :x, SQUARE)
     @test Base.invokelatest(deferred_id, f) isa UInt
 end
+
+# Inference asks for a derivative also when it does not know the function. No method can take
+# every such call, so nothing has to be watched, and an edge would list thousands of methods.
+@testset "A function that inference does not know: $F" for F in (Any, Function, Union{typeof(sin), typeof(cos)}, DataType)
+    query = Enzyme.Compiler.primal_return_type
+    for mode in (typeof(Reverse), typeof(Forward))
+        # On Julia 1.10, a malformed edge makes this throw.
+        @test Base.return_types(query, Tuple{mode, Type{F}, Type{Tuple{Vector{Float64}}}}) == Any[Union{}]
+        source = @static VERSION >= v"1.12-" ? only(methods(query)) : LineNumberNode(@__LINE__, @__FILE__)
+        code = Enzyme.Compiler.primal_return_type_generator(
+            Base.get_world_counter(), source, typeof(query), mode, Type{F}, Type{Tuple{Vector{Float64}}},
+        )
+        @test length(something(code.edges, Any[])) < 10
+    end
+end

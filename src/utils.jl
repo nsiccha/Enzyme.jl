@@ -551,14 +551,40 @@ function tracked_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, w
 end
 
 """
+    may_gain_method(sig)
+
+Whether code for a call without a method has to watch for one: a method that takes every
+call with the signature `sig`.
+
+Inference asks for such code also when it does not know the function (`Tuple{Any, Int}`). No
+method can ever take all of those calls: Julia does not allow a method of `Any` or of
+`Function`, nor, before Julia 1.12, one of a signature without a method table. An edge
+would list thousands of methods, and nearly every new function would invalidate the code. For
+a type that is not known (`Tuple{DataType, Int}`) that is the same, except that a method of
+`Type` itself could take the calls.
+"""
+function may_gain_method(@nospecialize(sig::Type))::Bool
+    ft = (sig::DataType).parameters[1]
+    if !Base.isdispatchelem(ft) && typeintersect(ft, Union{Core.Builtin, Type}) !== Union{}
+        return false
+    end
+    return ccall(:jl_method_table_for, Any, (Any,), sig) !== nothing
+end
+
+"""
     missing_method_body(stub, world, source, ft, tt, min_world, max_world)
 
 The code a generator returns when no method of `ft` takes a call with the arguments `tt` in
 `world`: it throws the `MethodError`. The code holds until a method that matches the call is
-defined, so that the same call then gets the code for that method.
+defined, so that the same call then gets the code for that method (see
+[`may_gain_method`](@ref) for the calls that never get one).
 """
 function missing_method_body(stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ft::Type), @nospecialize(tt::Type), min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
-    edges = add_method_set_edge!(Any[], Tuple{ft, tt.parameters...}, world, min_world, max_world)
+    edges = Any[]
+    sig = Tuple{ft, tt.parameters...}
+    if may_gain_method(sig)
+        add_method_set_edge!(edges, sig, world, min_world, max_world)
+    end
     ex = :(throw($MethodError($ft, $tt, $world)))
     return tracked_generated_body(@__MODULE__, stub, world, source, ex, edges, min_world, max_world)
 end
