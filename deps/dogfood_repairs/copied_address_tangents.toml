@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, a second derivative keeps the contribution of a copy, such as copyto! or append!, whose vector type is only known at run time"
+tests = ["test/array_shifts.jl"]

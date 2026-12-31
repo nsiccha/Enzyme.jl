@@ -2472,43 +2472,99 @@ end
 # element of a tuple passed by reference: libEnzyme copies the shadow of that
 # memory, which is the primal itself, into the shadow box, so a callee that saw
 # the box as active would accumulate its derivatives into the constant data.
+#
+# If the value can have several types, Julia makes one box for each and merges them before
+# the call. So `mul!(C, A, B)` does with a `Symmetric` matrix `B`: it wraps the matrix again,
+# in a wrapper that depends on a `Char`.
 function boxed_constant_argument(gutils, @nospecialize(box::LLVM.Value), call::LLVM.CallInst, enzyme_ctx)
+    box isa LLVM.PHIInst || return boxed_constant_data(gutils, box, call, enzyme_ctx)
+    for (value, _) in LLVM.incoming(box)
+        is_constant_value(gutils, value) || boxed_constant_data(gutils, value, box, enzyme_ctx) || return false
+    end
+    return only_reads_box(box)
+end
+
+# Whether the program writes nothing into the merged boxes through `box`.
+function only_reads_box(box::LLVM.PHIInst)::Bool
+    addresses = LLVM.Value[box]
+    while !isempty(addresses)
+        address = pop!(addresses)
+        for inst in address.users
+            if inst isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.GetElementPtrInst}
+                push!(addresses, inst)
+            elseif inst isa LLVM.CallInst
+                fn = inst.called_operand
+                address == box && !(fn isa LLVM.Function && LLVM.isintrinsic(fn)) || return false
+            elseif !(inst isa LLVM.LoadInst)
+                return false
+            end
+        end
+    end
+    return true
+end
+
+# Whether `inst` runs before `user`, a call in the block of `box` or the merge of `box` with others in a later block.
+fills_box_before(inst::LLVM.Instruction, box::LLVM.Instruction, user::LLVM.Instruction)::Bool =
+    inst.parent == box.parent && (user isa LLVM.PHIInst || comes_before(inst, user))
+
+# Constants that lead to no memory
+const PlainConstant = Union{
+    LLVM.ConstantInt, LLVM.ConstantFP, LLVM.PointerNull, LLVM.ConstantAggregateZero, LLVM.UndefValue, LLVM.PoisonValue,
+}
+
+# Whether `value`, which fills a box, holds data of a `Const` argument (`true`) or nothing but plain constants (`false`).
+# `nothing` if it can hold something else.
+function constant_payload(gutils, @nospecialize(value::LLVM.Value), enzyme_ctx)::Union{Nothing, Bool}
+    copied = false
+    values = LLVM.Value[value]
+    while !isempty(values)
+        value = pop!(values)
+        if value isa LLVM.InsertValueInst
+            # Julia puts a new wrapper together from the fields of the argument.
+            push!(values, value.operands[1], value.operands[2])
+        elseif value isa LLVM.ExtractValueInst
+            push!(values, value.operands[1])
+        elseif value isa LLVM.LoadInst
+            # Preprocessing may split the copy of the payload into a load and a store of each field.
+            constant_argument_memory(gutils, value.operands[1], enzyme_ctx) || return nothing
+            copied = true
+        elseif value isa LLVM.Argument
+            is_constant_value(gutils, value) || return nothing
+            copied = true
+        elseif !(value isa PlainConstant)
+            return nothing
+        end
+    end
+    return copied
+end
+
+function boxed_constant_data(gutils, @nospecialize(box::LLVM.Value), user::LLVM.Instruction, enzyme_ctx)
     called_function_name(box) == "julia.gc_alloc_obj" || return false
     known, T, _ = abs_typeof(box, enzyme_ctx)
     known && isconcretetype(T) && !ismutabletype(T) || return false
-    bb = call.parent
-    box.parent == bb || return false
+    (box.parent == user.parent) == (user isa LLVM.CallInst) || return false
     addresses = LLVM.Value[box]
     copied = false
     while !isempty(addresses)
         address = pop!(addresses)
         for inst in address.users
-            if inst == call && address == box
+            if inst == user && address == box
                 continue
             elseif inst isa Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.GetElementPtrInst}
                 inst.operands[1] == address || return false
                 push!(addresses, inst)
             elseif inst isa LLVM.StoreInst && inst.operands[2] == address
-                inst.parent == bb && comes_before(inst, call) || return false
-                value = inst.operands[1]
-                while value isa LLVM.ExtractValueInst
-                    value = value.operands[1]
-                end
-                value isa Union{LLVM.ConstantInt, LLVM.ConstantFP, LLVM.PointerNull} && continue
-                # Preprocessing may also split that copy into a load and a store of each field.
-                if value isa LLVM.LoadInst
-                    constant_argument_memory(gutils, value.operands[1], enzyme_ctx) || return false
-                else
-                    value isa LLVM.Argument && is_constant_value(gutils, value) || return false
-                end
-                copied = true
+                fills_box_before(inst, box, user) || return false
+                payload = constant_payload(gutils, inst.operands[1], enzyme_ctx)
+                payload === nothing && return false
+                copied |= payload
             elseif inst isa LLVM.CallInst
                 # Preprocessing may retain or re-form the full payload copy.
                 pair = boxed_payload_copy(inst)
                 pair === nothing && return false
                 dst, src = pair
                 dst == box && constant_argument_memory(gutils, src, enzyme_ctx) || return false
-                inst.parent == bb && comes_before(inst, call) || return false
+                fills_box_before(inst, box, user) || return false
                 copied = true
             else
                 return false

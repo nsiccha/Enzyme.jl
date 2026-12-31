@@ -1,0 +1,2 @@
+summary = "On Julia 1.11 and later, Reverse keeps the gradient of an array that shares its memory with a vector if popfirst!, deleteat! or the like changes that vector and its elements hold integers beside their numbers"
+tests = ["test/number_and_reference_records.jl"]

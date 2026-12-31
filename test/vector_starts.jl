@@ -259,16 +259,13 @@ function vs_untyped_queues(u)
     end
     return s
 end
-# Julia 1.10 has no rule for `popfirst!`, `deleteat!` and `insert!` near the front of a vector of structs with references.
-@static if VERSION >= v"1.11-"
-    @testset "$f" for (f, want) in (
-            (vs_copy_drain, 10.0 .* (1:5) .^ 2), (vs_copy_three, [10, 40, 90, 120, 150]), (vs_copy_delete, [10, 40, 90, 160, 200]),
-            (vs_untyped_queues, [10, 40, 90, 120, 150]),
-        )
-        v, d = vs_input(VSPoint, 0), vs_zeros(VSPoint, 0)
-        autodiff(Reverse, f, Active, Duplicated(v, d))
-        @test vs_slopes(d) == (want, want ./ 10)
-    end
+@testset "$f" for (f, want) in (
+        (vs_copy_drain, 10.0 .* (1:5) .^ 2), (vs_copy_three, [10, 40, 90, 120, 150]), (vs_copy_delete, [10, 40, 90, 160, 200]),
+        (vs_untyped_queues, [10, 40, 90, 120, 150]),
+    )
+    v, d = vs_input(VSPoint, 0), vs_zeros(VSPoint, 0)
+    autodiff(Reverse, f, Active, Duplicated(v, d))
+    @test vs_slopes(d) == (want, want ./ 10)
 end
 
 # The derivative of such a gradient. The reverse pass keeps the distance of each round and the numbers of each round.
@@ -285,14 +282,12 @@ vs_cubes_built(x) = (
     end; s
 )
 vs_gradient!(d, x, f) = (autodiff(Reverse, f, Active, Duplicated(x, d)); nothing)
-@static if VERSION >= v"1.11-"
-    @testset "Forward over Reverse of $f" for (f, times) in ((vs_cubes_drain, 1:4), (vs_cubes_built, 4:-1:1))
-        x, t = [1.0, 2.0, 0.5, 1.5], [1.0, -2.0, 0.5, 3.0]
-        d, dd = zeros(4), zeros(4)
-        autodiff(Forward, vs_gradient!, Const, Duplicated(d, dd), Duplicated(x, t), Const(f))
-        @test d ≈ 3 .* times .* x .^ 2
-        @test dd ≈ 6 .* times .* x .* t
-    end
+@testset "Forward over Reverse of $f" for (f, times) in ((vs_cubes_drain, 1:4), (vs_cubes_built, 4:-1:1))
+    x, t = [1.0, 2.0, 0.5, 1.5], [1.0, -2.0, 0.5, 3.0]
+    d, dd = zeros(4), zeros(4)
+    autodiff(Forward, vs_gradient!, Const, Duplicated(d, dd), Duplicated(x, t), Const(f))
+    @test d ≈ 3 .* times .* x .^ 2
+    @test dd ≈ 6 .* times .* x .* t
 end
 
 # After the loop, a vector gets longer and has a new `Memory`, or an element moves in front of others. The reverse pass has to
@@ -327,23 +322,20 @@ vs_numbers_of(d, n) = GC.@preserve d [unsafe_load(Ptr{Float64}(pointer(d, i))) f
     autodiff(Reverse, vs_numbers_then_longer, Active, Duplicated(v, d))
     @test length(d) == VS_LONGER && vs_numbers_of(d, 5) == 10:10:50
 
-    @static if VERSION >= v"1.11-"
-        v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
-        u, e = vs_input(VSPoint, b), vs_zeros(VSPoint, a)
-        autodiff(Reverse, vs_one_longer, Active, Duplicated(v, d), Duplicated(u, e))
-        @test vs_numbers_of(d, 5) == 10:10:50
-        @test length(e) == 5 && vs_numbers_of(e, 5) == 10:10:50
-    end
+    v, d = vs_input(VSPoint, a), vs_zeros(VSPoint, b)
+    u, e = vs_input(VSPoint, b), vs_zeros(VSPoint, a)
+    autodiff(Reverse, vs_one_longer, Active, Duplicated(v, d), Duplicated(u, e))
+    @test vs_numbers_of(d, 5) == 10:10:50
+    @test length(e) == 5 && vs_numbers_of(e, 5) == 10:10:50
 end
 
 # `insert!` moves the elements before it to the front if there is room.
 vs_then_insert(v) = (s = vs_total(v); insert!(v, 2, VSPoint(7.0, [7.0])); s)
-@static if VERSION >= v"1.11-"
-    @testset "insert! near the front after the loop" begin
-        v, d = vs_input(VSPoint, 3), vs_zeros(VSPoint, 3)
-        autodiff(Reverse, vs_then_insert, Active, Duplicated(v, d))
-        @test length(v) == length(d) == 6 && vs_numbers_of(d, 6) == [10:10:50; 0]
-    end
+@testset "insert! near the front after the loop" begin
+    v, d = vs_input(VSPoint, 3), vs_zeros(VSPoint, 3)
+    autodiff(Reverse, vs_then_insert, Active, Duplicated(v, d))
+    @test length(v) == 6 && length(d) == (VERSION < v"1.11-" ? 5 : 6)
+    @test vs_numbers_of(d, 5) == 10:10:50 && all(iszero, vs_numbers_of(d, length(d))[6:end])
 end
 
 # Enzyme does not differentiate a function that always throws an error, but compiles the derivative that it calls.
@@ -355,22 +347,20 @@ vs_throws_deferred(x) = (d = zero(x); autodiff_deferred(Reverse, Const(vs_square
 end
 
 # Julia does not inline calls in a branch that throws, so the derivative there passes the vector's fields to functions.
-@static if VERSION >= v"1.11-"
-    @noinline vs_report(a) = throw(ArgumentError(string(a)))
-    function vs_drained(x, drop!)
-        v = [VSPoint(x[1], [x[2]]), VSPoint(x[2], [x[1]]), VSPoint(x[1], [x[1]])]
-        drop!(v)
-        return v[1].w * v[1].v[1]
-    end
-    function vs_derivative(x, drop!)
-        d = zero(x)
-        autodiff_deferred(Reverse, Const(vs_drained), Active, Duplicated(x, d), Const(drop!))
-        return d[1]
-    end
-    vs_checked(x, drop!) = (x[1] < 0 && vs_report(vs_derivative(x, drop!)); vs_drained(x, drop!))
-    @testset "a derivative in a branch that throws, $drop!" for (drop!, want) in ((popfirst!, [2.0, 1.0]), (pop!, [2.0, 1.0]))
-        d = [0.0, 0.0]
-        autodiff(Reverse, vs_checked, Active, Duplicated([1.0, 2.0], d), Const(drop!))
-        @test d == want
-    end
+@noinline vs_report(a) = throw(ArgumentError(string(a)))
+function vs_drained(x, drop!)
+    v = [VSPoint(x[1], [x[2]]), VSPoint(x[2], [x[1]]), VSPoint(x[1], [x[1]])]
+    drop!(v)
+    return v[1].w * v[1].v[1]
+end
+function vs_derivative(x, drop!)
+    d = zero(x)
+    autodiff_deferred(Reverse, Const(vs_drained), Active, Duplicated(x, d), Const(drop!))
+    return d[1]
+end
+vs_checked(x, drop!) = (x[1] < 0 && vs_report(vs_derivative(x, drop!)); vs_drained(x, drop!))
+@testset "a derivative in a branch that throws, $drop!" for (drop!, want) in ((popfirst!, [2.0, 1.0]), (pop!, [2.0, 1.0]))
+    d = [0.0, 0.0]
+    autodiff(Reverse, vs_checked, Active, Duplicated([1.0, 2.0], d), Const(drop!))
+    @test d == want
 end
