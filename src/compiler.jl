@@ -4176,7 +4176,8 @@ function enzyme!(
     separate_union_boxes!(mod)
     simplify_conditioned_selects!(mod, enzyme_ctx)
     # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
-    remove_unread_try_slots!(mod)
+    reverse_mode = mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+    remove_unread_try_slots!(mod, reverse_mode)
     # Each member of an unboxed union returned through a payload slot gets its own place in
     # it (repair `split_union_float_returns`).
     split_union_payload_slots!(mod, enzyme_ctx)
@@ -4188,7 +4189,7 @@ function enzyme!(
     seen = TypeTreeTable()
     narrow_tuple_fields!(mod, enzyme_ctx, seen)
     relax_empty_array_types!(mod, enzyme_ctx)
-    if mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
+    if reverse_mode
         split_packed_floats!(mod)
         split_record_merges!(mod)
         split_record_loads!(mod)
