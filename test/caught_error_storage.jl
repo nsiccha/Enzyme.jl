@@ -497,6 +497,29 @@ ces_grown_with_constant(x) = (
         push!((e::CESError).b, 7.0)
     end; b[3] * x[1]
 )
+# The length and the elements of an array that grew are read after the `catch`. An array made in the function itself
+# can change through the error, or in the function that throws.
+ces_length_after_growth(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x[1]
+)
+ces_sum_after_growth(x) = (
+    b = [3.0, 4.0]; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; sum(b) * x[1]
+)
+@noinline ces_grow_and_throw(b) = (push!(b, 7.0); throw(CESError(b)))
+ces_grown_by_callee(x) = (
+    b = [3.0, 4.0]; try
+        ces_grow_and_throw(b)
+    catch
+    end; b[3] * x[1]
+)
 # What a dynamic call gets holds the error and numbers with a derivative: a tuple, keyword arguments, or many arrays.
 @noinline ces_get_or_stop(b, i) = i == -7 ? error("no") : b[i]
 @noinline ces_second_product(t) = t[2][1] * t[2][2]
@@ -736,7 +759,7 @@ const CES_RIGHT = (
     ces_error_and_numbers, ces_many_arrays, ces_recovered, ces_replaced_in_loop, ces_new_returned, ces_same_returned,
     ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
     ces_copy_recursive, ces_calls_itself, ces_counted, ces_notes_text, ces_notes_integers, ces_notes_in_state,
-    ces_counts_in_state,
+    ces_counts_in_state, ces_length_after_growth, ces_sum_after_growth, ces_grown_by_callee,
     # libEnzyme cannot differentiate this exchange on Julia 1.10.
     (VERSION >= v"1.11" ? (ces_exchanged,) : ())...,
 )

@@ -329,7 +329,7 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
         isempty(saved) && return nothing
         for (load, (slot, bytes)) in slots.places
             isa(load, LLVM.LoadInst) && load.volatile && load.value_type == object_type() || continue
-            haskey(saved, slot) || continue
+            haskey(saved, slot) && haskey(slots.needed, load) || continue
             store, cleared = saved[slot]
             # This includes the path straight from entering the handler to
             # its catch, even when the try itself is in a loop.
@@ -348,6 +348,12 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
                 end
             else
                 replace_uses!(load, value)
+                # Nothing needs the load now, but its slot still counts as read: only the
+                # store into it tells LLVM that other code can reach an object made in this
+                # function. Without the store, LLVM gave a read after the `catch` what the
+                # object held before the `try`, though the `catch` had changed it through
+                # the error.
+                delete!(slots.needed, load)
             end
         end
     end
@@ -356,11 +362,11 @@ end
 
 function remove_unread_slots!(f::LLVM.Function, reverse::Bool)::Nothing
     slots = TrySlots(f)
+    find_reads!(slots, f)
     # Forward keeps the implicit edge from a throwing call to its catch.
     # Without the volatile reload, LLVM can fold a read in the catch to
     # the value a mutable object held before the try.
     reverse && forward_try_references!(slots, f)
-    find_reads!(slots, f)
     unread = LLVM.Instruction[]
     for bb in f.blocks, inst in collect(bb.instructions)
         if isa(inst, LLVM.StoreInst) && haskey(slots.places, inst)
