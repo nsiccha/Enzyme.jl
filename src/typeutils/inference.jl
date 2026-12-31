@@ -200,7 +200,7 @@ function primal_return_type_generator(world::UInt, source, self, @nospecialize(m
         slotnames,
         Core.svec(),
     )
-    mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
+    mi === nothing && return missing_method_body(stub, world, source, ft, tt, min_world, max_world)
 
     result = primal_return_type_world(mode, world, mi, max_world)
     code = Any[Core.Compiler.ReturnNode(result)]

@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative that failed with a `MethodError` because the call had no method works once a method exists. Enzyme kept the
+  error for that call until the end of the session. This happened to a function that was too new for the code that took the
+  first derivative ("method too new to be called from this world context"), and then failed from the newest world as well,
+  where Julia calls it. It also happened if the missing method was defined after the first attempt. Check for
+  `missing_method_worlds` with `Enzyme.has_dogfood_repair`.
 - A derivative through `Base.invokelatest(f, x)` is now always that of the method Julia calls, the newest one. If code that
   started before `f` was redefined took the derivative, as a function that redefines `f` with `eval` does, Enzyme
   differentiated the old method and **returned a wrong value and a wrong derivative without an error**. If `f` itself was new,
