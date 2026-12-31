@@ -348,20 +348,10 @@ function gradient_generator(world::UInt, source::Union{Method, LineNumberNode}, 
 
     slotnames = Core.svec(Symbol("#self#"), :rm, :f, :x, :args)
     stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
-    ci = lower_generated_body(@__MODULE__, stub, world, source, body)
     min_world = Ref{UInt}(typemin(UInt))
     max_world = Ref{UInt}(typemax(UInt))
     edges = Compiler.add_activity_edges!(Any[], deps, world, min_world, max_world)
-    # Lowering may have given the code edges of its own (to the bindings it refers to, since
-    # Julia 1.12); keep them.
-    if isdefined(ci, :edges) && ci.edges !== nothing
-        for edge in ci.edges
-            push!(edges, edge)
-        end
-    end
-    ci.edges = edges
-    Compiler.bound_worlds!(ci, min_world, max_world)
-    return ci
+    return tracked_generated_body(@__MODULE__, stub, world, source, body, edges, min_world, max_world)
 end
 
 @eval @doc """

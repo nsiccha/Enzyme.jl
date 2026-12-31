@@ -527,6 +527,68 @@ function lower_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, wor
     end
 end
 
+"""
+    tracked_generated_body(mod, stub, world, source, ex, edges, min_world, max_world)
+
+The `Core.CodeInfo` of the expression `ex` a generator built (see
+[`lower_generated_body`](@ref)) with the `edges` and the worlds of the lookups it was built
+from.
+
+A generator that returns the bare expression gives Julia neither. Julia then keeps the code
+for every later world, also when a lookup would have another answer there.
+"""
+function tracked_generated_body(mod::Module, stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ex), edges::Vector{Any}, min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    ci = lower_generated_body(mod, stub, world, source, ex)
+    # Lowering may have given the code edges of its own (to the bindings it refers to, since
+    # Julia 1.12); keep them.
+    if isdefined(ci, :edges) && ci.edges !== nothing
+        for edge in ci.edges
+            push!(edges, edge)
+        end
+    end
+    ci.edges = edges
+    return bound_worlds!(ci, min_world, max_world)
+end
+
+"""
+    may_gain_method(sig)
+
+Whether code for a call without a method has to watch for one: a method that takes every
+call with the signature `sig`.
+
+Inference asks for such code also when it does not know the function (`Tuple{Any, Int}`). No
+method can ever take all of those calls: Julia does not allow a method of `Any` or of
+`Function`, nor, before Julia 1.12, one of a signature without a method table. An edge
+would list thousands of methods, and nearly every new function would invalidate the code. For
+a type that is not known (`Tuple{DataType, Int}`) that is the same, except that a method of
+`Type` itself could take the calls.
+"""
+function may_gain_method(@nospecialize(sig::Type))::Bool
+    ft = (sig::DataType).parameters[1]
+    if !Base.isdispatchelem(ft) && typeintersect(ft, Union{Core.Builtin, Type}) !== Union{}
+        return false
+    end
+    return ccall(:jl_method_table_for, Any, (Any,), sig) !== nothing
+end
+
+"""
+    missing_method_body(stub, world, source, ft, tt, min_world, max_world)
+
+The code a generator returns when no method of `ft` takes a call with the arguments `tt` in
+`world`: it throws the `MethodError`. The code holds until a method that matches the call is
+defined, so that the same call then gets the code for that method (see
+[`may_gain_method`](@ref) for the calls that never get one).
+"""
+function missing_method_body(stub::Core.GeneratedFunctionStub, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(ft::Type), @nospecialize(tt::Type), min_world::Base.RefValue{UInt}, max_world::Base.RefValue{UInt})
+    edges = Any[]
+    sig = Tuple{ft, tt.parameters...}
+    if may_gain_method(sig)
+        add_method_set_edge!(edges, sig, world, min_world, max_world)
+    end
+    ex = :(throw($MethodError($ft, $tt, $world)))
+    return tracked_generated_body(@__MODULE__, stub, world, source, ex, edges, min_world, max_world)
+end
+
 @inline function my_methodinstance(@nospecialize(method_table::Union{Core.Compiler.MethodTableView, Nothing}), @nospecialize(ft::Type), @nospecialize(tt::Type), world::UInt, min_world::Union{Nothing, Base.RefValue{UInt}} = nothing, max_world::Union{Nothing, Base.RefValue{UInt}} = nothing)::Union{Core.MethodInstance, Nothing}
 
     if min_world === nothing
@@ -584,7 +646,7 @@ function methodinstance_generator(world::UInt, source, self, @nospecialize(mode:
     max_world = Ref{UInt}(typemax(UInt))
     mi = my_methodinstance(mode.instance, ft, tt, world, min_world, max_world)
 
-    mi === nothing && return stub(world, source, :(throw(MethodError(ft, tt, $world))))
+    mi === nothing && return missing_method_body(stub, world, source, ft, tt, min_world, max_world)
 
     code = Any[Core.Compiler.ReturnNode(mi)]
 

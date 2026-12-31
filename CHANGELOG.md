@@ -75,6 +75,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
   loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
   records the world. Check for `latest_world_callees` with `Enzyme.has_dogfood_repair`.
+- A derivative that failed with a `MethodError` because the call had no method works once a method exists. Enzyme kept the
+  error for that call until the end of the session. This happened to a function that was too new for the code that took the
+  first derivative ("method too new to be called from this world context"), and then failed from the newest world as well,
+  where Julia calls it. It also happened if the missing method was defined after the first attempt. Check for
+  `missing_method_worlds` with `Enzyme.has_dogfood_repair`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an
