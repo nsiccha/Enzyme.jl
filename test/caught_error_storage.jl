@@ -935,6 +935,85 @@ ces_slope(f, x) = autodiff(Reverse, f, Active, Active(x))[1][1]
     twice && @test autodiff(Forward, ces_slope, Const(f), Duplicated(x, 1.0))[1] ≈ 2 * factor
 end
 
+# An active array made in the function, in which the `catch` overwrites an element with a constant. The first one reads
+# the array through a second variable afterwards: Reverse once kept the derivative of the overwritten element.
+@noinline ces_fail(k) = k > 1 ? throw(ArgumentError("k")) : nothing
+EnzymeRules.inactive(::typeof(ces_fail), args...) = nothing
+@noinline ces_put_constant!(w) = (w[2] = 1.5; nothing)
+ces_overwritten_alias(x, k) = (
+    w = [x, x]; v = w; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; sum(v)
+)
+ces_overwritten(x, k) = (
+    w = [x, 2x]; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; w[1] * w[2]
+)
+ces_overwritten_by_callee(x, k) = (
+    w = [x, 2x]; try
+        ces_fail(k)
+    catch
+        ces_put_constant!(w)
+    end; w[1] * w[2]
+)
+ces_overwritten_in_loop(x, k) = (
+    w = [x, x]; for i in 1:2
+        try
+            ces_fail(k)
+        catch
+            w[i] = 1.5
+        end
+    end; w[1] + 3w[2]
+)
+ces_store!(o, f, y, k) = (o[] = f(y[], k); nothing)
+
+@testset "A constant overwrites an element of an array made here: $f" for (f, kept, overwritten) in (
+        (ces_overwritten_alias, 2.0, 1.0), (ces_overwritten, 2.8, 1.5), (ces_overwritten_by_callee, 2.8, 1.5),
+        (ces_overwritten_in_loop, 4.0, 0.0),
+    )
+    for (k, want) in ((1, kept), (5, overwritten))
+        for mode in (ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
+            found = autodiff(mode, f, Active, Active(0.7), Const(k))
+            @test found[2] ≈ f(0.7, k)
+            @test found[1][1] ≈ want
+        end
+        out = BatchDuplicated(Ref(0.0), (Ref(1.0), Ref(2.0)))
+        y = BatchDuplicated(Ref(0.7), (Ref(0.0), Ref(0.0)))
+        autodiff(Reverse, ces_store!, Const, out, Const(f), y, Const(k))
+        @test y.dval[1][] ≈ want
+        @test y.dval[2][] ≈ 2 * want
+    end
+end
+
+# The array is an argument of the inner derivative and is made in the function around it, or comes out of a struct.
+struct CESMade
+    w::Vector{Float64}
+    s::Float64
+end
+@noinline ces_make(x) = CESMade([3.0, 4.0], x)
+ces_from_struct(x) = (m = ces_make(x); b = m.w; ces_grow!(b); length(b) * m.s^2)
+ces_grown_length(b, x) = (
+    try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * x^2
+)
+ces_grown_slope(x) = autodiff(Reverse, ces_grown_length, Active, Const([3.0, 4.0]), Active(x))[1][2]
+
+@testset "An array that grew in an inner derivative" begin
+    @test ces_grown_slope(0.7) ≈ 4.2
+    @test autodiff(Forward, ces_grown_slope, Duplicated(0.7, 1.0))[1] ≈ 6
+    @test autodiff(Reverse, ces_grown_slope, Active, Active(0.7))[1][1] ≈ 6
+    @test ces_slope(ces_from_struct, 0.7) ≈ 4.2
+    @test autodiff(Forward, ces_slope, Const(ces_from_struct), Duplicated(0.7, 1.0))[1] ≈ 6
+end
+
 @testset "A function that calls itself, differentiated directly" begin
     want = ces_differences(z -> ces_calls_itself([z[1], z[2]], z[3], 1), [1.2, 2.6, 1.3])
     for mode in CES_REVERSE
