@@ -4112,6 +4112,7 @@ include("compiler/caught_errors.jl")
 include("compiler/global_arrays.jl")
 include("compiler/arrays_behind_objects.jl")
 include("compiler/lost_objects.jl")
+include("compiler/unread_shadows.jl")
 include("compiler/derived_values.jl")
 include("compiler/overwritten_reads.jl")
 include("compiler/stored_ranges.jl")
@@ -4173,6 +4174,8 @@ function enzyme!(
     # Where the caches of Julia references may come from their pool (repair `tracked_tape_pool`).
     if tracked_tape_pool_allowed(job, mode, mod)
         mark_tracked_tape_pool!(mod, "enzyme_tracked_tape_pool")
+        # So may the shadows that nothing reads (repair `unread_zero_shadows`).
+        mark_tracked_tape_pool!(mod, UNREAD_SHADOWS_ALLOWED)
     end
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
@@ -10316,12 +10319,14 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # is not declared as one vector type (see `grown_shadow_relocation`).
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
 # So is one that keeps fields of a returned struct, which have no type there (`returned_slot_reads`).
+# So is one whose zero shadows are kept arrays with any contents (`unread_shadow`).
 # A growth wrapper maintains task-local state for the caller after Reverse.
 # Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.functions(mod), TAPE_ARENA_RESERVE) || haskey(LLVM.functions(mod), TAPE_SCOPE_RESERVE) ||
     calls_shared_callees(mod) || takes_range_notes(mod) ||
     haskey(LLVM.flags(mod), "enzyme_tracked_tape_frees") ||
+    haskey(LLVM.flags(mod), UNREAD_SHADOWS_USED) ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
     haskey(LLVM.flags(mod), RETURNED_SLOT_READS_KEPT) ||
     needs_growth_recompile(mod)

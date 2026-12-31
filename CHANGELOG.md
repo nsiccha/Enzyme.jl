@@ -17,6 +17,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
   for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
   function makes itself still stops with these errors. Check for `sleep_calls` with `Enzyme.has_dogfood_repair`.
+- A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
+  each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
+  Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
+  Reverse only adds to that copy, and nothing reads what it added, so the derivative now uses an array that an earlier call
+  left. Each thread keeps up to 16 such arrays; the GC can free those above 64 KiB. This needs an array of floating-point or
+  complex numbers. Forward, runtime activity and derivatives that are differentiated again make a new copy as before, and so
+  does Reverse if `reshape`, a custom rule or a function known only at run time gets the array. A `Const` array used as
+  temporary storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations

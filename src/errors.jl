@@ -3203,10 +3203,16 @@ function julia_error(
                     seen[cur] = shadowres
                     return shadowres
                 end
-                shadowres = emit_zero_shadows!(
-                    prevbb, mode, TT, ncur, nothing, cur.value_type, width, created,
-                    zero_shadow_condition(prevbb, b, gutils, val),
+                taken = zero_shadow_condition(prevbb, b, gutils, val)
+                # Nor does a copy that the derivative only adds to have to be new (`unread_shadow`).
+                shadowres = emit_unread_shadow!(
+                    prevbb, gutils, val, cur, TT, width, created, taken, enzyme_ctx,
                 )
+                if shadowres === nothing
+                    shadowres = emit_zero_shadows!(
+                        prevbb, mode, TT, ncur, nothing, cur.value_type, width, created, taken,
+                    )
+                end
                 if shadowres !== nothing
                     seen[cur] = shadowres
                     return shadowres
