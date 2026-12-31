@@ -1,2 +1,2 @@
 summary = "Reverse clears the derivative of an element overwritten with a constant through an unchanged array reference saved for a catch, and follows that reference in a loop."
-tests = ["test/caught_exceptions.jl", "test/unread_try_slots.jl"]
+tests = ["test/caught_exceptions.jl", "test/unread_try_slots.jl", "test/caught_error_storage.jl"]
