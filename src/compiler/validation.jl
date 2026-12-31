@@ -2244,8 +2244,8 @@ end
 
 
 # Whether `ptr` addresses an entry of the array a run-time rule returns in an augmented
-# forward pass. `generic_setup` calls `runtime_generic_augfwd` (a dynamic call) or
-# `runtime_iterate_augfwd` (a splat, `Core._apply_iterate`) through `julia.call`, and the
+# forward pass. `generic_setup` calls `runtime_generic_augfwd` (a dynamic call, also through
+# `Base.invoke_in_world`) or `runtime_iterate_augfwd` (a splat, `Core._apply_iterate`) through `julia.call`, and the
 # derivative loads the call's primal, shadows and tape from the array it returns. The
 # shadow of an active result there is already a box the reverse pass writes into: the
 # `Ref(make_zero(origRet))` that `augfwd_with_return` and `runtime_generic_augfwd` make.
@@ -2266,9 +2266,9 @@ function runtime_augfwd_result_entry(ptr::LLVM.Value, enzyme_ctx::EnzymeContext)
     isa(ptr, LLVM.CallInst) || return false
     fn = ptr.called_operand
     (isa(fn, LLVM.Function) && fn.name == "julia.call") || return false
-    args = ptr.arguments
-    length(args) >= 2 || return false
-    legal, callee = absint(args[2], enzyme_ctx)
+    called = dynamic_call_operands(ptr)
+    called === nothing && return false
+    legal, callee = absint(ptr.arguments[first(called)], enzyme_ctx)
     legal || return false
     callee = unbind(callee)
     return callee === runtime_generic_augfwd || callee === runtime_iterate_augfwd
