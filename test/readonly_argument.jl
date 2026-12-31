@@ -945,3 +945,60 @@ ro_dx(f, x) = only(autodiff(Forward, f, Duplicated(x, 1.0)))
     @test only(autodiff(Forward, ro_dx, Const(f), Duplicated(0.7, 1.0))) ≈ 6.0
     @test f.v == [1.0, 2.0]
 end
+
+# Builtins of Julia, and functions of its runtime, that only read what they get. Julia calls them at run time for
+# a type that it cannot infer, such as one that a dynamic call returns. The check follows what such a call returns
+# as data of the argument, so it meets the builtin that gets it. It used to accept only some of them, and reported
+# the others as writes. `Core._compute_sparams` finds the static parameters of a method that Julia inlined.
+struct ROAsk{S, V}
+    v::V
+end
+ROAsk{S}(v) where {S} = ROAsk{S, typeof(v)}(v)
+@noinline ro_kind(c::ROAsk) = Base.inferencebarrier(eltype)(c.v)
+@noinline ro_type(c::ROAsk) = Base.inferencebarrier(typeof)(c)
+@noinline ro_held(c::ROAsk) = Base.inferencebarrier(getfield)(c, :v)
+@inline ro_pick(::Type{T}, ::Type{V}) where {T, V} = isconcretetype(T) ? T : V
+@inline ro_eltype(::AbstractVector{T}) where {T} = T
+ro_ask(::Val{:static_parameters}, c) = ro_pick(ro_kind(c)::Type, Any) === Float64
+ro_ask(::Val{:element_type}, c) = ro_eltype(ro_held(c)::AbstractVector) === Float64
+ro_ask(::Val{:subtype}, c) = (ro_kind(c)::Type) <: Real
+ro_ask(::Val{:apply_type}, c) = Core.apply_type(Vector, ro_kind(c)::Type) === Vector{Float64}
+ro_ask(::Val{:fieldtype}, c) = fieldtype(ro_type(c)::Type, 1) === Vector{Float64}
+ro_ask(::Val{:typevar}, c) = TypeVar(:T, Union{}, ro_kind(c)::Type).ub === Float64
+ro_ask(::Val{:svec}, c) = Base.inferencebarrier(length)(Core.svec(ro_kind(c), 1, ro_held(c))) == 3
+ro_ask(::Val{:isassigned}, c) = isassigned(ro_held(c)::Vector, 1)
+ro_ask(::Val{:abstract_type}, c) = (ro_held(c)::AbstractVector; true)
+ro_ask(::Val{:donotdelete}, c) = (Base.donotdelete(c.v); true)
+# Controls: each writes `x` into the data, after one of those calls or through what it returned. The derivative of
+# that write has no place to go. (A dynamic call that gets no active data is not checked, so `x` is what they write.)
+ro_ask(::Val{:write_svec}, c, x) = ((Core.svec(ro_held(c), 1)[1]::Vector{Float64})[1] = x; true)
+ro_ask(::Val{:write_subtype}, c, x) = ((ro_kind(c)::Type) <: Real && (c.v[1] = x); true)
+ro_ask(::Val{:write_static_parameters}, c, x) = (ro_pick(ro_kind(c)::Type, Any) === Float64 && (c.v[1] = x); true)
+ro_ask(::Val{:write_donotdelete}, c, x) = (Base.donotdelete(c.v); c.v[1] = x; true)
+ro_ask(::Val{:write_abstract}, c, x) = ((ro_held(c)::AbstractVector)[1] = x; true)
+ro_ask(::Val{:write_abstract_fill}, c, x) = (fill!(ro_held(c)::AbstractVector, x); true)
+ro_ask(v::Val, c, x) = ro_ask(v, c)
+(c::ROAsk{S})(x) where {S} = ro_ask(Val(S), c, x) ? sum(c.v) * x : 0.0
+
+@testset "Readonly check: builtins that only read" begin
+    @testset "$S" for S in (
+            :static_parameters, :element_type, :subtype, :apply_type, :fieldtype, :typevar, :svec, :abstract_type,
+            :donotdelete,
+            # Before, `isassigned` calls a function that has no derivative rule, for `Const(f)` either.
+            (VERSION >= v"1.12" ? (:isassigned,) : ())...,
+        )
+        f = ROAsk{S}([1.0, 2.0, 4.0])
+        @test autodiff(ReverseWithPrimal, Const(f), Active, Active(0.5)) == ((7.0,), 3.5)
+        @test autodiff(ReverseWithPrimal, f, Active, Active(0.5)) == ((7.0,), 3.5)
+        @test f.v == [1.0, 2.0, 4.0]
+    end
+    @testset "$S" for S in (
+            :write_svec, :write_subtype, :write_static_parameters, :write_donotdelete, :write_abstract,
+            :write_abstract_fill,
+        )
+        f = ROAsk{S}([1.0, 2.0, 4.0])
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Reverse, f, Active, Active(0.5))
+        @test_throws Enzyme.Compiler.EnzymeMutabilityException autodiff(Forward, f, Duplicated(0.5, 1.0))
+        @test f.v == [1.0, 2.0, 4.0]
+    end
+end

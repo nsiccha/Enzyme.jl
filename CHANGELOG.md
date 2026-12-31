@@ -7,6 +7,25 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
+  about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
+  type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
+  type that is not concrete, `fieldtype`, `TypeVar`, `Vector{T}`, `isassigned` (Julia 1.12) or `Base.donotdelete`. A
+  function that stores its active argument in the data is still refused. Check for `readonly_runtime_builtins` with
+  `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
+  They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
+  for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
+  function makes itself still stops with these errors. Check for `sleep_calls` with `Enzyme.has_dogfood_repair`.
+- A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
+  each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
+  Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
+  Reverse only adds to that copy, and nothing reads what it added, so the derivative now uses an array that an earlier call
+  left. Each thread keeps up to 16 such arrays; the GC can free those above 64 KiB. This needs an array of floating-point or
+  complex numbers. Forward, runtime activity and derivatives that are differentiated again make a new copy as before, and so
+  does Reverse if `reshape`, a custom rule or a function known only at run time gets the array. A `Const` array used as
+  temporary storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations
@@ -75,6 +94,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
   loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
   records the world. Check for `latest_world_callees` with `Enzyme.has_dogfood_repair`.
+- A derivative that failed with a `MethodError` because the call had no method works once a method exists. Enzyme kept the
+  error for that call until the end of the session. This happened to a function that was too new for the code that took the
+  first derivative ("method too new to be called from this world context"), and then failed from the newest world as well,
+  where Julia calls it. It also happened if the missing method was defined after the first attempt. Check for
+  `missing_method_worlds` with `Enzyme.has_dogfood_repair`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an

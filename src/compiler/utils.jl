@@ -285,13 +285,43 @@ end
 public_runtime_name(name::String)::String =
     startswith(name, "ijl_") ? String(SubString(name, 2)) : name
 
+# Builtins of Julia that write no memory their arguments refer to, by the name of the C function that
+# implements them (`src/builtins.c` in Julia). They read their arguments, or put them into a new object, and
+# what they return can hold the arguments (`tuple`, `svec`) or lead to their data (`getfield`, `memoryrefnew`).
+# That a function is in `inactivefns` does not say this: it holds no derivative, but it can write.
+const NONWRITING_BUILTINS = (
+    "jl_f_tuple",
+    "jl_f_svec",
+    "jl_f_getfield",
+    "jl_f__svec_ref",
+    "jl_f_memoryrefnew",
+    "jl_f_typeassert",
+    "jl_f_isa",
+    "jl_f_is",
+    "jl_f_typeof",
+    "jl_f_sizeof",
+    "jl_f_nfields",
+    "jl_f_isdefined",
+    "jl_f_ifelse",
+    # Questions about types. The last one finds the static parameters of a method that Julia inlined.
+    "jl_f_issubtype",
+    "jl_f_apply_type",
+    "jl_f_fieldtype",
+    "jl_f__typevar",
+    "jl_f__compute_sparams",
+)
+
+# The same for functions of Julia's runtime that compiled code calls directly: `copy` of an `Array` before
+# Julia 1.11, the test behind `x::T` and `x isa T` for a `T` that is not concrete, and `Base.donotdelete`.
+const NONWRITING_RUNTIME_FUNCTIONS = ("jl_array_copy", "jl_subtype", "jl_f_donotdelete")
+
 """
     is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
 
 Whether `call` reads its arguments, or builds a new object from them, but writes
-no memory they refer to: a `julia.call` of a Julia builtin such as `tuple`,
-`getfield` or `isa` (builtins take and return boxed values, as the code around a
-dynamic call does), or `jl_array_copy` (`copy` of an `Array` before Julia 1.11).
+no memory they refer to: a `julia.call` of one of the `NONWRITING_BUILTINS`, such as
+`tuple`, `getfield` or `isa` (builtins take and return boxed values, as the code around
+a dynamic call does), or a call of one of the `NONWRITING_RUNTIME_FUNCTIONS`.
 """
 function is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
     fn = call.called_operand
@@ -302,20 +332,7 @@ function is_nonwriting_runtime_call(call::LLVM.CallInst)::Bool
         isa(fn, LLVM.Function) || return false
     end
     nm = public_runtime_name(fn.name)
-    builtin || return nm == "jl_array_copy"
-    return nm in (
-        "jl_f_tuple",
-        "jl_f_getfield",
-        "jl_f__svec_ref",
-        "jl_f_typeassert",
-        "jl_f_isa",
-        "jl_f_is",
-        "jl_f_typeof",
-        "jl_f_sizeof",
-        "jl_f_nfields",
-        "jl_f_isdefined",
-        "jl_f_ifelse",
-    )
+    return nm in (builtin ? NONWRITING_BUILTINS : NONWRITING_RUNTIME_FUNCTIONS)
 end
 
 """

@@ -281,6 +281,7 @@ function __init__()
     # A derivative borrows the workspace its caches of either kind come from.
     push!(pairs, mangle(lljit, Compiler.TAPE_SCOPE_ENTER) => enter_ptr)
     Compiler.reset_tracked_tape_pool!()
+    Compiler.reset_unread_shadows!()
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_TAKE) => take_ptr)
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_GIVE) => give_ptr)
     push!(pairs, mangle(lljit, Compiler.TRACKED_TAPE_COPY) => copy_ptr)

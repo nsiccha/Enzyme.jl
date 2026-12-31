@@ -1,0 +1,2 @@
+summary = "A warm Reverse gradient of a loop that starts from a Const array and goes on with Duplicated buffers no longer allocates a zero copy of that array on each call"
+tests = ["test/unread_zero_shadows.jl"]
