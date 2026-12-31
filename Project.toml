@@ -86,3 +86,8 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [sources.EnzymeCore]
 path = "lib/EnzymeCore"
+
+# Preserve long synthetic filenames in debug info during source path resolution.
+[sources.GPUCompiler]
+url = "https://github.com/nsiccha/GPUCompiler.jl.git"
+rev = "de1d3342b9f8af3d6998fdffb256d6a5b0bd47fd"
