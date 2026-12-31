@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse could raise `EnzymeNoTypeError` in a loop that selects a `Float32` or a `Float64`. LLVM can split
+  the double into two integers and put its bits back together (Julia 1.10), or pack the single into the
+  low half of a wider value (Julia 1.12). Enzyme now uses the original load when all its bits reach the
+  read in order. Check for this repair with `Enzyme.has_dogfood_repair(:rejoined_float_loads)`.
 - Reverse can differentiate a loop that chooses between an integer and a floating-point number at run time,
   for example `c == 1 ? x[1] : x[2]` for a tuple `x::Tuple{Int8,Float64}`. When the loop carried the chosen
   number and the test separately, Enzyme could report that a floating-point number was copied in parts
