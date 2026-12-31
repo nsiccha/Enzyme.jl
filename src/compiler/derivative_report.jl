@@ -347,6 +347,10 @@ function classify_callee(call::LLVM.Instruction, name::String)::Tuple{Symbol, St
     if runtime !== nothing
         if runtime in DISPATCH_RUNTIME_FUNCTIONS
             # Enzyme's run-time rules are Julia functions the code dispatches to.
+            rule = get(call.metadata, RUNTIME_RULE_MD, nothing)
+            if rule isa LLVM.MDNode
+                return (:enzyme_runtime_fallback, convert(String, only(rule.operands)::LLVM.MDString))
+            end
             ops = call.operands
             if length(ops) >= 2
                 target = strip_constant_casts(ops[1])

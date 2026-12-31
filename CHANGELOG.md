@@ -7,6 +7,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- A derivative through `Base.invokelatest(f, x)` is now always that of the method Julia calls, the newest one. If code that
+  started before `f` was redefined took the derivative, as a function that redefines `f` with `eval` does, Enzyme
+  differentiated the old method and **returned a wrong value and a wrong derivative without an error**. If `f` itself was new,
+  it stopped with a `MethodError` ("method too new to be called from this world context"). On Julia 1.13 only reverse mode was
+  wrong, and a redefined `f` gave the right value with the derivative of the old method. `Base.invoke_in_world(world, f, x)`
+  had the same fault, because Enzyme ignored `world`. It now differentiates the method that `f` has in that world. The reverse
+  pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
+  loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
+  records the world. Check for `latest_world_callees` with `Enzyme.has_dogfood_repair`.
 - Enzyme now differentiates a function that reads or writes a mutable object through a pointer with `unsafe_load(p)` or
   `unsafe_store!(p, o)`, as in `mutable struct N; x::Float64; y::Float64; end` and `p::Ptr{N}`, also if it follows pointers
   from one object to the next. It stopped with an `AssertionError` ("Expected cc to be bits_value"), or with an
@@ -17,6 +26,40 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_copyto!(p, q, 1)` copied a reference to a mutable object into a `Const` array. It now raises an
   `EnzymeRuntimeActivityError`, except on Julia 1.10 if a function that is not inlined does the copy. Check for
   `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
+- `make_zero(d)` for a `Dict` puts each value at the place of the table where `d` has it. It had inserted the entries again,
+  which can give them other places. The derivative of `d[k]` uses the place from `d`, so with `Duplicated(d, make_zero(d))`
+  derivatives came to other keys without an error. This happened to about one in eight random dictionaries with 8 entries
+  and to half of those with 150, and also after `delete!` or `sizehint!`. The shadow of an `IdDict` now has the keys of the
+  original, so that `dd[k]` finds the derivative also if `k` is an array. `make_zero!` and `remake_zero!` keep the places and
+  the keys. Check for `dictionary_shadows` with `Enzyme.has_dogfood_repair`.
+- Reverse keeps the derivative of what a function reads from `deepcopy(d)` of a `Dict` or an `IdDict`. On Julia 1.11 and
+  later it was zero without an error, also for a `Memory` in a struct. On Julia 1.10 Reverse could change keys of `d` that
+  are arrays, or give a derivative to another key. The derivative belongs to the value that was copied, also if the
+  function later stores another value for its key in either `Dict`. Reverse stops with an error in three cases. One is a
+  value with a derivative for which the copy has another key: a mutable key without its own `==`, an immutable struct
+  without its own `==` that holds such an object or an array, and in an `IdDict` each key that is or holds a mutable
+  object. Another is a number with a derivative that was in `d`, alone or in a field of an immutable value that also holds
+  a number directly, if the function stores something else than a number of that type in its place. The third is an
+  immutable struct that refers to its own type or that can have undefined fields, if the function calls `deepcopy` on the
+  struct alone, or if its copy has a derivative and the function itself makes the struct or reads it from a place without
+  a concrete type, such as a `Vector{Any}`. Before, the result could be zero. A `deepcopy` of an immutable struct also
+  keeps the numbers of an immutable value in a field without a concrete type. Check for `deepcopied_dictionaries` with
+  `Enzyme.has_dogfood_repair`. Not repaired, with or without `deepcopy`: a number that a function reads from a `Dict` for
+  `Any` loses its derivative if the function then stores another value for the key. So does a number in an immutable
+  struct that refers to its own type, and a number in a field without a concrete type of an immutable value, if the `Dict`
+  holds such values inline or the value holds no number directly. In these cases the derivative is in the shadow of the
+  value that was replaced. If it deletes the key after reading a number or an array, Reverse stops with an error.
+- Reverse no longer mixes up or repeats derivatives if a function reads an immutable struct with a number from an array or
+  a `Dict` whose element type is not concrete, such as `Any`, or from a field whose name or index is only known at run
+  time. If the struct also has a number in a field without a concrete type, all reads from arrays and dictionaries used
+  the same object for the first zero of that field, so the derivative of one read was added to the others. In a read by
+  name, such a number was counted twice, and each further call also repeated what was in the shadow already. There was no
+  error in any of these cases. Check for `own_zeros_of_reads` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse no longer crashes Julia after a function waits for a timer, as with `sleep` in a task that it starts.
+  Enzyme gives calls in a `try` an exception handler of their own, also in Julia's code for that wait. Leaving the one around
+  the call that takes Julia's lock for files and timers released the lock at once, and releasing it again later broke the list
+  of locks. Such calls no longer get a handler.
+  Check for `handler_state_calls` with `Enzyme.has_dogfood_repair`.
 - `autodiff_deferred` and `autodiff_deferred_thunk` inside a kernel use custom rules, as `autodiff` does outside of one:
   `EnzymeRules.augmented_primal`, `reverse`, `forward` and `inactive`. Before, the compiler of the kernel inlined a function that has a rule like any other,
   and Enzyme differentiated its code instead, without an error. So if a rule gives another derivative than the code, as for a

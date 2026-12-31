@@ -937,6 +937,25 @@ function Base.showerror(io::IO, ece::EnzymeAtomicAddError)
     )
 end
 
+# `Base.invoke_in_world(world, f, args...)` with a world from before Enzyme was loaded
+struct EnzymeWorldAgeError <: EnzymeError
+    world::UInt
+    loaded::UInt
+end
+
+function Base.showerror(io::IO, ece::EnzymeWorldAgeError)
+    if isdefined(Base.Experimental, :show_error_hints)
+        Base.Experimental.show_error_hints(io, ece)
+    end
+    print(
+        io, "EnzymeWorldAgeError: Enzyme cannot differentiate a function that `Base.invoke_in_world` calls in world ",
+        ece.world, ", because Enzyme was loaded later, in world ", ece.loaded, ". The derivative has to run in the",
+        " same world as the function, and Enzyme's own methods do not exist there.\n"
+    )
+    printstyled(io, "Hint"; bold = true, color = :cyan)
+    return printstyled(io, ": load Enzyme before the code that records the world.\n"; color = :cyan)
+end
+
 function Base.showerror(io::IO, ece::EnzymeMutabilityException)
     if isdefined(Base.Experimental, :show_error_hints)
         Base.Experimental.show_error_hints(io, ece)
