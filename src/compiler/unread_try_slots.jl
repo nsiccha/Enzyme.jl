@@ -300,9 +300,9 @@ end
 # Whether `value` may be an object that this function made. LLVM takes such an object to stay as it is until other
 # code can reach it, and the call that throws is not on LLVM's path to the `catch`. A read there of the reference
 # itself then gives the length and the elements from before the `try`, also if the `catch` or the call changed them
-# through the error. A reference in memory that this function made counts too: LLVM can turn a load of it into the
-# object. What an argument or any other loaded reference leads to can change in any call, such as the one that enters
-# the `try`, and a volatile load hides which object it gives.
+# through the error. A reference in a stack slot, such as in a returned struct, counts too: LLVM can turn a load of it
+# into the object. What an argument or any other loaded reference leads to can change in any call, such as the one that
+# enters the `try`, and a volatile load hides which object it gives.
 function may_be_made_here(@nospecialize(value::LLVM.Value))::Bool
     seen = Set{LLVM.Value}()
     todo = LLVM.Value[value]
@@ -319,13 +319,21 @@ function may_be_made_here(@nospecialize(value::LLVM.Value))::Bool
         elseif isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.ExtractValueInst)
             push!(todo, val.operands[1])
         elseif isa(val, LLVM.LoadInst)
-            from = first(constant_field_pointer(val.operands[1]))
-            val.volatile || !(isa(from, LLVM.AllocaInst) || isa(from, LLVM.CallInst)) || return true
+            val.volatile || !isa(first(constant_field_pointer(val.operands[1])), LLVM.AllocaInst) || return true
         elseif !(isa(val, LLVM.Argument) || isa(val, LLVM.Constant))
             return true
         end
     end
     return false
+end
+
+# Take out of `stores` one that no other one in there dominates.
+function take_first_store!(stores::Vector{LLVM.StoreInst}, tree::LLVM.DomTree)::LLVM.StoreInst
+    first_store = stores[1]
+    for store in stores
+        store != first_store && instruction_dominates(tree, store, first_store) && (first_store = store)
+    end
+    return popat!(stores, findfirst(==(first_store), stores)::Int)
 end
 
 # Read the reference that `store` saves in `slot` back once, right after the store, and use it from there on in place of
@@ -351,7 +359,6 @@ function read_saved_reference!(
     end
     early.volatile = true
     LLVM.alignment!(early, LLVM.alignment(store))
-    early.metadata["nonnull"] = MDNode(LLVM.Metadata[])
     slots.places[early] = (slot, bytes)
     for user in users
         user == store && continue
@@ -399,8 +406,13 @@ function forward_try_references!(slots::TrySlots, f::LLVM.Function)::Nothing
         end
         isempty(saved) && return nothing
         references = Dict{LLVM.AllocaInst, LLVM.Value}()
-        for (slot, (store, _)) in saved
+        # From the first store on: if two variables hold the same array, the second one then saves what the first one
+        # gave, and both use the same read.
+        stores = LLVM.StoreInst[first(entry) for entry in values(saved)]
+        while !isempty(stores)
+            store = take_first_store!(stores, tree)
             may_be_made_here(store.operands[1]) || continue
+            slot = first(slots.places[store])
             early = read_saved_reference!(slots, tree, slot, store)
             early === nothing || (references[slot] = early)
         end

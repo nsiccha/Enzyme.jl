@@ -947,6 +947,24 @@ ces_overwritten_alias(x, k) = (
         w[2] = 1.5
     end; sum(v)
 )
+function ces_overwritten_second(x, k)
+    v = [x, x]
+    w = v
+    try
+        ces_fail(k)
+        return 2x
+    catch
+        w[2] = 1.5
+    end
+    return sum(v)
+end
+ces_overwritten_three(x, k) = (
+    u = [x, x]; v = u; w = u; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; u[1] * v[2] + v[1]
+)
 ces_overwritten(x, k) = (
     w = [x, 2x]; try
         ces_fail(k)
@@ -973,8 +991,8 @@ ces_overwritten_in_loop(x, k) = (
 ces_store!(o, f, y, k) = (o[] = f(y[], k); nothing)
 
 @testset "A constant overwrites an element of an array made here: $f" for (f, kept, overwritten) in (
-        (ces_overwritten_alias, 2.0, 1.0), (ces_overwritten, 2.8, 1.5), (ces_overwritten_by_callee, 2.8, 1.5),
-        (ces_overwritten_in_loop, 4.0, 0.0),
+        (ces_overwritten_alias, 2.0, 1.0), (ces_overwritten_second, 2.0, 1.0), (ces_overwritten_three, 2.4, 2.5),
+        (ces_overwritten, 2.8, 1.5), (ces_overwritten_by_callee, 2.8, 1.5), (ces_overwritten_in_loop, 4.0, 0.0),
     )
     for (k, want) in ((1, kept), (5, overwritten))
         for mode in (ReverseWithPrimal, set_runtime_activity(ReverseWithPrimal))
@@ -990,13 +1008,36 @@ ces_store!(o, f, y, k) = (o[] = f(y[], k); nothing)
     end
 end
 
+# The array comes out of a list that the function is given, and is read from there again afterwards.
+ces_overwritten_in_list(ws, k) = (
+    w = ws[1]; try
+        ces_fail(k)
+    catch
+        w[2] = 1.5
+    end; sum(ws[1])
+)
+
+@testset "A constant overwrites an element of an array in a list" begin
+    for (k, want) in ((1, [1.0, 1.0]), (5, [1.0, 0.0])), mode in CES_REVERSE
+        dws = [zeros(2)]
+        autodiff(mode, ces_overwritten_in_list, Active, Duplicated([[0.7, 0.7]], dws), Const(k))
+        @test dws[1] ≈ want
+    end
+end
+
 # The array is an argument of the inner derivative and is made in the function around it, or comes out of a struct.
 struct CESMade
     w::Vector{Float64}
     s::Float64
 end
 @noinline ces_make(x) = CESMade([3.0, 4.0], x)
-ces_from_struct(x) = (m = ces_make(x); b = m.w; ces_grow!(b); length(b) * m.s^2)
+ces_from_struct(x) = (
+    m = ces_make(x); b = m.w; try
+        ces_throw(b)
+    catch e
+        push!((e::CESError).b, 7.0)
+    end; length(b) * m.s^2
+)
 ces_grown_length(b, x) = (
     try
         ces_throw(b)

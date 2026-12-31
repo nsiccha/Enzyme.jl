@@ -10,7 +10,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations
-  (`saved_try_references`).
+  (`saved_try_references`). It still silently keeps the old derivative if the array is
+  assigned inside the `try`, or if the function also reads it from a `Vector{Any}`, or
+  from a list or an object that it made itself.
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
