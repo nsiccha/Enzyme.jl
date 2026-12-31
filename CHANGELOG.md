@@ -26,6 +26,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `unsafe_copyto!(p, q, 1)` copied a reference to a mutable object into a `Const` array. It now raises an
   `EnzymeRuntimeActivityError`, except on Julia 1.10 if a function that is not inlined does the copy. Check for
   `pointer_to_objects` with `Enzyme.has_dogfood_repair`.
+- Repeated Forward over Reverse calls now release each direction's copy of the
+  buffers that Reverse uses for nested loops with variable trip counts. A lookup
+  such as `findfirst` inside a loop could retain native memory on every call
+  even when the gradient and its directional derivatives were correct.
+  Check with `Enzyme.has_dogfood_repair(:packed_cache_buffer_frees)`.
 - `make_zero(d)` for a `Dict` puts each value at the place of the table where `d` has it. It had inserted the entries again,
   which can give them other places. The derivative of `d[k]` uses the place from `d`, so with `Duplicated(d, make_zero(d))`
   derivatives came to other keys without an error. This happened to about one in eight random dictionaries with 8 entries
