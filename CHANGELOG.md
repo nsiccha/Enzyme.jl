@@ -10,7 +10,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - A derivative through `Base.invokelatest(f, x)` is now always that of the method Julia calls, the newest one. If code that
   started before `f` was redefined took the derivative, as a function that redefines `f` with `eval` does, Enzyme
   differentiated the old method and **returned a wrong value and a wrong derivative without an error**. If `f` itself was new,
-  it stopped with a `MethodError` ("method too new to be called from this world context"). `Base.invoke_in_world(world, f, x)`
+  it stopped with a `MethodError` ("method too new to be called from this world context"). On Julia 1.13 only reverse mode was
+  wrong, and a redefined `f` gave the right value with the derivative of the old method. `Base.invoke_in_world(world, f, x)`
   had the same fault, because Enzyme ignored `world`. It now differentiates the method that `f` has in that world. The reverse
   pass uses the same method as the forward pass, also if `f` is redefined between them. If `world` is from before Enzyme was
   loaded, Enzyme raises an `EnzymeWorldAgeError`, because its own methods do not exist there. Load Enzyme before the code that
