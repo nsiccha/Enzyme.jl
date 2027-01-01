@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward no longer stop on Julia 1.12 where a value is a `Diagonal` or a `Matrix` and the code reads the size
+  of the `Diagonal`, as in `E = c .* Diagonal(u); E[end, end]` in a loop, or `E = Diagonal(u) .+ c` where `E` is used
+  again. They stopped with `EnzymeNoDerivativeError: cannot handle unknown binary operator` and the warning "Cannot deduce
+  type of load". Julia tests for the `Matrix` only, and takes the value for a `Diagonal` if the test fails. Enzyme took the
+  type of such a value from a test that succeeded only. It now also takes it from tests that failed, if they leave one
+  type. Check for `remaining_object_types` with `Enzyme.has_dogfood_repair`.
+- Reverse and Forward no longer stop with `IllegalTypeAnalysisException` where a value is a `Diagonal` or a `Matrix`, say,
+  and the code passes it to a function for a `Matrix` after it has tested that it is one. Enzyme took the layout of the
+  `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
+  `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
+  types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
+  function now gets a value that can only be one of those that pass the test. Check for `tested_merges` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse can now differentiate the weights in a vectorized product when the loop
   carries the address of a constant input as an integer and uses masked loads.
   Enzyme could stop at the pointer increment with `Could not keep minus one`
