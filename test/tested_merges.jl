@@ -229,3 +229,44 @@ end
         LLVM.verify(mod)
     end
 end
+
+# `Float64` is an object of type `DataType`, which Enzyme knows as a `Type{Float64}`. `DataType` is not a subtype of that.
+@testset "an object that is a type" begin
+    LLVM.Context() do _
+        typed = LLVM.supports_typed_pointers(LLVM.context())
+        ir = """
+        @jl_float64_type = external addrspace(10) global {}
+        @jl_true = external addrspace(10) global {}
+        @jl_datatype_type = external addrspace(10) global {}
+        declare TRACKED @julia.typeof(TRACKED)
+        declare void @take(TRACKED)
+        define void @test(TRACKED %unknown, i64 %which) {
+        entry:
+            switch i64 %which, label %a [ i64 1, label %b i64 2, label %d ]
+        a:
+            br label %merge
+        b:
+            br label %merge
+        d:
+            br label %merge
+        merge:
+            %object = phi TRACKED [ @jl_float64_type, %a ], [ @jl_true, %b ], [ %unknown, %d ]
+            %tag = call TRACKED @julia.typeof(TRACKED %object)
+            %is = icmp eq TRACKED %tag, @jl_datatype_type
+            br i1 %is, label %yes, label %no
+        yes:
+            call void @take(TRACKED %object)
+            br label %no
+        no:
+            ret void
+        }
+        """
+        mod = parse(LLVM.Module, replace(ir, "TRACKED" => typed ? "{} addrspace(10)*" : "ptr addrspace(10)"))
+        @test Enzyme.Compiler.narrow_tested_merges!(mod, nothing) == 1
+        LLVM.verify(mod)
+        passed = only(use.user for use in mod.functions["take"].uses).operands[1]
+        inputs = [value for (value, _) in passed.incoming]
+        # `true` is the only one that is not a type.
+        @test inputs == [mod.globals["jl_float64_type"], LLVM.null(passed.value_type), mod.functions["test"].parameters[1]]
+    end
+end

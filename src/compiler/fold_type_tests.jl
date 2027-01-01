@@ -343,6 +343,12 @@ function keeps_layouts_apart(phi::LLVM.PHIInst)::Bool
     return allocated !== nothing && unknown
 end
 
+# Whether an object of which Enzyme knows that it is a `T` can have the concrete type `tested`. An object that is a type
+# itself, such as `Float64`, has the type `DataType`, and Enzyme knows it as a `Type{Float64}`.
+function may_have_type(@nospecialize(T::Type), tested::DataType)::Bool
+    return tested <: T || tested <: Type && typeintersect(T, Type) !== Union{}
+end
+
 # Which objects that a PHI merges can be there where `block` runs, as far as `tests` of the type of the PHI tell. `types`
 # are those of the objects (`possible_types`).
 function possible_inputs(
@@ -352,7 +358,7 @@ function possible_inputs(
     for test in tests
         if runs_after_test(test.compare, test.equal, block, tree)
             for (i, T) in enumerate(types)
-                possible[i] &= test.type <: T
+                possible[i] &= may_have_type(T, test.type)
             end
         elseif runs_after_test(test.compare, !test.equal, block, tree)
             for (i, T) in enumerate(types)
