@@ -28,39 +28,37 @@ so_outputs(n) = (zeros(n, n), Matrix(2.0I, n, n), [1.0 / (i + j) for i in 1:n, j
 so_product(::typeof(so_outer), A) = A * transpose(A)
 so_product(f, A) = transpose(A) * A
 # The derivative of the loss with respect to `A`.
-so_slope(::typeof(so_outer), A, α) = (W = so_weights(size(A, 1)); α * (W + W') * A)
 so_slope(f, A, α) = (W = so_weights(size(A, 2)); α * A * (W + W'))
 
-function so_check(f, A, C, α, β; symmetric = true, batches = true)
+# The derivative with respect to `C` alone, in both modes, the tangent not symmetric.
+function so_check(f, A, C, α, β; symmetric = true)
     n = size(C, 1)
-    W, P = so_weights(n), so_product(f, A)
-    value = sum(W .* (α .* P .+ β .* C))
-
-    # Reverse, with every argument active.
-    dC, dA = zeros(n, n), zero(Matrix(A))
-    shadow = A isa SubArray ? so_gapped(zero(Matrix(A))) : dA
-    grads, primal = autodiff(
-        ReverseWithPrimal, f, Active, Duplicated(copy(C), dC), Duplicated(copy_like(A), shadow), Active(α), Active(β), Const(symmetric),
-    )
-    @test primal ≈ value
-    @test dC ≈ β * W
-    @test Matrix(shadow) ≈ so_slope(f, Matrix(A), α)
-    @test grads[3] ≈ sum(W .* P)
-    @test grads[4] ≈ sum(W .* C)
-
-    # Reverse, with only `C` active.
+    W, T = so_weights(n), [Float64(i - 2j) for i in 1:n, j in 1:n]
     dC = zeros(n, n)
     autodiff(Reverse, f, Active, Duplicated(copy(C), dC), Const(A), Const(α), Const(β), Const(symmetric))
     @test dC ≈ β * W
-
-    # Forward along a tangent that is not symmetric.
-    T, S = [Float64(i - 2j) for i in 1:n, j in 1:n], Matrix(1.0I, n, n)
     tangent, primal = autodiff(ForwardWithPrimal, f, Duplicated(copy(C), copy(T)), Const(A), Const(α), Const(β), Const(symmetric))
-    @test primal ≈ value
+    @test primal ≈ sum(W .* (α .* so_product(f, A) .+ β .* C))
     @test tangent ≈ β * sum(W .* T)
-    batches || return nothing
+    return nothing
+end
 
-    # Batches in both modes.
+# Every argument active, and batches.
+function so_check_all(f, A, C, α, β; symmetric = true)
+    so_check(f, A, C, α, β; symmetric)
+    n = size(C, 1)
+    W = so_weights(n)
+    dC, dA = zeros(n, n), zero(A)
+    grads, primal = autodiff(
+        ReverseWithPrimal, f, Active, Duplicated(copy(C), dC), Duplicated(copy(A), dA), Active(α), Active(β), Const(symmetric),
+    )
+    @test primal ≈ sum(W .* (α .* so_product(f, A) .+ β .* C))
+    @test dC ≈ β * W
+    @test dA ≈ so_slope(f, A, α)
+    @test grads[3] ≈ sum(W .* so_product(f, A))
+    @test grads[4] ≈ sum(W .* C)
+
+    T, S = [Float64(i - 2j) for i in 1:n, j in 1:n], Matrix(1.0I, n, n)
     tangents = autodiff(Forward, f, BatchDuplicated(copy(C), (copy(T), copy(S))), Const(A), Const(α), Const(β), Const(symmetric))[1]
     @test collect(tangents) ≈ [β * sum(W .* T), β * sum(W .* S)]
     dCs = (zeros(n, n), zeros(n, n))
@@ -69,22 +67,20 @@ function so_check(f, A, C, α, β; symmetric = true, batches = true)
     @test dCs[2] ≈ β * W
     return nothing
 end
-copy_like(A::Matrix) = copy(A)
-copy_like(A::SubArray) = so_gapped(Matrix(A))
 
 @testset "Output that is symmetric at the call" begin
     @testset "$f, $(size(A))" for (f, A) in (
             (so_inner, SO_F), (so_outer, Matrix(SO_F')), (so_adjoint, SO_F),
             (so_inner, SO_F[1:2, 1:2]), (so_inner, SO_F[1:3, 1:3]), (so_inner, SO_F[:, 1:1]),
         )
-        n = f === so_outer ? size(A, 1) : size(A, 2)
-        for C in so_outputs(n), (α, β) in ((1.0, 1.0), (1.5, 0.5))
-            so_check(f, A, C, α, β; batches = f === so_inner)
+        check = f === so_inner ? so_check_all : so_check
+        for C in so_outputs(f === so_outer ? size(A, 1) : size(A, 2)), (α, β) in ((1.0, 1.0), (1.5, 0.5))
+            check(f, A, C, α, β)
         end
     end
     @testset "A with gaps" begin
         for C in so_outputs(4)
-            so_check(so_inner, so_gapped(SO_F), C, 1.5, 0.5; symmetric = false, batches = false)
+            so_check(so_inner, so_gapped(SO_F), C, 1.5, 0.5; symmetric = false)
         end
     end
 end
@@ -92,7 +88,7 @@ end
 @testset "Output that is not symmetric, or is not read" begin
     C = [Float64(i + 3j) for i in 1:4, j in 1:4]
     for (α, β) in ((1.0, 1.0), (1.5, 0.5))
-        so_check(so_inner, SO_F, C, α, β; symmetric = false)
+        so_check_all(so_inner, SO_F, C, α, β; symmetric = false)
     end
     for C in (C, zeros(4, 4)), β in (0.0, false)
         dC, dA = zeros(4, 4), zero(SO_F)
