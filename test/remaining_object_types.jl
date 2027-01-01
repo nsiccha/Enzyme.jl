@@ -142,6 +142,49 @@ end
     end
 end
 
+# The same where LLVM has made one `switch` of the tests: `%both` runs for a `Bool` and for an empty tuple.
+@testset "what a switch leaves" begin
+    LLVM.Context() do _
+        typed = LLVM.supports_typed_pointers(LLVM.context())
+        tracked = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+        place = typed ? "i64 addrspace(11)*" : "ptr addrspace(11)"
+        tag(T) = Enzyme.Compiler.type_test_tag(T)
+        load(name) = "%$name.d = addrspacecast $tracked %object to $place\n    %$name = load i64, $place %$name.d"
+        mod = parse(
+            LLVM.Module, """
+            @jl_nothing = external addrspace(10) global {}
+            @jl_true = external addrspace(10) global {}
+            @jl_emptytuple = external addrspace(10) global {}
+            declare $tracked @julia.typeof($tracked)
+            define void @test(i1 %c, i1 %d) {
+            entry:
+                %first = select i1 %c, $tracked @jl_nothing, $tracked @jl_true
+                %object = select i1 %d, $tracked %first, $tracked @jl_emptytuple
+                %tag = call $tracked @julia.typeof($tracked %object)
+                %address = ptrtoint $tracked %tag to i64
+                switch i64 %address, label %default [ i64 $(tag(Float64)), label %one i64 $(tag(Bool)), label %two i64 $(tag(Tuple{})), label %two ]
+            one:
+                $(load("passed"))
+                ret void
+            two:
+                $(load("both"))
+                ret void
+            default:
+                $(load("neither"))
+                ret void
+            }
+            """
+        )
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        append!(enzyme_ctx.literal_objects, sort!([UInt(Enzyme.unsafe_to_pointer(T)) for T in (Float64, Bool, Tuple{})]))
+        insts = Dict(inst.name => inst for bb in mod.functions["test"].blocks for inst in bb.instructions)
+        tested(name) = Enzyme.Compiler.tested_type(insts["object"], insts[name], enzyme_ctx)
+        @test tested("passed") === Float64
+        @test tested("both") === nothing
+        @test tested("neither") === Nothing
+    end
+end
+
 # A loop that goes on with the same object adds no type to it. One that goes on with an object read from it does, as the
 # type of that one would rest on itself.
 @testset "what a failed check leaves in a loop ($next)" for (next, left) in (("%object", Nothing), ("%read", nothing))
