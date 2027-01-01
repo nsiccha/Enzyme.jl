@@ -134,6 +134,26 @@ function from_before(
     return true
 end
 
+# The calls of `fn` that may run while an error is being handled that `fn` caught.
+function calls_in_catches(fn::LLVM.Function)::Set{LLVM.CallInst}
+    calls = Set{LLVM.CallInst}()
+    catches_exceptions(fn) || return calls
+    handlers = LLVM.BasicBlock[]
+    depths = Dict{LLVM.BasicBlock, Int}[]
+    for enter in handler_entries(fn.parent)
+        region = enter.parent.parent == fn ? try_region(enter) : nothing
+        region === nothing && continue
+        push!(handlers, region.handler)
+        push!(depths, handler_depths(region))
+    end
+    @dispose tree = LLVM.DomTree(fn) begin
+        for handler in handlers
+            union!(calls, calls_while_handled(tree, handler, handlers, depths))
+        end
+    end
+    return calls
+end
+
 # Whether `fn` may run while an error is being handled that a function which calls it caught.
 function runs_in_catch(fn::LLVM.Function, seen::Set{LLVM.Function})::Bool
     fn in seen && return false
@@ -142,12 +162,7 @@ function runs_in_catch(fn::LLVM.Function, seen::Set{LLVM.Function})::Bool
     direct_call_sites!(calls, fn, fn.parent)
     for call in calls
         caller = call.parent.parent
-        # The caller may be a differentiated function.
-        may_run_in_rule(caller) || in_catch(caller, call) && return true
-        for error in rule_errors(caller, true)
-            call in error.reads && return true
-        end
-        runs_in_catch(caller, seen) && return true
+        (call in calls_in_catches(caller) || runs_in_catch(caller, seen)) && return true
     end
     return false
 end

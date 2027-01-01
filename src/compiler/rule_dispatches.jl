@@ -376,7 +376,7 @@ function list_reads!(
             T !== nothing && T <: NamedTuple && return false
             is_stack_slot(holder) && break
             val = val.operands[1]
-        elseif isa(val, LLVM.CallInst) && public_runtime_name(called_function_name(val)) == "jl_arrayref"
+        elseif isa(val, LLVM.CallInst) && public_runtime_name(called_function_name(val)) in ELEMENT_CALLS
             val = val.arguments[1]
         elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
             val = val.arguments[2]
