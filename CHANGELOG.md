@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
+  each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
+  as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
+  compares up to 64 constant arrays directly, however many arrays are written. Check for `many_written_ranges` with
+  `Enzyme.has_dogfood_repair`.
 - `mul!(C, A, B, α, β)` with a `Tridiagonal` matrix `A` of up to 3×3 and a matrix `B` no longer stops on Julia 1.12 if `α`
   or `β` has a derivative and `A` and `B` have none. It stopped with `EnzymeRuntimeActivityError` ("Mismatched activity
   for: ... select ..."). LinearAlgebra computes each entry there with `sum` over a generator, which returns its number in
