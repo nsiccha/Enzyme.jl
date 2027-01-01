@@ -1,3 +1,0 @@
-summary = "On Julia 1.10, Reverse differentiates a direct call of the C function fmod or remainder, which the C library on Linux also exports as __fmod_finite and __remainder_finite"
-libenzyme_build = "@NATIVE@"
-tests = ["test/remainder_quotient.jl"]

@@ -1,3 +1,3 @@
 summary = "Forward raises EnzymeNoDerivativeError at a compiler intrinsic without a derivative instead of crashing Julia while it writes the code for that error"
-libenzyme_build = "@NATIVE@"
+libenzyme_build = "7ee21aad3afb3409325b1f8ce63ca7109e89707d"
 tests = ["test/forward_missing_derivative.jl"]

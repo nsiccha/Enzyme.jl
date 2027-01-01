@@ -9,11 +9,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 - Forward and Reverse differentiate `@fastmath rem(x, y)`. Reverse had no derivative for it, and Forward could crash Julia 1.10.
   Its derivatives are those of `rem(x, y)`. Check for `fast_remainder` with `Enzyme.has_dogfood_repair`.
-- On Julia 1.10, Reverse differentiates a direct call of the C function `fmod` or `remainder`, as in
-  `ccall(:fmod, Float64, (Float64, Float64), x, y)`. It stopped with "No reverse pass found for `__fmod_finite`", a second name
-  that the C library on Linux has for the same function. Check for `libm_finite_aliases` with `Enzyme.has_dogfood_repair`.
-- If Forward reaches a compiler function for which Enzyme has no derivative, such as counting the leading zeros of the bits of
-  a number, it raises `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
+- On Julia 1.10, Forward and Reverse differentiate a direct call of a C math function that names no library, such as
+  `ccall(:fmod, Float64, (Float64, Float64), x, y)` or `ccall(:log, Float64, (Float64,), x)`. Most such calls stopped with an
+  `EnzymeNoDerivativeError` like "No reverse pass found for `__fmod_finite`" or "`logf64`": Julia 1.10 calls an address, and the
+  C library on Linux has several names, or none, for the function there. Check for `c_math_names` with
+  `Enzyme.has_dogfood_repair`.
+- If Forward reaches a compiler function for which Enzyme has no derivative, such as LLVM's `fshl` or `canonicalize`, it raises
+  `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
   Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this

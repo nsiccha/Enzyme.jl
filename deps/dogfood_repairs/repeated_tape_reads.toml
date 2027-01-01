@@ -1,2 +1,3 @@
 summary = "Forward over Reverse differentiates arithmetic with an integer that only one branch of the reverse pass reads from the tape, such as the length of a vector in insert!(v, length(v), a), instead of raising EnzymeNoDerivativeError"
+libenzyme_build = "7ee21aad3afb3409325b1f8ce63ca7109e89707d"
 tests = ["test/array_shifts.jl"]
