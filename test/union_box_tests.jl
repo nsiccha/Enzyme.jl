@@ -1,4 +1,5 @@
 using Enzyme, LinearAlgebra, Test
+using Enzyme.Compiler: LLVM
 
 # A function that returns a union of a number and types without data, such as the `_foldl_impl`
 # behind `sum` over a generator, returns the number in a slot of its caller and no box. The caller
@@ -102,4 +103,52 @@ end
     @test ub_through_box(r, 2.0) == 6.0
     @test autodiff(Forward, ub_through_box, Const(r), Duplicated(2.0, 1.0))[1] ≈ 3.0
     @test ub_through_box(Ref{Any}([1.0]), 2.0) == 0.0
+end
+
+ub_pointer(ctx, T) = LLVM.supports_typed_pointers(ctx) ? "$T*" : "ptr"
+
+# The caller of a function that returns a number in a slot with index 2, or as `last` says.
+function ub_selects_left(last)
+    return LLVM.Context() do ctx
+        box, words, double = (ub_pointer(ctx, T) for T in ("i8", "i64", "double"))
+        slot = "$words \"enzymejl_sret_union_bytes\"=\"8\""
+        mod = parse(
+            LLVM.Module, """
+            @object = external global i8
+            define internal { $box, i8 } @returned($slot %slot, double %x) {
+            entry:
+                %positive = fcmp ogt double %x, 0.0
+                br i1 %positive, label %number, label %other
+            number:
+                %payload = bitcast $words %slot to $double
+                store double %x, $double %payload
+                ret { $box, i8 } { $box null, i8 2 }
+            other:
+                ret { $box, i8 } { $box $(last[1]), i8 $(last[2]) }
+            }
+            define double @test(double %x) {
+            entry:
+                %slot = alloca i64
+                %union = call { $box, i8 } @returned($slot %slot, double %x)
+                %box = extractvalue { $box, i8 } %union, 0
+                %tag = extractvalue { $box, i8 } %union, 1
+                %boxed = icmp slt i8 %tag, 0
+                %own = bitcast $words %slot to $box
+                %either = select i1 %boxed, $box %box, $box %own
+                %at = bitcast $box %either to $double
+                %number = load double, $double %at
+                ret double %number
+            }
+            """
+        )
+        Enzyme.Compiler.split_union_payload_slots!(mod, Enzyme.Compiler.EnzymeContext(Base.get_world_counter()))
+        LLVM.verify(mod)
+        return count(inst -> inst isa LLVM.SelectInst, inst for bb in mod.functions["test"].blocks for inst in bb.instructions)
+    end
+end
+
+@testset "The test for a box goes only if no return has one" begin
+    @test ub_selects_left(("null", "1")) == 0
+    @test ub_selects_left(("@object", "-126")) == 1
+    @test ub_selects_left(("null", "undef")) == 1
 end

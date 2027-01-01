@@ -147,6 +147,9 @@ function finite_select_values(@nospecialize(root::LLVM.Value))
             else
                 return nothing
             end
+        elseif value isa LLVM.ConstantStruct && !isempty(path)
+            # `ret { ptr, i8 } { ptr null, i8 2 }`: Julia returns a union's number in its slot.
+            push!(todo, (value.operands[Int(path[1]) + 1], drop_select_prefix(path, 1)))
         elseif value isa LLVM.CallInst && value.called_operand isa LLVM.Function
             fn = value.called_operand
             fn.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage) || return nothing
