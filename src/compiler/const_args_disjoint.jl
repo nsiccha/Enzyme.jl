@@ -500,9 +500,9 @@ function plain_annotation_leaves(values, types)
     return consts, others
 end
 
-# More comparisons than this generate too much code; such calls take the walk.
+# More comparisons than this are left to the walk.
 const PLAIN_DISJOINT_MAX_PAIRS = 4096
-# Up to this many comparisons, the comparison is inlined into its caller.
+# Up to this many comparisons, each has code of its own, inlined into the caller. More take a loop.
 const PLAIN_DISJOINT_INLINE_PAIRS = 256
 # Up to this many comparisons, they take less time than finding the recorded answer in
 # `DISJOINT_CHECKS`, and run before it (see `disjoint_derivative_applies`).
@@ -547,15 +547,55 @@ end
 @inline ranges_overlap(a::Tuple{UInt, UInt}, b::Tuple{UInt, UInt}) =
     a[1] < a[2] && b[1] < b[2] && a[1] < b[2] && b[1] < a[2]
 
+# The ranges of the arguments that are not `Const`, and the smallest range that holds all of them.
+# A `Const` range outside that one needs no comparison with each of the others.
+struct OtherRanges{N}
+    span::Tuple{UInt, UInt}
+    ranges::NTuple{N, Tuple{UInt, UInt}}
+end
+@inline function OtherRanges(ranges::Vararg{Tuple{UInt, UInt}, N}) where {N}
+    start, stop = typemax(UInt), UInt(0)
+    for range in ranges
+        # An empty range overlaps nothing, wherever it is.
+        holds = range[1] < range[2]
+        start = ifelse(holds, min(start, range[1]), start)
+        stop = ifelse(holds, max(stop, range[2]), stop)
+    end
+    return OtherRanges{N}((start, stop), ranges)
+end
+
+@inline function overlaps_any(range::Tuple{UInt, UInt}, others::OtherRanges{N}) where {N}
+    ranges_overlap(range, others.span) || return false
+    if N < 16
+        for other in others.ranges
+            ranges_overlap(range, other) && return true
+        end
+        return false
+    end
+    # Without a branch for each of them, LLVM compares several at once. For fewer, its code is slower
+    # than the loop above.
+    found = false
+    for other in others.ranges
+        found |= (other[1] < other[2]) & (range[1] < other[2]) & (other[1] < range[2])
+    end
+    return found
+end
+
 function compare_plain_ranges(consts, others, mask = nothing)
     body = Expr(:block)
-    # Inlined into `autodiff` unless the comparisons are many (see `const_args_disjoint`).
-    length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS && push!(body.args, Expr(:meta, :inline))
+    # Each pair has code of its own, inlined into `autodiff`, unless the pairs are many (see
+    # `const_args_disjoint`). Then a loop compares them, and the code grows with the ranges only.
+    paired = length(consts) * length(others) <= PLAIN_DISJOINT_INLINE_PAIRS
     names = Symbol[]
-    for leaf in others
-        name = gensym(:other)
-        push!(names, name)
-        push!(body.args, :($name = $leaf))
+    if paired
+        push!(body.args, Expr(:meta, :inline))
+        for leaf in others
+            name = gensym(:other)
+            push!(names, name)
+            push!(body.args, :($name = $leaf))
+        end
+    else
+        push!(body.args, :(others = OtherRanges($(others...))))
     end
     group = body
     for (j, leaf) in enumerate(consts)
@@ -577,6 +617,7 @@ function compare_plain_ranges(consts, others, mask = nothing)
         for other in names
             push!(checks.args, :(ranges_overlap($name, $other) && return false))
         end
+        paired || push!(checks.args, :(overlaps_any($name, others) && return false))
     end
     push!(body.args, :(return true))
     return body
@@ -1105,10 +1146,10 @@ function inline_read_layout(types::Core.SimpleVector, all_fields, holders)
         # The preliminary check duplicates comparisons in the overlap case.
         length(consts) * length(others) <= 8 || return nothing
     else
-        room = min(INLINE_READ_MAX_RANGES, PLAIN_DISJOINT_INLINE_PAIRS ÷ max(length(others), 1))
-        if length(consts) > room
+        # The others are at most `INLINE_READ_MAX_FIELDS`, so a call compares at most 64 times 64 pairs.
+        if length(consts) > INLINE_READ_MAX_RANGES
             holders == LIST_NO_HOLDERS || return nothing
-            resize!(consts, room)
+            resize!(consts, INLINE_READ_MAX_RANGES)
         end
     end
     return (; consts, others, spans)
@@ -1347,7 +1388,7 @@ end
 # array and an object of its own take a visit each. Returns how many of `left` visits remain, or
 # -1 if there is an overlap or `left` do not suffice. It keeps no record of what it visited, so
 # it needs none of the walk's state, and a cycle uses up the visits.
-@generated function follow_apart(x::T, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int)::Int where {T}
+@generated function follow_apart(x::T, others::OtherRanges, left::Int)::Int where {T}
     T <: NoStorage && return :(left)
     body = Expr(:block)
     takes_visit(T) && push!(body.args, :((left -= 1) < 0 && return -1))
@@ -1363,7 +1404,7 @@ end
 
 @generated element_visits(::Type{T}) where {T} = something(known_visits(T), typemax(Int))
 
-function follow_apart(a::ElementMemory{T}, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int, n::Int = length(a))::Int where {T}
+function follow_apart(a::ElementMemory{T}, others::OtherRanges, left::Int, n::Int = length(a))::Int where {T}
     (left -= 1) < 0 && return -1
     overlaps_any(plain_range(a), others) && return -1
     visits = element_visits(T)
@@ -1379,15 +1420,8 @@ function follow_apart(a::ElementMemory{T}, others::Tuple{Vararg{Tuple{UInt, UInt
 end
 @static if VERSION >= v"1.11"
     # The walk also takes the whole memory of the array.
-    follow_apart(a::Array, others::Tuple{Vararg{Tuple{UInt, UInt}}}, left::Int)::Int =
+    follow_apart(a::Array, others::OtherRanges, left::Int)::Int =
         follow_apart(a.ref.mem, others, left, length(a))
-end
-
-@inline function overlaps_any(range::Tuple{UInt, UInt}, others::Tuple{Vararg{Tuple{UInt, UInt}}})
-    for other in others
-        ranges_overlap(range, other) && return true
-    end
-    return false
 end
 
 # Whether all memory behind the `Const` objects that `mask` selects is known to be apart from what
@@ -1399,7 +1433,7 @@ end
     isempty(layout.others) && return true
     body = quote
         $(Expr(:meta, :noinline))
-        others = ($((leaf.range for leaf in layout.others)...),)
+        others = OtherRanges($((leaf.range for leaf in layout.others)...))
         left = DISJOINT_CHECK_SHORT_WALK
     end
     for (j, leaf) in enumerate(layout.consts)
