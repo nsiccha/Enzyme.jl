@@ -38,8 +38,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
   `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
   types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
-  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
-  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
+  function now gets a value that can only be one of those that pass the test. Check for `tested_merges` with
+  `Enzyme.has_dogfood_repair`.
+- The same programs no longer stop with `IllegalTypeAnalysisException` on Julia 1.10, where LLVM can make one `switch` of the
+  tests for a `Matrix` and for a `Diagonal`, say. Enzyme read single comparisons only. It now also reads what each case of such
+  a `switch` tells about the value, and removes the cases that are never taken. Check for `type_test_switches` with
+  `Enzyme.has_dogfood_repair`.
 - `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
   share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
