@@ -14,6 +14,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `EnzymeNoDerivativeError` like "No reverse pass found for `__fmod_finite`" or "`logf64`": Julia 1.10 calls an address, and the
   C library on Linux has several names, or none, for the function there. Check for `c_math_names` with
   `Enzyme.has_dogfood_repair`.
+- Reverse differentiates a function that compares an array address with an integer from memory, as in
+  `haskey(ids, UInt(pointer(x)))` on Julia 1.12 and 1.13 or the bounds check `(uintptr_t)p < bounds->begin` in C and C++. It
+  stopped with an `IllegalTypeAnalysisException`. On Julia 1.12 and 1.13, reading the stored value with that key, as in
+  `ids[key]` or `get(ids, key, 0)`, still does. Check for `compared_integer_addresses` with `Enzyme.has_dogfood_repair`. It needs
+  the libEnzyme build that this version declares.
 - If Forward reaches a compiler function for which Enzyme has no derivative, such as LLVM's `fshl` or `canonicalize`, it raises
   `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
   Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
