@@ -139,3 +139,36 @@ end
         end
     end
 end
+
+# LLVM takes the type of an object from where it is made, so that the test compares two types. `%object` is a tag that the
+# code does not know, and `@jl_any_type` is not the type of any object.
+@testset "comparison of two known types: $left $predicate $right" for (left, right, same) in (
+            ("@jl_float64_type", "@jl_float64_type", true), ("@jl_float64_type", "@jl_bool_type", false),
+            ("@jl_float64_type", "%object", nothing), ("%object", "@jl_bool_type", nothing),
+            ("@jl_float64_type", "@unknown", nothing), ("@jl_float64_type", "@jl_any_type", nothing),
+        ), predicate in ("eq", "ne")
+    LLVM.Context() do _
+        typed = LLVM.supports_typed_pointers(LLVM.context())
+        tracked, derived, plain = typed ? ("{} addrspace(10)*", "{} addrspace(11)*", "{}*") :
+            ("ptr addrspace(10)", "ptr addrspace(11)", "ptr")
+        names = unique(filter(startswith("@"), [left, right]))
+        mod = parse(
+            LLVM.Module, """
+            $(join(("$name = external addrspace(10) global {}" for name in names), "\n"))
+            declare $plain @julia.pointer_from_objref($derived)
+            define i1 @test($tracked %object) {
+            entry:
+                %a = addrspacecast $tracked $left to $derived
+                %b = addrspacecast $tracked $right to $derived
+                %left = call $plain @julia.pointer_from_objref($derived %a)
+                %right = call $plain @julia.pointer_from_objref($derived %b)
+                %test = icmp $predicate $plain %left, %right
+                ret i1 %test
+            }
+            """
+        )
+        @test Enzyme.Compiler.fold_type_tests!(mod, nothing) == (same === nothing ? 0 : 1)
+        @test folded_type_test_result(mod) === (same === nothing ? nothing : same == (predicate == "eq"))
+        LLVM.verify(mod)
+    end
+end

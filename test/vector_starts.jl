@@ -281,13 +281,81 @@ vs_cubes_built(x) = (
         s += vs_total(v)
     end; s
 )
-vs_gradient!(d, x, f) = (autodiff(Reverse, f, Active, Duplicated(x, d)); nothing)
+vs_gradient!(d, x, f, mode = Reverse) = (autodiff(mode, f, Active, Duplicated(x, d)); nothing)
+vs_until_all(v) = vs_until(v, 1000.0)
 @testset "Forward over Reverse of $f" for (f, times) in ((vs_cubes_drain, 1:4), (vs_cubes_built, 4:-1:1))
     x, t = [1.0, 2.0, 0.5, 1.5], [1.0, -2.0, 0.5, 3.0]
     d, dd = zeros(4), zeros(4)
     autodiff(Forward, vs_gradient!, Const, Duplicated(d, dd), Duplicated(x, t), Const(f))
     @test d ≈ 3 .* times .* x .^ 2
     @test dd ≈ 6 .* times .* x .* t
+end
+
+# The vector, its tangent, the gradient and the tangent of the gradient can all start at different places. The outer derivative
+# used the vector's distance for the tangent, too, without an error. It could also stop with an `IllegalTypeAnalysisException`,
+# even at equal starts.
+@testset "Forward over Reverse of $f for $T, starts $starts, $(outer == Forward ? "static" : "runtime activity")" for
+    T in (VSPoint, VSMixed), f in (vs_total, vs_nested, vs_until_all),
+        starts in ((0, 0, 0, 0), (3, 0, 0, 0), (0, 3, 0, 0), (0, 0, 3, 0), (0, 0, 0, 3), (2, 1, 3, 5)),
+        (outer, inner) in ((Forward, Reverse), (set_runtime_activity(Forward), set_runtime_activity(Reverse)))
+
+    v = vs_vector(T, 5, starts[1], i -> 1.0 * i, i -> 10.0 * i)
+    t = vs_vector(T, 5, starts[2], i -> 0.5 * i, i -> 3.0 - i)
+    d, dd = vs_zeros(T, starts[3]), vs_zeros(T, starts[4])
+    autodiff(outer, vs_gradient!, Const, Duplicated(d, dd), Duplicated(v, t), Const(f), Const(inner))
+    # `vs_nested` is linear, and the others are the sum of the products of the two numbers.
+    @test vs_slopes(d) == (f === vs_nested ? (2.0 .* (1:5), 2.0 .* (1:5)) : (10.0 .* (1:5), 1.0 .* (1:5)))
+    @test vs_slopes(dd) == (f === vs_nested ? (zeros(5), zeros(5)) : (3.0 .- (1:5), 0.5 .* (1:5)))
+end
+
+# The same with Forward as the inner mode. The vector, the two directions and the gradient have a start each.
+vs_direction(mode, f, v, t) = only(autodiff(mode, f, Duplicated(v, t)))
+@testset "Forward and Reverse over Forward of $f for $T, starts $starts, $(inner == Forward ? "static" : "runtime activity")" for
+    T in (VSPoint, VSMixed), f in (vs_total, vs_until_all),
+        starts in ((0, 0, 0), (3, 0, 0), (0, 3, 0), (0, 0, 3), (2, 1, 5)),
+        (inner, reverse) in ((Forward, Reverse), (set_runtime_activity(Forward), set_runtime_activity(Reverse)))
+
+    v = vs_vector(T, 5, starts[1], i -> 1.0 * i, i -> 10.0 * i)
+    t = vs_vector(T, 5, starts[2], i -> 0.5 * i, i -> 3.0 - i)
+    u = vs_vector(T, 5, starts[3], i -> 1.0, i -> 2.0 * i)
+    @test only(autodiff(inner, vs_direction, Const(inner), Const(f), Duplicated(v, u), Const(t))) ≈
+        sum(0.5 * i * 2.0 * i + (3.0 - i) for i in 1:5)
+    d = vs_zeros(T, starts[3])
+    autodiff(reverse, vs_direction, Active, Const(inner), Const(f), Duplicated(v, d), Const(t))
+    @test vs_slopes(d) == (3.0 .- (1:5), 0.5 .* (1:5))
+end
+
+# The same if the loop reads the vector's own numbers through an index, and the vector is a field of a struct.
+struct VSOverlay <: AbstractVector{Float64}
+    base::Vector{Float64}
+    active::Vector{Float64}
+    slots::Vector{Int32}
+end
+Base.size(u::VSOverlay) = size(u.base)
+Base.@propagate_inbounds Base.getindex(u::VSOverlay, i::Int) = (k = u.slots[i]; k == 0 ? u.base[i] : u.active[k])
+@noinline vs_overlay_sum(u, rows) = sum(exp(u[j] * u[3]) for j in rows)
+vs_overlay(x, base, slots, rows) = vs_overlay_sum(VSOverlay(base, x, slots), rows)
+vs_overlay_gradient!(d, x, base, slots, rows, mode) =
+    (autodiff(mode, vs_overlay, Active, Duplicated(x, d), Const(base), Const(slots), Const(rows)); nothing)
+# `x` behind `front` removed elements
+vs_behind(x, front) = (v = vcat(fill(NaN, front), x); foreach(_ -> popfirst!(v), 1:front); v)
+@testset "Forward over Reverse of an overlay, starts $starts, $(outer == Forward ? "static" : "runtime activity")" for
+    starts in ((0, 0), (2, 0), (0, 2), (2, 1)),
+        (outer, inner) in ((Forward, Reverse), (set_runtime_activity(Forward), set_runtime_activity(Reverse)))
+
+    base, slots, rows = collect(range(-0.5, 0.5; length = 12)), Int32[1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1, 2, 5, 9]
+    x, t = [0.3, -0.2, 0.4], [1.0, -0.5, 2.0]
+    d, dd = zeros(3), zeros(3)
+    autodiff(
+        outer, vs_overlay_gradient!, Const, Duplicated(d, dd), Duplicated(vs_behind(x, starts[1]), vs_behind(t, starts[2])),
+        Const(base), Const(slots), Const(rows), Const(inner),
+    )
+    # s = exp(x1 * x3) + exp(x2 * x3) + exp(b5 * x3) + exp(b9 * x3)
+    e, c = [exp(a * x[3]) for a in (x[1], x[2], base[5], base[9])], [x[1], x[2], base[5], base[9]]
+    @test d ≈ [x[3] * e[1], x[3] * e[2], sum(c .* e)]
+    dc = [t[1], t[2], 0.0, 0.0]
+    de = e .* (dc .* x[3] .+ c .* t[3])
+    @test dd ≈ [t[3] * e[1] + x[3] * de[1], t[3] * e[2] + x[3] * de[2], sum(dc .* e .+ c .* de)]
 end
 
 # After the loop, a vector gets longer and has a new `Memory`, or an element moves in front of others. The reverse pass has to
