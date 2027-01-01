@@ -789,15 +789,22 @@ end
 
 # Whether Julia has inferred that `mi` changes nothing that existed before the call.
 function is_effect_free_method(mi::Core.MethodInstance)::Bool
-    isdefined(mi, :cache) || return false
-    world = enzyme_world()
+    ci = inferred_code_instance(mi, enzyme_world())
+    return ci !== nothing && Core.Compiler.is_effect_free(Core.Compiler.decode_effects(ci.ipo_purity_bits))
+end
+
+# What Julia inferred for `mi` in `world`, if it did. It also stores entries without effects, for
+# code that it did not infer, among others. Their bits are zero, which would decode as the effects
+# of a method that changes nothing. A method without any effect has other bits.
+function inferred_code_instance(mi::Core.MethodInstance, world::UInt)::Union{Nothing, Core.CodeInstance}
+    isdefined(mi, :cache) || return nothing
     ci = mi.cache
     while true
-        if (!hasfield(Core.CodeInstance, :owner) || ci.owner === nothing) &&
+        if (!hasfield(Core.CodeInstance, :owner) || ci.owner === nothing) && ci.ipo_purity_bits != 0 &&
                 ci.min_world <= world <= code_instance_max_world(ci)
-            return Core.Compiler.is_effect_free(Core.Compiler.decode_effects(ci.ipo_purity_bits))
+            return ci
         end
-        isdefined(ci, :next) || return false
+        isdefined(ci, :next) || return nothing
         ci = ci.next
     end
     return
