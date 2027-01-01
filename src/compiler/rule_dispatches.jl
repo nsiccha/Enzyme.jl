@@ -326,6 +326,10 @@ function rule_body(fn::LLVM.Function)::LLVM.Function
     return haskey(functions, fn.name) ? functions[fn.name] : fn
 end
 
+# The function whose body a walk with `summaries` reads for what `fn` does.
+walked_body(fn::LLVM.Function, summaries::StorageSummaries)::LLVM.Function =
+    summaries.pass == SECOND_PASS && has_own_shadows(fn) ? rule_body(fn) : fn
+
 function forget_rule_bodies!(enzyme_ctx::EnzymeContext)::Nothing
     bodies = enzyme_ctx.rule_bodies
     bodies === nothing && return nothing
@@ -352,10 +356,15 @@ function rule_call_function!(
     enzyme_ctx = enzyme_context()
     pending = enzyme_ctx.modules_to_link
     nlinked = length(pending)
+    nested_cache = copy(enzyme_ctx.nested_cache)
+    imported_thunks = copy(enzyme_ctx.imported_thunks)
     name = try
         nested_codegen!(mode, mod, T.instance, Tuple{ntuple(Returns(Any), n)...}).name
     catch err
         err isa InvalidIRError || rethrow()
+        # What was made for it is not linked.
+        enzyme_ctx.nested_cache = nested_cache
+        enzyme_ctx.imported_thunks = imported_thunks
         nothing
     end
     # The module of that function is the last one, after those that its own code needs.

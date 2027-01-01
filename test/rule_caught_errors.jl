@@ -255,10 +255,9 @@ end
             rce_nested, rce_made_by_helper, rce_helper_reads, rce_returned_untyped, rce_passed_untyped,
         )
         result, _ = rce_run(how, f)
-        # The right gradient, or an error that says what to change.
-        @test result === RCEStorageError || result == [1.5, 5.5, 0.0]
-        # Without a place for a shadow, only the error is right.
-        how === rce_direct && @test result === RCEStorageError
+        # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
+        # only an error is right, which says what to change.
+        @test result == (how in (rce_direct, rce_beside) ? RCEStorageError : [1.5, 5.5, 0.0])
     end
     @testset "$f" for f in (
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,

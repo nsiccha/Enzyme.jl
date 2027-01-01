@@ -31,19 +31,23 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
   `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through an
-  error that it caught, such as the array in a `BoundsError`. The rule gets that array as `Duplicated` if it came in a mutable
-  object, and in some cases if it came in a tuple. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a
-  function that writes into the array directly. A rule still gets `Const` if its function only checks bounds, or only reads,
-  prints or logs the error that it caught. If the function hands the error to other code that Enzyme cannot see through, the
-  rule may get `Duplicated` although nothing is written. Check for `rule_caught_errors`
-  with `Enzyme.has_dogfood_repair`.
+  error that it caught, such as the array in a `BoundsError`. The gradient is right if the rule gets that array as
+  `Duplicated`, because it came in a tuple or an object with differentiated data, and the program later reads the array from
+  there, too. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a function that writes into the array
+  directly. A rule still gets `Const` if its function only checks bounds, or only reads, prints or logs the error that it
+  caught. If the function hands the error to other code that Enzyme cannot see through, the rule may get `Duplicated` although
+  nothing is written. Check for `rule_caught_errors` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through a call
   that Julia only resolves at run time, such as `fill!(ref[], a)` with a `Ref{Any}`. Enzyme now looks up the method when it
-  compiles the derivative, and raises `EnzymeRuntimeActivityError` if that method writes such a number, as it does for a function
-  that writes into the array directly. A rule whose function only reads, copies, prints or logs the array behind such a call works
-  as before. The program itself still resolves the call when it runs. A write can still be lost without an error if Enzyme cannot
-  know the method when it compiles, as for a callback that the function takes from a `Vector{Any}`, and for a call through
-  `Base.invoke_in_world`. Check for `rule_runtime_writes` with `Enzyme.has_dogfood_repair`.
+  compiles the derivative, and raises `EnzymeRuntimeActivityError` if that method writes such a number, as it does for a
+  function that writes into the array directly. A rule whose function only reads, copies, prints or logs the array behind such
+  a call works as before. If the rule gets the array as `Duplicated`, because it came in a tuple or a `Ref` with differentiated
+  data, the gradient is still right if the program later reads the array from there, too. Enzyme raises the error if the
+  program reads it from somewhere else, or makes such a tuple in each round of a loop. This also refuses a few programs that
+  were right before: those that fill the array again before they read it from another tuple. The program itself still resolves
+  the call when it runs. A write can still be lost without an error if Enzyme cannot know the method when it compiles, as for a
+  callback that the function takes from a `Vector{Any}`, and for a call through `Base.invoke_in_world`. Check for
+  `rule_runtime_writes` with `Enzyme.has_dogfood_repair`.
 - Reverse raises `EnzymeRuntimeActivityError` where a function stores a number in `Const` data that it computed before a `try`
   and uses after it, or in its `catch`, and then reads the data. Julia keeps such a number in a stack slot as an integer, and
   its derivative was lost without an error. Julia 1.12 does so with complex numbers and tuples, too. A constant that is stored

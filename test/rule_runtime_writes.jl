@@ -104,6 +104,54 @@ rrw_read_directly(f, q, d) = (r = f(d, q[2]); r + q[1] * sum(d))
 @noinline rrw_in_tuple(f, t, a) = f(t[1], a)
 rrw_beside(f, q, d) = (r = rrw_in_tuple(f, (d, q), q[2]); r + rrw_total(d, q[1]))
 
+# In a tuple or object with `q`, the array gets a shadow, and a rule gets it with that shadow. If the rule and the later
+# read both take the array from the same one, no derivative is lost.
+@noinline rrw_wraps(f, t) = rrw_after_tuple(f, (t[1], t[2]))
+rrw_wrapped(f, q, d) = rrw_wraps(f, (d, q))
+@noinline rrw_put_from(f, t) = f(t[1], t[2][2])
+@noinline rrw_total_of(t) = rrw_total(t[1], t[2][1])
+@noinline rrw_calls(f, t) = (r = rrw_put_from(f, t); r + rrw_total_of(t))
+rrw_calls_inside(f, q, d) = rrw_calls(f, (d, q))
+@noinline rrw_from_ref(f, h) = (r = f(h[][1], h[][2][2]); r + rrw_total(h[][1], h[][2][1]))
+rrw_ref_to_tuple(f, q, d) = rrw_from_ref(f, Ref((d, q)))
+# Here the later read takes the array from somewhere else.
+rrw_two_calls(f, q, d) = (t = (d, q); r = rrw_put_from(f, t); r + rrw_total_of(t))
+rrw_two_tuples(f, q, d) = (r = rrw_put_from(f, (d, q)); r + rrw_total_of((d, q)))
+@noinline rrw_from_two(f, t, u) = (r = f(t[1], t[2][2]); r + rrw_total(u[2], u[1][1]))
+rrw_two_in_one(f, q, d) = rrw_from_two(f, (d, q), (q, d))
+@noinline rrw_helper(f, d, a) = f(d, a)
+rrw_through_helper(f, q, d) = (r = rrw_helper(f, d, q[2]); r + rrw_total(d, q[1]))
+rrw_tuple_then_sum(f, q, d) = (r = rrw_put_from(f, (d, q)); r + q[1] * sum(d))
+# The array comes to the program in a constant tuple or object.
+struct RRWFixed
+    x::Vector{Float64}
+    n::Int
+end
+mutable struct RRWChanging
+    x::Vector{Float64}
+    n::Int
+end
+rrw_from_constant_tuple(f, q, d) = (r = f(d[1], q[2]); r + rrw_total(d[1], q[1]))
+rrw_from_constant_object(f, q, d) = (r = f(d.x, q[2]); r + rrw_total(d.x, q[1]))
+
+# In each round of a loop, the array gets another shadow in the same tuple. The second program reads in one round what
+# the round before it wrote.
+function rrw_rounds(f, q, d)
+    s = 0.0
+    for _ in 1:2
+        s += rrw_after_tuple(f, (d, q))
+    end
+    return s
+end
+@noinline rrw_before_tuple(f, t) = (r = rrw_total(t[1], t[2][1]); r + f(t[1], t[2][2]))
+function rrw_later_rounds(f, q, d)
+    s = 0.0
+    for _ in 1:length(d)
+        s += rrw_before_tuple(f, (d, q))
+    end
+    return s
+end
+
 # The gradient, or the type of the error, and what the rules got.
 function rrw_run(how, f, d = [10.0, 20.0, 30.0])
     empty!(RRW_SEEN)
@@ -124,13 +172,12 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
             rrw_hidden, rrw_ref, rrw_elements, rrw_broadcast, rrw_unspecialized, rrw_invoke, rrw_latest, rrw_field, rrw_twice,
             rrw_together, rrw_callable, rrw_keywords, rrw_handed, rrw_scaled, rrw_splat,
         )
-        result, _ = rrw_run(how, f)
-        # The right gradient, or an error that says what to change.
-        @test result === RRWStorageError || result == [1.5, 5.5, 0.0]
-        # Without a place for a shadow, only the error is right.
-        how === rrw_tuple || @test result === RRWStorageError
+        # In the tuple, the array has a shadow. Without one, only the error is right. `rrw_any!` is compiled for any
+        # type, and the walk of that method finds the write without a lookup.
+        expected = how === rrw_tuple && f !== rrw_unspecialized ? [1.5, 5.5, 0.0] : RRWStorageError
+        @test rrw_run(how, f)[1] == expected
         # The same values as before are a write, too.
-        @test rrw_run(how, f, fill(0.5, 3))[1] in (RRWStorageError, [1.5, 5.5, 0.0])
+        @test rrw_run(how, f, fill(0.5, 3))[1] == expected
     end
     @testset "$f" for f in (
             rrw_sums, rrw_compares, rrw_warns, rrw_warns_hidden, rrw_shows, rrw_copies, rrw_same_values, rrw_callback,
@@ -142,6 +189,42 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
         # Such a write is not seen.
         @test rrw_run(how, rrw_unknown)[1] === RRWStorageError broken = true
     end
+end
+
+@testset "The rule and the later read share a shadow ($how)" for how in (rrw_wrapped, rrw_calls_inside, rrw_ref_to_tuple)
+    for f in (rrw_hidden, rrw_elements, rrw_together)
+        @test rrw_run(how, f)[1] == [1.5, 5.5, 0.0]
+    end
+    @test rrw_run(how, rrw_sums)[1] == [60.0, 1.0, 0.0]
+end
+@testset "The later read takes the array from somewhere else ($how)" for how in (
+        rrw_two_calls, rrw_two_tuples, rrw_two_in_one, rrw_through_helper, rrw_tuple_then_sum,
+    )
+    for f in (rrw_hidden, rrw_elements, rrw_together)
+        @test rrw_run(how, f)[1] === RRWStorageError
+    end
+    @test rrw_run(how, rrw_sums)[1] == [60.0, 1.0, 0.0]
+end
+@testset "The array in a constant $(nameof(typeof(make([0.0]))))" for (how, make) in (
+        (rrw_from_constant_tuple, d -> (d, 1)), (rrw_from_constant_object, d -> RRWFixed(d, 1)),
+        (rrw_from_constant_object, d -> RRWChanging(d, 1)),
+    )
+    for f in (rrw_hidden, rrw_elements)
+        @test rrw_run(how, f, make([10.0, 20.0, 30.0]))[1] === RRWStorageError
+    end
+    # A function of a rule that puts the array and the number into one tuple, and writes through that, is not seen here,
+    # also if nothing in it is resolved at run time.
+    immutable = !ismutabletype(typeof(make([0.0])))
+    @test rrw_run(how, rrw_together, make([10.0, 20.0, 30.0]))[1] === RRWStorageError broken = immutable
+    @test rrw_run(how, rrw_sums, make([10.0, 20.0, 30.0]))[1] == [60.0, 1.0, 0.0]
+end
+@testset "A tuple in each round of a loop" begin
+    for f in (rrw_hidden, rrw_elements, rrw_together)
+        @test rrw_run(rrw_rounds, f)[1] === RRWStorageError
+        @test rrw_run(rrw_later_rounds, f)[1] === RRWStorageError
+    end
+    @test rrw_run(rrw_rounds, rrw_sums)[1] == [120.0, 2.0, 0.0]
+    @test rrw_run(rrw_later_rounds, rrw_sums)[1] == [180.0, 3.0, 0.0]
 end
 
 # With a shadow of its own, the array may be written.
