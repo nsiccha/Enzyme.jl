@@ -36,10 +36,15 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   type that is not concrete, `fieldtype`, `TypeVar`, `Vector{T}`, `isassigned` (Julia 1.12) or `Base.donotdelete`. A
   function that stores its active argument in the data is still refused. Check for `readonly_runtime_builtins` with
   `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now differentiate a function that makes a `Timer` itself, as in `wait(Timer(0.1))` or
+  `t = Timer(0.1); close(t)`. They stopped with the same errors as for `sleep` (next entry). `Timer(f, seconds)`
+  calls `f` when its time has come. It works if `f` has no data with a derivative. Otherwise it still stops with an error, now
+  an `EnzymeTimerCallbackError` that says what to do instead: Enzyme cannot tell when Julia runs `f`, and would lose its
+  derivative. Check for `timer_calls` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now differentiate a function that calls `sleep`, also in a `try` or in a task that the function starts.
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
-  for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. A `Timer` that the
-  function makes itself still stops with these errors. Check for `sleep_calls` with `Enzyme.has_dogfood_repair`.
+  for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. Check for
+  `sleep_calls` with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,

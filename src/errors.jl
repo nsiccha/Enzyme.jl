@@ -946,6 +946,24 @@ function Base.showerror(io::IO, ece::EnzymeAtomicAddError)
     )
 end
 
+# `Timer(f, seconds)` with an `f` that has data with a derivative
+struct EnzymeTimerCallbackError <: EnzymeError end
+
+function Base.showerror(io::IO, ece::EnzymeTimerCallbackError)
+    if isdefined(Base.Experimental, :show_error_hints)
+        Base.Experimental.show_error_hints(io, ece)
+    end
+    print(
+        io, "EnzymeTimerCallbackError: Enzyme cannot differentiate `Timer(f, seconds)` if `f` uses data with a",
+        " derivative. Julia calls `f` later in a task of its own, and Enzyme cannot tell which code runs after it.\n"
+    )
+    printstyled(io, "Hint"; bold = true, color = :cyan)
+    return printstyled(
+        io, ": start the task yourself and wait for it, as in `t = Threads.@spawn (sleep(seconds); f())` and",
+        " `wait(t)`.\n"; color = :cyan,
+    )
+end
+
 # `Base.invoke_in_world(world, f, args...)` with a world from before Enzyme was loaded
 struct EnzymeWorldAgeError <: EnzymeError
     world::UInt
