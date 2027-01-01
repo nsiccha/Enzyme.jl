@@ -172,6 +172,25 @@ function layout_ir(typed_pointers::Bool)
     end
     single(name, body) = "define $obj @$name($args) {\nentry:\n %s = alloca $obj, align 8\n $body\n}\n"
     load(ptr) = "%reload = load $obj, $slot $ptr, align 8\n ret $obj %reload"
+    # Two stores into a slot of two references, and a load `%n` steps of type `step` from its start.
+    flat(name, vals, step = obj) = """
+    define $obj @$name($args) {
+    entry:
+     %s = alloca [2 x $obj], align 8
+     %second = getelementptr inbounds $obj, $slot %s, i64 1
+     store $obj $(vals[1]), $slot %s, align 8
+     store $obj $(vals[2]), $slot %second, align 8
+     %q = getelementptr inbounds $step, $slot %s, i64 %n
+     $(load("%q"))
+    }
+    """
+    # With typed pointers, such an address needs a cast of the slot first.
+    flat_reads = typed_pointers ? () : (
+            flat("flat", ("%a", "%b")),
+            flat("flat_mixed", ("%a", "%i")),
+            flat("flat_bytes", ("%a", "%b"), "i8"),
+            indexed("flat_record", ("%a", "%b", "%a"), "%q = getelementptr $obj, $slot %s, i64 %n\n $(load("%q"))"),
+        )
     at_n = "%p = $(field(three, "i32 1, i64 %n"))"
     # A bounds check that hands the slot to the error it raises.
     checked(before) = """
@@ -208,6 +227,7 @@ function layout_ir(typed_pointers::Bool)
             ),
             indexed("checked", ("%a", "%b", "%a"), checked("")),
             indexed("caught", ("%a", "%b", "%a"), checked("%h = call i32 @julia.except_enter()")),
+            flat_reads...,
         ), "\n"
     )
 end
@@ -243,7 +263,9 @@ end
 
 @testset "Which reloads get the layout of the stored array" begin
     found, count = attached_layouts()
-    typed = ("one", "cleared", "same_twice", "indexed", "checked")
+    opaque = haskey(found, "flat")
+    @test opaque == (VERSION >= v"1.12-")
+    typed = ("one", "cleared", "same_twice", "indexed", "checked", (opaque ? ("flat",) : ())...)
     @testset "$name" for name in typed
         @test found[name] === Vector{Float64}
     end
@@ -251,9 +273,12 @@ end
     # Two types over time, a `Union`, an object of unknown type, a slot other code may
     # write, a run-time index that can select fields of two types or whose range is not
     # known, and an error that the function may catch after the slot reached other code.
+    # A run-time index from the start of the slot selects its elements only if the slot is
+    # an array and the index counts them.
     @testset "$name" for name in (
             "changing", "union", "unknown", "escaped", "indexed_mixed",
             "indexed_unknown", "indexed_shifted", "caught",
+            (opaque ? ("flat_mixed", "flat_bytes", "flat_record") : ())...,
         )
         @test found[name] === nothing
     end

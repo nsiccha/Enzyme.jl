@@ -26,15 +26,14 @@ function buffers(; shared)
     return a, shared ? vec(reshape(a, 2, 2)) : zeros(4)
 end
 
-# With forced bounds checks the broadcast is inlined and there is no such slot. The loop then fails for another reason:
-# the array that `sum` reads comes out of the tuple without a type. So `runtests.jl` runs this file without them.
-const programs = Base.JLOptions().check_bounds == 1 ? (halve_and_add_twice,) : (halve_and_add_twice, halve_and_add)
-
+# With forced bounds checks the broadcast is inlined and there is no such slot. `sum` then reads an array that the loop
+# took out of the tuple at a run-time index (`indexed_tuple_reloads`). So `runtests.jl` runs this file with and without
+# them.
 @testset "Without strict aliasing" begin
     Enzyme.API.strictAliasing!(false)
     try
         # Only buffers that share memory take the branch that fills the slot.
-        @testset "$f, $Activity start, shared = $shared" for f in programs, Activity in (Const, Duplicated), shared in (false, true)
+        @testset "$f, $Activity start, shared = $shared" for f in (halve_and_add_twice, halve_and_add), Activity in (Const, Duplicated), shared in (false, true)
             x, dx = [0.5, 1.5, 2.5, 3.5], zeros(4)
             start, dstart = [1.0, 2.0, 3.0, 4.0], zeros(4)
             (a, b), (da, db) = buffers(; shared), buffers(; shared)
