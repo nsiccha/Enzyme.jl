@@ -188,29 +188,34 @@ end
 
 # Base's pairwise `mapreduce_impl` sums each column. The function it applies holds both matrices,
 # and a second call of the loop, for an `X` of one column, holds them the other way round. That
-# call never runs here, but the constant matrix got a zero-filled copy for each column.
+# call never runs here, but the constant matrix got a zero-filled copy for each column. In the
+# differentiated function itself there were none, so the two loops are in a function it calls.
 struct SCFColumn
     data::Matrix{Float64}
     j::Int
 end
 @inline scf_own_column(b, j) = SCFColumn(b, j)
 @inline scf_first_column(b, j) = SCFColumn(b, 1)
+@inline scf_entry(c::SCFColumn, i) = @inbounds c.data[i, c.j]
 @inline function scf_column_sums!(out, A, b, column::F) where {F}
     @inbounds for j in axes(A, 2)
         c = column(b, j)
-        out[j] = Base.mapreduce_impl(i -> @inbounds(abs2(c.data[i, c.j] - A[i, j])), +, axes(A, 1), 1, size(A, 1))
+        out[1, j] = Base.mapreduce_impl(i -> @inbounds(abs2(scf_entry(c, i) - A[i, j])), +, axes(A, 1), 1, size(A, 1))
     end
     return nothing
 end
-function scf_either_shape(out, X, m)
+@noinline scf_one_shape!(out, X, m) = scf_column_sums!(out, X, m, scf_own_column)
+@noinline scf_either_shape!(out, X, m) =
     size(X) == size(m) ? scf_column_sums!(out, X, m, scf_own_column) : scf_column_sums!(out, m, X, scf_first_column)
+function scf_column_loss(sums!::F, out, X, m) where {F}
+    sums!(out, X, m)
     return sum(sin, out)
 end
-function scf_column_grad!(dX, out, dout, X, m, ::Val{first}) where {first}
+function scf_column_grad!(sums!::F, dX, out, dout, X, m, ::Val{first}) where {F, first}
     fill!(dX, 0)
     fill!(dout, 0)
-    first ? autodiff(Reverse, Const(scf_either_shape), Active, Duplicated(out, dout), Duplicated(X, dX), Const(m)) :
-        autodiff(Reverse, Const(scf_either_shape), Active, Duplicated(out, dout), Const(X), Duplicated(m, dX))
+    first ? autodiff(Reverse, scf_column_loss, Active, Const(sums!), Duplicated(out, dout), Duplicated(X, dX), Const(m)) :
+        autodiff(Reverse, scf_column_loss, Active, Const(sums!), Duplicated(out, dout), Const(X), Duplicated(m, dX))
     return nothing
 end
 function scf_column_bytes(args...)
@@ -219,18 +224,20 @@ function scf_column_bytes(args...)
 end
 
 @testset "Column sums with two matrices, derivative by the $(first ? "first" : "second")" for first in (true, false)
-    bytes = Int[]
-    for n in (10, 3000)
-        X, m = [sin(i * j) for i in 1:n, j in 1:7], [cos(i + 2j) for i in 1:n, j in 1:7]
+    for (n, k) in ((10, 7), (40, 40), (3000, 7))
+        X, m = [sin(i * j) for i in 1:n, j in 1:k], [cos(i + 2j) for i in 1:n, j in 1:k]
         X0, m0 = copy(X), copy(m)
-        dX, out, dout = zero(X), zeros(7), zeros(7)
-        scf_column_grad!(dX, out, dout, X, m, Val(first))
-        @test dX ≈ (first ? 2 : -2) .* (X .- m) .* cos.(sum(abs2, X .- m; dims = 1))
-        @test X == X0 && m == m0
-        push!(bytes, scf_column_bytes(dX, out, dout, X, m, Val(first)))
+        bytes = Int[]
+        for sums! in (scf_one_shape!, scf_either_shape!)
+            dX, out, dout = zero(X), zeros(1, k), zeros(1, k)
+            scf_column_grad!(sums!, dX, out, dout, X, m, Val(first))
+            @test dX ≈ (first ? 2 : -2) .* (X .- m) .* cos.(sum(abs2, X .- m; dims = 1))
+            @test X == X0 && m == m0
+            push!(bytes, scf_column_bytes(sums!, dX, out, dout, X, m, Val(first)))
+        end
+        # No copy of the constant matrix. Where `mapreduce_impl` splits the column, both have a tape.
+        @test bytes[1] == bytes[2]
     end
-    # No copy of the constant matrix
-    @test bytes[1] == bytes[2]
 end
 
 # The first operand is temporary storage: written with differentiated values, then read by a
