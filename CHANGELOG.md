@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
+  memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
+  Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
+  Reverse could also stop with an `IllegalTypeAnalysisException`, even if the starts were the same. Check for
+  `nested_shadow_starts` with `Enzyme.has_dogfood_repair`.
 - Reverse and Forward no longer stop on Julia 1.12 where a value is a `Diagonal` or a `Matrix` and the code reads the size
   of the `Diagonal`, as in `E = c .* Diagonal(u); E[end, end]` in a loop, or `E = Diagonal(u) .+ c` where `E` is used
   again. They stopped with `EnzymeNoDerivativeError: cannot handle unknown binary operator` and the warning "Cannot deduce
@@ -377,7 +382,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   read tangents from there. These cases can still give a wrong derivative without an error if the starts differ:
   - The function asks for the start of the vector itself, with `Base.memoryrefoffset(v.ref)`.
   - The elements are small unions, such as `Union{Float64, Missing}`. Enzyme can then also write outside the shadow.
-  - You take a second derivative, such as Forward over Reverse. If the starts are the same, it is right.
   - `push!` or a similar function moves the shadow to new memory, but not the vector, as that has reserved some.
   - The function moves the start itself, with `setfield!(v, :ref, …)`, after a loop with `eachindex(v)`. That is so for equal
     starts, too.

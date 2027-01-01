@@ -2239,6 +2239,9 @@ no_distance() = LLVM.ConstantInt(LLVM.IntType(8 * sizeof(Int)), 0)
 # Marks the distance of a data pointer from the start of its `Memory`, for `separate_data_distances!`.
 const DATA_DISTANCE = "enzymejl_data_distance"
 
+# The flag of a module in which `lower_data_distances!` replaced the calls for such distances.
+const LOWERED_DATA_DISTANCES = "enzyme_lowered_data_distances"
+
 # The distance in bytes of the data pointer `data` from the start of the `Memory` `root`.
 function data_distance!(b::LLVM.IRBuilder, @nospecialize(root::LLVM.Value), @nospecialize(data::LLVM.Value))::LLVM.Value
     word = LLVM.IntType(8 * sizeof(Int))
@@ -3403,6 +3406,13 @@ function data_distance_function!(mod::LLVM.Module, name::String)::Tuple{LLVM.Fun
     for kind in (:nounwind, :willreturn, :nosync, :nofree)
         push!(attributes, EnumAttribute(kind))
     end
+    # An outer derivative reads the distances and addresses from the tape of the inner one, where only this call says what they are.
+    type = TypeTree(API.DT_Pointer, mod.context)
+    only!(type, -1)
+    is_pointer = StringAttribute("enzyme_type", string(type))
+    for i in 1:2
+        push!(f.parameter_attributes[i], is_pointer)
+    end
     if name == DATA_AT_DISTANCE
         f.memory_effects = LLVM.MemoryEffects(:none)
         push!(attributes, StringAttribute("enzyme_math", "julia.gc_loaded"))
@@ -3412,9 +3422,7 @@ function data_distance_function!(mod::LLVM.Module, name::String)::Tuple{LLVM.Fun
     else
         # It reads nothing. But the reverse pass must not compute it again, after the array got another start.
         f.memory_effects = LLVM.MemoryEffects(argmem = :read)
-        type = TypeTree(API.DT_Pointer, mod.context)
-        only!(type, -1)
-        push!(f.return_attributes, StringAttribute("enzyme_type", string(type)))
+        push!(f.return_attributes, is_pointer)
     end
     return f, FT
 end
@@ -3550,6 +3558,8 @@ function lower_data_distances!(mod::LLVM.Module)::Nothing
     for name in (DISTANCE_FROM_START, DATA_AT_DISTANCE)
         haskey(mod.functions, name) || continue
         f = mod.functions[name]
+        # An outer derivative that imports this code has to compile it again, with the calls (`uses_tape_arena`).
+        isempty(f.uses) || mark_tracked_tape_pool!(mod, LOWERED_DATA_DISTANCES)
         for use in collect(f.uses)
             call = use.user::LLVM.CallInst
             @dispose b = IRBuilder() begin

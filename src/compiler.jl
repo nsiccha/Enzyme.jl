@@ -10323,6 +10323,8 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
 # So is one that keeps fields of a returned struct, which have no type there (`returned_slot_reads`).
 # So is one whose zero shadows are kept arrays with any contents (`unread_shadow`).
+# So is one in which `lower_data_distances!` replaced the distance of a shadow from the start of its memory: the outer
+# derivative would take the distance of a vector for its tangent, too.
 # A growth wrapper maintains task-local state for the caller after Reverse.
 # Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
@@ -10332,6 +10334,7 @@ uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), UNREAD_SHADOWS_USED) ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
     haskey(LLVM.flags(mod), RETURNED_SLOT_READS_KEPT) ||
+    haskey(LLVM.flags(mod), LOWERED_DATA_DISTANCES) ||
     needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation
