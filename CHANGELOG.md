@@ -7,6 +7,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `mul!(C, A, B, α, β)` with a `Tridiagonal` matrix `A` of up to 3×3 and a matrix `B` no longer stops on Julia 1.12 if `α`
+  or `β` has a derivative and `A` and `B` have none. It stopped with `EnzymeRuntimeActivityError` ("Mismatched activity
+  for: ... select ..."). LinearAlgebra computes each entry there with `sum` over a generator, which returns its number in
+  a slot of the caller, but the caller also tests whether the number came as an object. It never does. Enzyme could not
+  rule out that this object holds `α` and `β`, while the slot holds constant data. Enzyme now removes the test if the
+  function never returns an object. A function of your own that computes such a sum next to a struct with an active number
+  could stop on Julia 1.13 too. Check for `union_box_tests` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
   memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
   Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
