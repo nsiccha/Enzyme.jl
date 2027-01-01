@@ -305,22 +305,42 @@ function runs_after_test(
     return false
 end
 
-# Whether libEnzyme keeps the layouts of the objects that `phi` merges apart. It does if it finds a new object of one type
-# among them, and one of another type or the result of a call. It does not look at what other merges or loads give.
+# What names the type of a new object in libEnzyme (`juliaAllocationType`): the type of an allocation if that is a constant,
+# or the function that boxes a number. `nothing` for any other value.
+function allocation_type(@nospecialize(value::LLVM.Value))::Union{Nothing, LLVM.Value}
+    name = called_function_name(value)
+    isempty(name) && return nothing
+    args = value.arguments
+    length(args) == 1 && (startswith(name, "jl_box_") || startswith(name, "ijl_box_")) && return value.called_operand
+    name == "julia.gc_alloc_obj" && length(args) == 3 || return nothing
+    tag = args[3]
+    while tag isa LLVM.ConstantExpr && tag.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast)
+        tag = tag.operands[1]
+    end
+    tag isa LLVM.GlobalVariable && return tag
+    # Julia's JIT also puts the address of the type into the code.
+    tag isa LLVM.ConstantExpr && tag.opcode == LLVM.Opcode.IntToPtr || return nothing
+    address = tag.operands[1]
+    return address isa LLVM.ConstantInt && !LLVM.isnull(address) ? address : nothing
+end
+
+# Whether libEnzyme keeps the layouts of the objects that `phi` merges apart (`mayJoinDistinctJuliaBoxes`). It does if it
+# finds new objects of two types among them, or one and the result of another call. It does not look at what other merges
+# or loads give. This has to be the same rule: for any other `phi`, libEnzyme gives the layout that a reader finds to all
+# objects, and after `narrowed_phi!` to fewer. Here it gives it to none of them, and would then give it to some.
 function keeps_layouts_apart(phi::LLVM.PHIInst)::Bool
     allocated = nothing
-    called = false
+    unknown = false
     for (value, _) in phi.incoming
-        value isa LLVM.CallInst || continue
-        if called_function_name(value) == "julia.gc_alloc_obj"
-            tag = value.arguments[3]
-            allocated === nothing || allocated == tag || return true
-            allocated = tag
-        else
-            called = true
+        type = allocation_type(value)
+        if type === nothing
+            unknown |= value isa LLVM.CallBase
+            continue
         end
+        allocated === nothing || allocated == type || return true
+        allocated = type
     end
-    return allocated !== nothing && called
+    return allocated !== nothing && unknown
 end
 
 # Which objects that a PHI merges can be there where `block` runs, as far as `tests` of the type of the PHI tell. `types`

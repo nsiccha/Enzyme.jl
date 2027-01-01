@@ -18,8 +18,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
   `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
   types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
-  function now gets a value that can only be one of those that pass the test. Check for `tested_merges` with
-  `Enzyme.has_dogfood_repair`.
+  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
+  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
 - Reverse can now differentiate the weights in a vectorized product when the loop
   carries the address of a constant input as an integer and uses masked loads.
   Enzyme could stop at the pointer increment with `Could not keep minus one`
