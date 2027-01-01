@@ -20,8 +20,9 @@ struct RuleError
     reads::Vector{LLVM.CallInst}
 end
 
-# The errors that `fn` catches and reads, if it is or may run in a function with a custom rule.
-function rule_errors(fn::LLVM.Function)::Vector{RuleError}
+# The errors that `fn` catches and reads, if it is or may run in a function with a custom rule. With `dispatches`, a call
+# that Julia resolves at run time counts as a read (`error_readers`).
+function rule_errors(fn::LLVM.Function, dispatches::Bool = false)::Vector{RuleError}
     errors = RuleError[]
     enters = LLVM.CallInst[]
     # Most programs have no handler at all.
@@ -29,28 +30,126 @@ function rule_errors(fn::LLVM.Function)::Vector{RuleError}
         enter.parent.parent == fn && push!(enters, enter)
     end
     (isempty(enters) || !may_run_in_rule(fn)) && return errors
-    reads = error_reads(fn, error_readers(fn.parent))
+    reads = error_reads(fn, error_readers(fn.parent, dispatches), dispatches)
     isempty(reads) && return errors
     dead = guaranteed_unreachable(fn)
     regions = map(try_region, enters)
     handlers = LLVM.BasicBlock[]
+    depths = Dict{LLVM.BasicBlock, Int}[]
     for region in regions
-        region === nothing || push!(handlers, region.handler)
+        region === nothing && continue
+        push!(handlers, region.handler)
+        push!(depths, handler_depths(region))
     end
     @dispose tree = LLVM.DomTree(fn) begin
+        at = 0
         for region in regions
             if region === nothing
                 push!(errors, RuleError(fn, nothing, dead, reads))
                 continue
             end
+            at += 1
+            handled = calls_while_handled(tree, region.handler, handlers, depths)
             own = LLVM.CallInst[]
             for read in reads
-                is_read_of(tree, read, region.handler, handlers) && push!(own, read)
+                # A function that `read` calls may read all errors that are being handled, and not only the latest.
+                direct = called_function_name(read) in CAUGHT_EXCEPTION_READS && !(called_function_name(read) in CAUGHT_STACK_READS)
+                (direct ? is_read_of(tree, read, region.handler, handlers) : read in handled) && push!(own, read)
             end
-            isempty(own) || push!(errors, RuleError(fn, handler_depths(region), dead, own))
+            isempty(own) || push!(errors, RuleError(fn, depths[at], dead, own))
         end
     end
     return errors
+end
+
+# The calls that may run while the error which the `catch` block `handler` got is being handled: until the program drops it at the
+# end of that `catch`. If another error is thrown there, the `catch` which gets that one still has both. `handlers` are
+# the `catch` blocks of the function, and `depths` the blocks of each `try` (`handler_depths`).
+function calls_while_handled(
+        tree::LLVM.DomTree, handler::LLVM.BasicBlock, handlers::Vector{LLVM.BasicBlock},
+        depths::Vector{Dict{LLVM.BasicBlock, Int}},
+    )::Set{LLVM.CallInst}
+    left = Set{LLVM.BasicBlock}()
+    calls, leaves = calls_before_drop(tree, handler, handlers, depths, left)
+    # Which state a merged one is depends on the blocks that lead to it while the error is being handled.
+    while !issubset(leaves, left)
+        union!(left, leaves)
+        calls, leaves = calls_before_drop(tree, handler, handlers, depths, left)
+    end
+    return calls
+end
+
+# What `calls_while_handled` finds if only the blocks in `left` are left with the error still being handled, and the
+# blocks for which that is so then.
+function calls_before_drop(
+        tree::LLVM.DomTree, handler::LLVM.BasicBlock, handlers::Vector{LLVM.BasicBlock},
+        depths::Vector{Dict{LLVM.BasicBlock, Int}}, left::Set{LLVM.BasicBlock},
+    )::Tuple{Set{LLVM.CallInst}, Set{LLVM.BasicBlock}}
+    calls = Set{LLVM.CallInst}()
+    leaves = Set{LLVM.BasicBlock}()
+    seen = Set{LLVM.BasicBlock}((handler,))
+    todo = LLVM.BasicBlock[handler]
+    while !isempty(todo)
+        bb = pop!(todo)
+        dropped = false
+        for inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            dropped = drops_error(tree, inst, handler, left)
+            dropped && break
+            push!(calls, inst)
+        end
+        dropped || push!(leaves, bb)
+        next = dropped ? LLVM.BasicBlock[] : collect(LLVM.BasicBlock, bb.terminator.successors)
+        for (other, blocks) in zip(handlers, depths)
+            haskey(blocks, bb) && push!(next, other)
+        end
+        for other in next
+            other in seen && continue
+            push!(seen, other)
+            push!(todo, other)
+        end
+    end
+    return calls, leaves
+end
+
+# Whether `call` drops the error that the `catch` block `handler` got. The end of a `catch` inside that one only drops its own.
+function drops_error(tree::LLVM.DomTree, call::LLVM.CallInst, handler::LLVM.BasicBlock, left::Set{LLVM.BasicBlock})::Bool
+    called_function_name(call) in DROPS_CAUGHT_EXCEPTIONS || return false
+    return from_before(tree, last(call.arguments), handler, left, Set{LLVM.Value}())
+end
+
+# Whether `state`, which `jl_excstack_state` returned, is from before `handler` got its error. Where LLVM copied the head of a
+# loop, it is merged from several, and those from a block that is not in `left` are from before, too.
+function from_before(
+        tree::LLVM.DomTree, @nospecialize(state::LLVM.Value), handler::LLVM.BasicBlock, left::Set{LLVM.BasicBlock},
+        seen::Set{LLVM.Value},
+    )::Bool
+    isa(state, LLVM.CallInst) && return !LLVM.dominates(tree, handler, state.parent)
+    isa(state, LLVM.PHIInst) || return false
+    state in seen && return true
+    push!(seen, state)
+    for (part, bb) in state.incoming
+        bb in left && !from_before(tree, part, handler, left, seen) && return false
+    end
+    return true
+end
+
+# Whether `fn` may run while an error is being handled that a function which calls it caught.
+function runs_in_catch(fn::LLVM.Function, seen::Set{LLVM.Function})::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    calls = LLVM.CallInst[]
+    direct_call_sites!(calls, fn, fn.parent)
+    for call in calls
+        caller = call.parent.parent
+        # The caller may be a differentiated function.
+        may_run_in_rule(caller) || in_catch(caller, call) && return true
+        for error in rule_errors(caller, true)
+            call in error.reads && return true
+        end
+        runs_in_catch(caller, seen) && return true
+    end
+    return false
 end
 
 # Whether `read` may read the error that the `catch` block `handler` gets: it is in that block, or in none of `handlers`.
@@ -64,31 +163,96 @@ function is_read_of(
     return true
 end
 
-# The functions of `mod` that read an error which their caller caught: they read an error outside of a `catch`, or call such a
-# function there.
-function error_readers(mod::LLVM.Module)::Set{LLVM.Function}
-    readers = Set{LLVM.Function}()
-    todo = LLVM.Function[]
-    for name in CAUGHT_EXCEPTION_READS
-        haskey(mod.functions, name) && push!(todo, mod.functions[name])
+# The runtime functions that read all errors which are being handled, as `current_exceptions()` does.
+const CAUGHT_STACK_READS = ("jl_get_excstack", "ijl_get_excstack")
+
+# The functions of `mod` that read an error which their caller caught: they read an error outside of a `catch`, or all errors
+# anywhere, or call such a function there. With `dispatches`, this includes those that may do so through a call that Julia
+# resolves at run time. What Julia's own functions call is not meant to read errors.
+function error_readers(mod::LLVM.Module, dispatches::Bool = false)::Set{LLVM.Function}
+    readers = stack_readers(mod)
+    add_error_readers!(readers, runtime_functions(mod, CAUGHT_EXCEPTION_READS), false)
+    dispatches || return readers
+    callers = LLVM.Function[]
+    for called in runtime_functions(mod, BUILTIN_CALLS), u in called.uses
+        call = u.user
+        may_read_error(call) || continue
+        caller = call.parent.parent
+        # The method may read all errors, so a call in a `catch` counts, too.
+        is_user_method(caller) && !(caller in readers || caller in callers) && push!(callers, caller)
     end
+    union!(readers, callers)
+    add_error_readers!(readers, callers, true)
+    return readers
+end
+
+# Those that read all errors that are being handled, also those of their callers.
+function stack_readers(mod::LLVM.Module)::Set{LLVM.Function}
+    readers = Set{LLVM.Function}()
+    add_error_readers!(readers, runtime_functions(mod, CAUGHT_STACK_READS), true)
+    return readers
+end
+
+function runtime_functions(mod::LLVM.Module, names)::Vector{LLVM.Function}
+    found = LLVM.Function[]
+    for name in names
+        haskey(mod.functions, name) && push!(found, mod.functions[name])
+    end
+    return found
+end
+
+# Add the functions that call one of `reads`, or a function that does. With `all_errors`, these read all errors, so that a
+# call in a `catch` counts, too.
+function add_error_readers!(readers::Set{LLVM.Function}, reads::Vector{LLVM.Function}, all_errors::Bool)::Nothing
+    todo = copy(reads)
     while !isempty(todo)
         read = pop!(todo)
         for u in read.uses
             call = u.user
             isa(call, LLVM.CallInst) && call.called_operand == read || continue
             caller = call.parent.parent
-            (caller in readers || catches_exceptions(caller) && in_catch(caller, call)) && continue
+            (caller in readers || !all_errors && in_catch(caller, call)) && continue
             push!(readers, caller)
             push!(todo, caller)
         end
     end
-    return readers
+    return nothing
+end
+
+# Whether `call` is one that Julia resolves at run time, whose method may read an error.
+function may_read_error(@nospecialize(call::LLVM.Value))::Bool
+    operands = rule_dispatch_operands(call)
+    (operands === nothing || last(operands) !== nothing || is_inactive_call(call) || writes_message(call)) && return false
+    for i in first(operands):length(call.arguments)
+        may_call_user_code(call.arguments[i], i == first(operands)) && return true
+    end
+    return false
+end
+
+# Whether `val`, an operand of such a call, is a function that is not one of Julia's own. The one that is called (`called`) may
+# also be any other object, or not be known.
+function may_call_user_code(@nospecialize(val::LLVM.Value), called::Bool)::Bool
+    known, object = absint(val, enzyme_context())
+    if known
+        object = unbind(object)
+        called || isa(object, Function) || return false
+        return !(Base.moduleroot(parentmodule(typeof(object))) in (Base, Core))
+    end
+    T = abs_typeof(val, enzyme_context())[2]
+    return T === nothing ? called : called || T <: Function
+end
+
+# Whether `fn` is compiled from a method, and that is not one of Julia's own. Enzyme adds functions without a method, such as the
+# one that raises an error which a `try` has hidden.
+function is_user_method(fn::LLVM.Function)::Bool
+    mi, _ = enzyme_custom_extract_mi(fn, false)
+    return isa(mi, Core.MethodInstance) && isa(mi.def, Method) && !(Base.moduleroot(mi.def.module) in (Base, Core))
 end
 
 # Whether `read` is in a `catch` of `fn`, and so reads an error that `fn` caught itself. `current_exceptions()` also gives
 # those that its callers caught, which does not count here.
 function in_catch(fn::LLVM.Function, read::LLVM.CallInst)::Bool
+    catches_exceptions(fn) || return false
     found = false
     @dispose tree = LLVM.DomTree(fn) begin
         for enter in handler_entries(fn.parent)
@@ -100,15 +264,18 @@ function in_catch(fn::LLVM.Function, read::LLVM.CallInst)::Bool
     return found
 end
 
-# The calls in `fn` that read a caught error, or that call one of `readers`.
-function error_reads(fn::LLVM.Function, readers::Set{LLVM.Function})::Vector{LLVM.CallInst}
-    reads = LLVM.CallInst[]
+# The calls in `fn` that read a caught error, or that call one of `readers`. With `dispatches`, this includes those whose method
+# may do so.
+function error_reads(fn::LLVM.Function, readers::Set{LLVM.Function}, dispatches::Bool = false)::Vector{LLVM.CallInst}
+    found = LLVM.CallInst[]
     for bb in fn.blocks, inst in bb.instructions
         isa(inst, LLVM.CallInst) || continue
         callee = inst.called_operand
-        isa(callee, LLVM.Function) && (callee.name in CAUGHT_EXCEPTION_READS || callee in readers) && push!(reads, inst)
+        isa(callee, LLVM.Function) || continue
+        reads = callee.name in CAUGHT_EXCEPTION_READS || callee.name in CAUGHT_STACK_READS || callee in readers
+        (reads || dispatches && may_read_error(inst)) && push!(found, inst)
     end
-    return reads
+    return found
 end
 
 # Whether `call` reads one of the `errors`.
@@ -155,9 +322,10 @@ end
 # Whether `fn` is a method of Julia's own functions that only return the errors or where they were thrown.
 function returns_exceptions(fn::LLVM.Function)::Bool
     mi, _ = enzyme_custom_extract_mi(fn, false)
-    isa(mi, Core.MethodInstance) || return false
-    F = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters[1]
-    return F === typeof(Base.current_exceptions) || F === typeof(Base.catch_backtrace)
+    isa(mi, Core.MethodInstance) && isa(mi.def, Method) && mi.def.module === Base || return false
+    # A method with keyword arguments has its code in a function with a name like `#current_exceptions#87`.
+    name = lstrip(String(mi.def.name), '#')
+    return first(eachsplit(name, '#')) in ("current_exceptions", "catch_backtrace")
 end
 
 # Whether `fn` is a function with a custom rule, or one that such a function may call.
@@ -280,10 +448,28 @@ function is_part_of_error(
     return false
 end
 
-# Whether `call`, which gets `val`, reads a part of an error that way, or a field of an object in the code of a custom
+# Functions that return a part of an object, such as an entry of a tuple.
+const PART_FUNCTIONS = (getproperty, getindex, first, last, only, iterate, Base.indexed_iterate)
+
+# Whether `call` is one of a function of these that Julia resolves at run time, with `val` as the object. This only counts where an
+# error is being handled, as `getindex` and `first` can also return a copy.
+function takes_part(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    args = call.arguments
+    called_function_name(call) in BUILTIN_CALLS && length(args) >= 3 && args[3] == val || return false
+    dynamic_call_operands(call) == (2, false) || return false
+    known, fn = absint(args[2], enzyme_context())
+    known || return false
+    for f in PART_FUNCTIONS
+        fn === f && return runs_in_catch(call.parent.parent, Set{LLVM.Function}())
+    end
+    return false
+end
+
+# Whether `call`, which gets `val`, reads a part of an error that way, or a part of an object in the code of a custom
 # rule. Another function may have caught the error that it is.
 reads_part_in_rule(errors::Vector{RuleError}, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool =
-    !isempty(errors) && is_part_of_error(errors, val) || reads_caught_field(call, val) && may_run_in_rule(call.parent.parent)
+    !isempty(errors) && is_part_of_error(errors, val) ||
+    (reads_caught_field(call, val) || takes_part(call, val)) && may_run_in_rule(call.parent.parent)
 
 # Functions that only write a text about their arguments.
 const MESSAGE_FUNCTIONS = (

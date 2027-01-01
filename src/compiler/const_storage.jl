@@ -467,6 +467,21 @@ const FIRST_PASS = 1
 const SECOND_PASS = 2
 
 """
+    RuleDispatches
+
+What a walk finds for `resolve_rule_dispatches!`: the `calls` in the functions of custom rules that Julia resolves at run time.
+`held` are the types of the walked object and of its parts which an error may hold that the program catches, and `operands` has
+those that an operand of a call may have for that reason. The operand may also be something else around the object, such as a
+tuple with it. The code may not know the type, as the field of a `BoundsError` can be anything.
+"""
+struct RuleDispatches
+    calls::Vector{LLVM.CallInst}
+    held::Vector{Type}
+    operands::Dict{Tuple{LLVM.CallInst, Int}, Vector{Type}}
+end
+RuleDispatches() = RuleDispatches(LLVM.CallInst[], Type[], Dict{Tuple{LLVM.CallInst, Int}, Vector{Type}}())
+
+"""
     StorageSummaries
 
 What callees do with the object (`callee_storage_use`), by callee, the parameters
@@ -514,7 +529,7 @@ has the places that are read, not those where the store leaves something.
 
 `rule_dispatches` gets the calls in the functions of custom rules that Julia resolves at run time and that may write to
 the object, or return a part of it (`resolve_rule_dispatches!`). `pass` says whether the walk sees what these functions
-write through such calls and through errors that they catch (`FIRST_PASS`).
+write through such calls and through errors that they catch (`FIRST_PASS`). `readers` keeps what `caught_readers` finds.
 """
 struct StorageSummaries
     known::KnownStorageUses
@@ -535,20 +550,21 @@ struct StorageSummaries
     choices::Bool
     bodies::Union{Nothing, StorageSummaries}
     dispatched::Bool
-    rule_dispatches::Union{Nothing, Vector{LLVM.CallInst}}
+    rule_dispatches::Union{Nothing, RuleDispatches}
     pass::Int
+    readers::Dict{LLVM.API.LLVMModuleRef, Set{LLVM.Function}}
 end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
     copies::Dict{Tuple{LLVM.Value, Int}, Int} = Dict{Tuple{LLVM.Value, Int}, Int}(), choices::Bool = false,
-    dispatched::Bool = false, rule_dispatches::Union{Nothing, Vector{LLVM.CallInst}} = nothing, pass::Int = ONLY_PASS,
+    dispatched::Bool = false, rule_dispatches::Union{Nothing, RuleDispatches} = nothing, pass::Int = ONLY_PASS,
 ) = StorageSummaries(
     KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies, Dict{Int, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing, choices,
     rules == RULE_BODIES || rules == RULE_RESULTS || (rules == RULES_FOLLOWED && direct && !copies_only) ?
         StorageSummaries(direct; copies_only, headers, copies, choices, rules = IN_RULE, rule_dispatches, pass) : nothing,
-    dispatched, rule_dispatches, pass,
+    dispatched, rule_dispatches, pass, Dict{LLVM.API.LLVMModuleRef, Set{LLVM.Function}}(),
 )
 
 # The summaries for a walk of memory that the function makes (`filled_from_active`). They share
@@ -556,6 +572,7 @@ StorageSummaries(
 origin_summaries(summaries::StorageSummaries, origins::ActiveOrigins)::StorageSummaries = StorageSummaries(
     origins.known, origins.open, false, origins.recursive, origins.copies, Dict{Int, Int}(), false, RULES_FOLLOWED, Ref(false), true, Ref(false),
     Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false, nothing, false, nothing, summaries.pass,
+    summaries.readers,
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -1915,7 +1932,8 @@ function storage_use(
         dead::Set{LLVM.BasicBlock} = guaranteed_unreachable(fn),
         loads::Union{Nothing, SlotLoadCache} = nothing;
         # Only summaries are made of a function in the code of a custom rule.
-        errors::Vector{RuleError} = gutils === nothing && summaries.pass != FIRST_PASS ? rule_errors(fn) : RuleError[],
+        errors::Vector{RuleError} = gutils === nothing && summaries.pass != FIRST_PASS ?
+            rule_errors(fn, summaries.rule_dispatches !== nothing) : RuleError[],
     )::StorageUse
     use = StorageUse(summaries.headers)
     returned = nothing
@@ -1954,14 +1972,14 @@ function storage_use(
     end
     for (slot, at, path) in held_roots
         hold!(slots, slot, at, path)
-        reach_caught_errors!(use, paths, todo, errors, slot, path, summaries)
+        reach_caught_errors!(use, slots, paths, todo, errors, slot, path, fn, gutils, summaries, summary)
     end
     # Following a slot can reach more pointers, and walking those can fill more slots.
     while true
         while !isempty(todo)
             cur = pop!(todo)
             path = paths[cur]
-            reach_caught_errors!(use, paths, todo, errors, cur, path, summaries)
+            reach_caught_errors!(use, slots, paths, todo, errors, cur, path, fn, gutils, summaries, summary)
             for u in cur.uses
                 user = u.user
                 if isa(user, LLVM.ConstantExpr)
@@ -2159,7 +2177,9 @@ function storage_use(
         for (path, copy, size) in held_blocks
             hold_block!(slots, block_slots, paths, path, copy, size, gutils, summaries, summary)
         end
-        follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads)
+        follow_slots!(
+            use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads, errors,
+        )
         walk_passed_over!(todo, passed_over, spilled, paths, fn.parent.datalayout)
         walk_beside_object!(todo, beside, spilled, paths)
         isempty(todo) || continue
@@ -2283,6 +2303,7 @@ function storage_use(
         summary && note_placed_reads!(use, fn in summaries.recursive, summaries)
         summaries.copies_only && add_writers!(use, paths, slots, summaries)
     end
+    summaries.rule_dispatches === nothing || note_fetching_dispatches!(summaries, fn, errors, paths, slots)
     return StorageUse(
         use.stores, use.reads, use.loads, returned, use.outputs, use.returned_held, use.lost, use.misused,
         use.writers, use.unchecked, use.late, use.late_at, use.late_within, use.handed, use.handed_reads, use.fed_back, use.reread,
@@ -3719,7 +3740,26 @@ end
 # data.
 function note_rule_dispatch!(summaries::StorageSummaries, call::LLVM.CallInst, positions::Vector{Int}, beside::Bool)::Nothing
     found = summaries.rule_dispatches
-    (found !== nothing && summaries.rules == IN_RULE && may_change_in_rule(call, positions, beside)) && push!(found, call)
+    (found !== nothing && summaries.rules == IN_RULE && may_change_in_rule(call, positions, beside)) && push!(found.calls, call)
+    return nothing
+end
+
+# Record that the operands of `call` at `positions` lead to the object, which may come from an error that the program caught.
+function note_held_types!(summaries::StorageSummaries, call::LLVM.CallInst, positions::Vector{Int})::Nothing
+    found = summaries.rule_dispatches
+    (found === nothing || isempty(found.held)) && return nothing
+    for i in positions
+        union!(get!(Vector{Type}, found.operands, (call, i)), found.held)
+    end
+    return nothing
+end
+
+# Record the type of the object that `val` points to, which a caught error may hold.
+function note_held_type!(summaries::StorageSummaries, @nospecialize(val::LLVM.Value))::Nothing
+    found = summaries.rule_dispatches
+    found === nothing && return nothing
+    T = abs_typeof(val, enzyme_context())[2]
+    T !== nothing && isconcretetype(T) && !(T in found.held) && push!(found.held, T)
     return nothing
 end
 
@@ -4944,7 +4984,7 @@ function has_other_names(@nospecialize(base::LLVM.Value))::Bool
 end
 
 """
-    follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads)
+    follow_slots!(use, slots, block_slots, calls, paths, todo, fn, gutils, summaries, dead, summary, follows_return, by_address, loads, errors)
 
 Follow the pointers into the object that the memory in `slots` holds
 (`slot_uses!`): a load of one gives it back, and a callee with a body that receives
@@ -4969,6 +5009,7 @@ function follow_slots!(
         follows_return::Bool,
         by_address::Vector{LLVM.Instruction},
         loads::Union{Nothing, SlotLoadCache},
+        errors::Vector{RuleError},
     )::Nothing
     dl = fn.parent.datalayout
     # What puts pointers from that memory, or its address, elsewhere (`follow_memory!`).
@@ -5019,7 +5060,7 @@ function follow_slots!(
         append!(receiving, calls)
         empty!(calls)
         for call in unique(receiving)
-            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)
+            changed |= body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary, errors)
         end
     end
     return nothing
@@ -6379,7 +6420,7 @@ function gets_number_array(param::LLVM.Argument)::Bool
 end
 
 """
-    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary)::Bool
+    body_call_use!(use, slots, paths, todo, call, fn, gutils, summaries, dead, summary, errors)::Bool
 
 What `call`, a call into a body, does with the object, which it reaches through
 operands that point into it and through operands that point to memory in `slots`.
@@ -6391,7 +6432,7 @@ closure moves the elements (`relocates_block!`). Stores in the callee count when
 operand that does not point into the object may be active, the memory included
 unless nothing active is reached through it (`brings_only_object`). A copy that the call itself puts
 into such memory is not there yet when it runs (`makes_copy`). An operand that leads to the object through a caught error
-may bring a number, too (`in_error`). `summaries.rules` says
+may bring a number, too (`in_error`), and so may an error that the callee reads itself (`fetches_number`). `summaries.rules` says
 what counts of a function with a custom rule (`has_own_shadows`). Returns whether a slot
 holds a pointer it did not.
 """
@@ -6406,6 +6447,7 @@ function body_call_use!(
         summaries::StorageSummaries,
         dead::Set{LLVM.BasicBlock},
         summary::Bool,
+        errors::Vector{RuleError},
     )::Bool
     stored = stored_in_dict(call)
     stored === nothing ||
@@ -6442,7 +6484,8 @@ function body_call_use!(
         other = in_error(path) || may_be_other(call.arguments[i], paths, slots, Set{LLVM.Value}())
         push!(other ? mixed : positions, i)
     end
-    active = has_other_active_operand(gutils, call, positions, summaries)
+    fetched = fetches_number(errors, call, paths, gutils, summaries)
+    active = fetched || has_other_active_operand(gutils, call, positions, summaries)
     handed = Int[]
     for (i, path) in (summaries.direct ? () : direct)
         path.copy != 0 && may_be_active(gutils, call.arguments[i], summaries) && push!(handed, path.copy)
@@ -6461,7 +6504,7 @@ function body_call_use!(
             end
             only && push!(positions, i)
         end
-        active = has_other_active_operand(gutils, call, positions, summaries)
+        active = fetched || has_other_active_operand(gutils, call, positions, summaries)
     end
     if !summary
         (isempty(direct) && count_held(called, held) == 1) ? push!(summaries.one_slot, call) : delete!(summaries.one_slot, call)
@@ -6488,7 +6531,7 @@ function body_call_use!(
                 for j in mixed
                     (i == j || !caught && chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
                 end
-                stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same, summaries) ||
+                stores = fetched || (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same, summaries) ||
                     (caught && !gets_number_array(called.parameters[i]))
             end
             changed |= apply_callee_use!(
@@ -7175,6 +7218,14 @@ const ARRAY_WRAPS = ("jl_ptr_to_array_1d", "jl_ptr_to_array")
 is_wrapped_by(call::LLVM.CallInst, @nospecialize(address::LLVM.Value))::Bool =
     public_runtime_name(called_function_name(call)) in ARRAY_WRAPS && call.arguments[2] == address
 
+# Whether `copy` is the number of such an array (`copy_tag`).
+function is_wrapped_array(summaries::StorageSummaries, copy::Int)::Bool
+    for ((from, _), number) in summaries.copies
+        number == copy && isa(from, LLVM.CallInst) && public_runtime_name(called_function_name(from)) in ARRAY_WRAPS && return true
+    end
+    return false
+end
+
 # The array that `call` puts around the block at `path`. It has a header of its own, and its shadow has zeros of its
 # own (`zero_array_for_constant_data`), like that of a copy. The numbers are those of the object.
 function wrapping_array(summaries::StorageSummaries, call::LLVM.CallInst, path::StoragePath)::StoragePath
@@ -7367,30 +7418,167 @@ function reach!(
     return nothing
 end
 
-# Whether `fn`, which reads the error that its caller caught, or a function that it calls for this, stores a number
-# through what it reads.
-function writes_to_error(
+# What `error_use` finds.
+const ErrorUse = Tuple{Bool, Vector{Tuple{Int, Int, StoragePath, LLVM.Instruction}}}
+
+# What `error_use` found in each function, now and when it looked `before`, and the functions that it is looking at, with whether
+# one of these calls itself, perhaps through others.
+struct ErrorUses
+    known::Dict{LLVM.Function, ErrorUse}
+    before::Dict{LLVM.Function, ErrorUse}
+    open::Set{LLVM.Function}
+    recursive::Base.RefValue{Bool}
+end
+ErrorUses(before::Dict{LLVM.Function, ErrorUse}) =
+    ErrorUses(Dict{LLVM.Function, ErrorUse}(), before, Set{LLVM.Function}(), Ref(false))
+
+# How often `error_use` looks at functions that call each other.
+const MAX_ERROR_ROUNDS = 16
+
+# What `fn`, which reads the error that its caller caught, does with what it finds there, which leads to `path`: whether it, or a
+# function that it calls for this, stores a number through it, and which pointers it puts into memory of its caller
+# (`StorageUse.outputs`).
+function error_use(
         fn::LLVM.Function, path::StoragePath, summaries::StorageSummaries, readers::Set{LLVM.Function},
-        seen::Set{LLVM.Function} = Set{LLVM.Function}(),
-    )::Bool
-    fn in seen && return false
-    push!(seen, fn)
-    reads = error_reads(fn, readers)
+    )::ErrorUse
+    uses = ErrorUses(Dict{LLVM.Function, ErrorUse}())
+    use = error_use!(uses, fn, path, summaries, readers)
+    for _ in 2:MAX_ERROR_ROUNDS
+        # A call of a function within itself only adds what was known of it before.
+        (!uses.recursive[] || count_outputs(uses.known) == count_outputs(uses.before)) && break
+        uses = ErrorUses(uses.known)
+        use = error_use!(uses, fn, path, summaries, readers)
+    end
+    return use
+end
+
+function count_outputs(uses::Dict{LLVM.Function, ErrorUse})::Int
+    count = 0
+    for (_, outputs) in values(uses)
+        count += length(outputs)
+    end
+    return count
+end
+
+function error_use!(
+        uses::ErrorUses, fn::LLVM.Function, path::StoragePath, summaries::StorageSummaries, readers::Set{LLVM.Function},
+    )::ErrorUse
+    outputs = Tuple{Int, Int, StoragePath, LLVM.Instruction}[]
+    if fn in uses.open
+        uses.recursive[] = true
+        return get(uses.before, fn, (false, outputs))
+    end
+    haskey(uses.known, fn) && return uses.known[fn]
+    push!(uses.open, fn)
+    writes = false
+    reads = error_reads(fn, readers, summaries.rule_dispatches !== nothing)
     roots = Tuple{LLVM.Value, StoragePath}[]
+    held = Tuple{LLVM.Value, Int, StoragePath}[]
     for read in reads
-        for holder in error_holders(read)
+        note_error_dispatch!(summaries, read, path) && continue
+        holders = error_holders(read)
+        for holder in holders
             push!(roots, (holder, path))
         end
-        gets_number(read, path) && writes_to_error(read.called_operand, path, summaries, readers, seen) && return true
+        gets_number(read, path) || continue
+        stores, puts = error_use!(uses, read.called_operand, path, summaries, readers)
+        writes |= stores
+        for (position, at, put, _) in puts
+            base, off = constant_field_pointer(read.arguments[position])
+            base in holders && continue
+            push!(held, (base, add_offsets(off, at), put))
+            i = isa(base, LLVM.Argument) ? findfirst(==(base), collect(fn.parameters)) : nothing
+            i === nothing || add_output!(outputs, i, add_offsets(off, at), put, read)
+        end
     end
     dead = guaranteed_unreachable(fn)
     setdiff!(dead, blocks_before_caught_throws(fn, dead))
     use = storage_use(
-        roots, Tuple{LLVM.Value, Int, StoragePath}[], fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true,
+        roots, held, fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true,
         Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(), false, dead;
         errors = RuleError[RuleError(fn, nothing, dead, reads)],
     )
-    return !isempty(use.stores.found)
+    for (i, at, put, inst) in use.outputs
+        add_output!(outputs, i, at, put, inst)
+    end
+    delete!(uses.open, fn)
+    return uses.known[fn] = (writes || !isempty(use.stores.found), outputs)
+end
+
+# Add that `inst` puts a pointer to `path` at offset `at` of argument `i`, unless that is known.
+function add_output!(
+        outputs::Vector{Tuple{Int, Int, StoragePath, LLVM.Instruction}}, i::Int, at::Int, path::StoragePath, inst::LLVM.Instruction,
+    )::Nothing
+    for (j, known_at, known, _) in outputs
+        i == j && at == known_at && same_path(known, path) && return nothing
+    end
+    push!(outputs, (i, at, path, inst))
+    return nothing
+end
+
+# Whether `read` is a call that Julia resolves at run time, whose method may read an error that leads to `path`. Record it in
+# `summaries.rule_dispatches` if that may write to it.
+function note_error_dispatch!(summaries::StorageSummaries, read::LLVM.CallInst, path::StoragePath)::Bool
+    summaries.rule_dispatches !== nothing && may_read_error(read) || return false
+    note_rule_dispatch!(summaries, read, Int[], in_error(path))
+    return true
+end
+
+# Record the calls of `fn` that Julia resolves at run time and that get the object, if the number that the method writes may come
+# from an error which it reads itself: one of `errors`, or one that a caller of `fn` caught.
+function note_fetching_dispatches!(
+        summaries::StorageSummaries, fn::LLVM.Function, errors::Vector{RuleError}, paths::Dict{LLVM.Value, StoragePath},
+        slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Nothing
+    for error in errors, read in error.reads
+        may_read_error(read) && has_object_operand(read, paths, slots) && error_may_hold_number(error, paths) &&
+            note_rule_dispatch!(summaries, read, Int[], true)
+    end
+    gets = LLVM.CallInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) && may_read_error(inst) && has_object_operand(inst, paths, slots) && push!(gets, inst)
+    end
+    (isempty(gets) || !runs_in_catch(fn, Set{LLVM.Function}())) && return nothing
+    for call in gets
+        note_rule_dispatch!(summaries, call, Int[], true)
+    end
+    return nothing
+end
+
+# Whether an argument of `call` points into the object, or to memory that holds such a pointer.
+function has_object_operand(
+        call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath}, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}},
+    )::Bool
+    for arg in call.arguments
+        (haskey(paths, arg) || haskey(slots, first(constant_field_pointer(arg)))) && return true
+    end
+    return false
+end
+
+# Whether the callee of `call` reads an error itself that may hold a number with a derivative: one of `errors`, or one that
+# a caller of the function caught, which then looks at that.
+function fetches_number(
+        errors::Vector{RuleError}, call::LLVM.CallInst, paths::Dict{LLVM.Value, StoragePath},
+        gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries,
+    )::Bool
+    caught_here = false
+    for error in errors
+        call in error.reads || continue
+        error_may_hold_number(error, paths) && return true
+        caught_here = true
+    end
+    (gutils === nothing && summaries.pass != FIRST_PASS) || return false
+    fn = call.parent.parent
+    readers = caught_readers(summaries, fn.parent)
+    (call.called_operand in readers && fn in readers && may_run_in_rule(fn)) || return false
+    return !caught_here || runs_in_catch(fn, Set{LLVM.Function}())
+end
+
+# The functions of `mod` that read an error which their caller caught (`error_readers`), found once.
+function caught_readers(summaries::StorageSummaries, mod::LLVM.Module)::Set{LLVM.Function}
+    readers = get(summaries.readers, mod.ref, nothing)
+    readers === nothing && (readers = summaries.readers[mod.ref] = error_readers(mod))
+    return readers
 end
 
 # Whether `read` calls a function that reads the error itself, and gets a number with a derivative: it is given one, or the
@@ -7518,21 +7706,35 @@ end
 # Record that what `fn` reads from one of `errors`, which it catches, leads to `path` if the error may hold `val`,
 # a pointer to it or to memory that holds one. If the error may hold a number as well, `path` is marked (`in_error`).
 function reach_caught_errors!(
-        use::StorageUse, paths::Dict{LLVM.Value, StoragePath}, todo::Vector{LLVM.Value}, errors::Vector{RuleError},
-        @nospecialize(val::LLVM.Value), path::StoragePath, summaries::StorageSummaries,
+        use::StorageUse, slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}, paths::Dict{LLVM.Value, StoragePath},
+        todo::Vector{LLVM.Value}, errors::Vector{RuleError}, @nospecialize(val::LLVM.Value), path::StoragePath,
+        fn::LLVM.Function, gutils::Union{Nothing, GradientUtils}, summaries::StorageSummaries, summary::Bool,
     )::Nothing
     for error in errors
         may_lead_to(error, val) || continue
+        # In a function that reads the error of its caller, that has been done there (`error_use`).
+        error.blocks === nothing || note_held_type!(summaries, val)
         within = below(path)
-        path.copy == 0 && error_may_hold_number(error, paths) && (within = with_own(within, IN_ERROR))
+        if (path.copy == 0 || is_wrapped_array(summaries, path.copy)) && error_may_hold_number(error, paths)
+            # The numbers of a wrapped array are those of the object.
+            within = StoragePath(within.fields, within.offset, within.deep, 0, IN_ERROR, within.via)
+        end
         for read in error.reads
+            note_error_dispatch!(summaries, read, within) && continue
             holders = error_holders(read)
             (val in holders || haskey(paths, read) && same_path(paths[read], within)) && continue
             for holder in holders
                 reach!(paths, todo, holder, within)
             end
-            gets_number(read, within) && writes_to_error(read.called_operand, within, summaries, error_readers(error.fn.parent)) &&
-                record_access!(use.stores, within, read)
+            gets_number(read, within) || continue
+            readers = error_readers(error.fn.parent, summaries.rule_dispatches !== nothing)
+            stores, puts = error_use(read.called_operand, within, summaries, readers)
+            stores && record_access!(use.stores, within, read)
+            for (position, at, put, _) in puts
+                into = read.arguments[position]
+                first(constant_field_pointer(into)) in holders ||
+                    put_pointer!(use, slots, paths, read, into, at, put, fn, gutils, summaries, summary)
+            end
         end
     end
     return nothing
@@ -7876,6 +8078,7 @@ function call_storage_use!(
         return nothing
     end
     note_rule_dispatch!(summaries, user, positions, in_error(path))
+    note_held_types!(summaries, user, positions)
     blas = isa(called, LLVM.Function) ? blas_operands(user, called, positions) : nothing
     if blas === nothing
         # Code without a body may read what the pointer reaches. For where numbers come from, it

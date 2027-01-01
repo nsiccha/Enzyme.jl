@@ -522,6 +522,463 @@ end
     end
     return a
 end
+# A helper fetches the error itself. Here it does so in a `catch` of its own, where `current_exceptions()` also gives the errors
+# that its callers caught.
+rce_first_error() = first(current_exceptions()).exception
+@noinline function rce_fetch_in_catch!()
+    try
+        error("second")
+    catch
+        err = rce_first_error()::RCEBoth
+        fill!(err.b, err.a)
+    end
+    return nothing
+end
+@noinline function rce_fetches_in_catch(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fetch_in_catch!()
+    end
+    return a
+end
+@noinline function rce_fetches_outer(x, a)
+    try
+        try
+            throw(RCEBoth(x, a))
+        catch
+            error("second")
+        end
+    catch
+        err = rce_first_error()::RCEBoth
+        fill!(err.b, err.a)
+    end
+    return a
+end
+# It gets the array, and takes the number from the error.
+@noinline rce_fetch_number!(x) = (fill!(x, (rce_first_error()::RCENumber).a); nothing)
+@noinline rce_fetch_number_below!(x) = (rce_fetch_number!(x); nothing)
+@noinline function rce_fetches_number(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        rce_fetch_number!(x)
+    end
+    return a
+end
+@noinline function rce_fetches_number_below(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        rce_fetch_number_below!(x)
+    end
+    return a
+end
+# It puts the array of the error into memory of its caller, which then writes there.
+@noinline rce_keep_fetched!(r) = (r[] = (rce_first_error()::RCEHeld).b; nothing)
+@noinline rce_keep_fetched_below!(r) = (rce_keep_fetched!(r); nothing)
+@noinline function rce_fetches_into_ref(x, a)
+    r = Ref(zeros(3))
+    try
+        throw(RCEHeld(x))
+    catch
+        rce_keep_fetched!(r)
+    end
+    fill!(r[], a)
+    return a
+end
+@noinline function rce_fetches_into_ref_below(x, a)
+    r = Ref(zeros(3))
+    try
+        throw(RCEHeld(x))
+    catch
+        rce_keep_fetched_below!(r)
+    end
+    fill!(r[], a)
+    return a
+end
+# Julia only finds the helper at run time.
+@noinline rce_fetch_bounds!(a) = (fill!((rce_first_error()::BoundsError).a, a); nothing)
+@noinline rce_fetch_bounds_below!(a) = (Base.inferencebarrier(rce_fetch_bounds!)(a); nothing)
+@noinline rce_fetch_both!() = (err = rce_first_error()::RCEBoth; fill!(err.b, err.a); nothing)
+@noinline rce_fetch_array() = (rce_first_error()::RCEHeld).b
+@noinline function rce_fetches_untyped(x, a)
+    try
+        x[10]
+    catch
+        Base.inferencebarrier(rce_fetch_bounds!)(a)
+    end
+    return a
+end
+@noinline function rce_fetches_untyped_below(x, a)
+    try
+        x[10]
+    catch
+        rce_fetch_bounds_below!(a)
+    end
+    return a
+end
+@noinline function rce_fetches_both_untyped(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        Base.inferencebarrier(rce_fetch_both!)()
+    end
+    return a
+end
+@noinline function rce_fetches_array_untyped(x, a)
+    try
+        throw(RCEHeld(x))
+    catch
+        fill!(Base.inferencebarrier(rce_fetch_array)()::Vector{Float64}, a)
+    end
+    return a
+end
+@noinline function rce_fetches_number_untyped(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        Base.inferencebarrier(rce_fetch_number!)(x)
+    end
+    return a
+end
+# The field of a `BoundsError` can be anything, and the code does not say that it is a `Vector{Float64}`.
+@noinline function rce_field_untyped(x, a)
+    try
+        x[10]
+    catch err
+        fill!(err.a, a)
+    end
+    return a
+end
+@noinline rce_fill_field!(err, a) = (fill!(err.a, a); nothing)
+@noinline function rce_field_untyped_below(x, a)
+    try
+        x[10]
+    catch err
+        rce_fill_field!(err, a)
+    end
+    return a
+end
+# One of Julia's own functions calls the helper.
+@noinline function rce_fetches_in_foreach(x, a)
+    try
+        x[10]
+    catch
+        Base.inferencebarrier(foreach)(rce_fetch_bounds!, [a])
+    end
+    return a
+end
+# It takes the error out of the list in other ways. Julia does not know the type of an entry, nor of anything in it.
+@noinline rce_fetch_entry!() = (err = first(current_exceptions())[1]; fill!(err.b, err.a); nothing)
+@noinline rce_fetch_pair!() = ((err, trace) = first(current_exceptions()); fill!(err.b, err.a); nothing)
+@noinline function rce_fetch_each!()
+    for entry in current_exceptions()
+        fill!(entry.exception.b, entry.exception.a)
+    end
+    return nothing
+end
+@noinline rce_fill_entry!(entry, a) = (fill!(entry.exception.b, a); nothing)
+@noinline function rce_fetches_entry(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fetch_entry!()
+    end
+    return a
+end
+@noinline function rce_fetches_pair(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fetch_pair!()
+    end
+    return a
+end
+@noinline function rce_fetches_each(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fetch_each!()
+    end
+    return a
+end
+@noinline function rce_passes_entry(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fill_entry!(first(current_exceptions()), a)
+    end
+    return a
+end
+# The error holds the array in something else, or the program also throws an error with a field of the same name.
+struct RCEAny <: Exception
+    held::Any
+end
+struct RCENumbered <: Exception
+    a::Int
+end
+@noinline function rce_held_in_tuple(x, a)
+    try
+        throw(RCEAny((x, 1)))
+    catch err
+        err isa RCEAny && fill!(err.held[1]::Vector{Float64}, a)
+    end
+    return a
+end
+@noinline function rce_held_as_argument(x, a)
+    try
+        Base.inferencebarrier(sin)(x)
+    catch err
+        err isa MethodError && fill!(err.args[1]::Vector{Float64}, a)
+    end
+    return a
+end
+@noinline function rce_same_field(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        x[10]
+    catch err
+        fill!(err.a::Vector{Float64}, a)
+    end
+    return a
+end
+# There is a method for each error.
+@noinline rce_handle!(::RCENumbered, a) = nothing
+@noinline rce_handle!(err::BoundsError, a) = (fill!(err.a::Vector{Float64}, a); nothing)
+@noinline rce_handle!(err::RCEHeld, a) = (fill!(err.b, a); nothing)
+@noinline rce_handle!(err::RCEBoth, a) = (fill!(err.b, a); nothing)
+@noinline function rce_method_of_bounds(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        x[10]
+    catch err
+        rce_handle!(err, a)
+    end
+    return a
+end
+@noinline function rce_method_of_either(x, a)
+    try
+        length(x) > 100 && throw(RCEHeld(x))
+        throw(RCEBoth(x, 1.0))
+    catch err
+        rce_handle!(err, a)
+    end
+    return a
+end
+# A helper fetches the error of its caller in a `catch` of its own, by a call that Julia resolves at run time.
+@noinline function rce_fetch_both_in_catch!()
+    try
+        error("second")
+    catch
+        Base.inferencebarrier(rce_fetch_both!)()
+    end
+    return nothing
+end
+@noinline function rce_fetches_untyped_in_catch(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fetch_both_in_catch!()
+    end
+    return a
+end
+# A helper puts the array into memory of its caller, and is called twice.
+@noinline rce_put_first!(r) = (r[] = (rce_first_error()::RCEBoth).b; nothing)
+@noinline rce_keep_twice!(r, s) = (rce_put_first!(r); rce_put_first!(s); nothing)
+@noinline function rce_fetches_twice(x, a)
+    r, s = Ref(zeros(3)), Ref(zeros(3))
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_keep_twice!(r, s)
+    end
+    fill!(s[], a)
+    return a
+end
+# The array in the error is another one with the same numbers.
+@noinline function rce_wrapped(x, a)
+    GC.@preserve x begin
+        y = unsafe_wrap(Array, pointer(x), length(x))
+        try
+            throw(RCEBoth(y, a))
+        catch err
+            err isa RCEBoth && fill!(err.b, err.a)
+        end
+    end
+    return a
+end
+# Julia knows neither the method nor what it returns.
+@noinline rce_array(err::RCEBoth) = err.b
+@noinline rce_array(err::RCEHeld) = err.b
+@noinline rce_array(err::BoundsError) = err.a::Vector{Float64}
+@noinline rce_array(::RCENumbered) = zeros(3)
+@noinline rce_fill_array!(@nospecialize(err), a) = (fill!(rce_array(err)::Vector{Float64}, a); nothing)
+@noinline function rce_array_by_method(x, a)
+    try
+        length(x) > 100 && x[200] > 0 && return a
+        throw(RCEBoth(x, a))
+    catch err
+        rce_fill_array!(err, a)
+    end
+    return a
+end
+@noinline function rce_field_by_latest(x, a)
+    try
+        length(x) > 100 && x[200] > 0 && return a
+        throw(RCEBoth(x, a))
+    catch err
+        fill!(Base.invokelatest(getproperty, err, :b)::Vector{Float64}, a)
+    end
+    return a
+end
+# A helper gets an entry of the list of errors.
+@noinline rce_fill_first!(entry, a) = (fill!(entry[1].b::Vector{Float64}, a); nothing)
+@noinline function rce_hands_on_entry(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_fill_first!(first(current_exceptions()), a)
+    end
+    return a
+end
+# The number is in the error that was caught first.
+@noinline function rce_number_in_errors()
+    for entry in current_exceptions()
+        entry.exception isa RCENumber && return entry.exception
+    end
+    return nothing
+end
+@noinline rce_fill_from_errors!(x) = (fill!(x, (rce_number_in_errors()::RCENumber).a); nothing)
+@noinline function rce_fill_in_catch!(x)
+    try
+        error("second")
+    catch
+        rce_fill_from_errors!(x)
+    end
+    return nothing
+end
+@noinline function rce_number_of_caller(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        rce_fill_in_catch!(x)
+    end
+    return a
+end
+@noinline function rce_number_of_first(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        try
+            error("second")
+        catch
+            rce_fill_from_errors!(x)
+        end
+    end
+    return a
+end
+# Helpers that call each other, or themselves.
+@noinline rce_put_even!(r, n) = (r[] = (rce_first_error()::RCEBoth).b; n > 0 && rce_put_odd!(r, n - 1); nothing)
+@noinline rce_put_odd!(r, n) = (n > 0 && rce_put_even!(r, n - 1); nothing)
+@noinline rce_put_both!(r, s) = (rce_put_even!(r, 2); rce_put_odd!(s, 1); nothing)
+@noinline function rce_helpers_in_turn(x, a)
+    r, s = Ref(zeros(3)), Ref(zeros(3))
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_put_both!(r, s)
+    end
+    fill!(s[], a)
+    return a
+end
+@noinline rce_put_again!(r, n) = (rce_put_first!(r); n > 0 && rce_put_again!(r, n - 1); nothing)
+@noinline function rce_helper_in_itself(x, a)
+    r = Ref(zeros(3))
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_put_again!(r, 2)
+    end
+    fill!(r[], a)
+    return a
+end
+# Julia knows a type of the field, but not which array it is.
+struct RCEAbstract <: Exception
+    b::AbstractVector{Float64}
+end
+@noinline rce_fill_field_b!(@nospecialize(err), a) = (fill!(err.b, a); nothing)
+@noinline function rce_abstract_field(x, a)
+    try
+        throw(RCEAbstract(x))
+    catch err
+        rce_fill_field_b!(err, a)
+    end
+    return a
+end
+# The helper that makes the call has no `catch`.
+@noinline rce_fetch_number_later!(x) = (Base.inferencebarrier(rce_fetch_number!)(x); nothing)
+@noinline function rce_fetches_number_later(x, a)
+    try
+        throw(RCENumber(a))
+    catch
+        rce_fetch_number_later!(x)
+    end
+    return a
+end
+# A helper gets the error, and then the array.
+@noinline rce_fill_any!(x::Vector{Float64}, a) = (fill!(x, a); nothing)
+@noinline rce_fill_any!(::RCEHeld, a) = nothing
+@noinline rce_fill_any!(::BoundsError, a) = nothing
+@noinline rce_fill_any!(::RCENumbered, a) = nothing
+@noinline rce_fill_any!(::RCENumber, a) = nothing
+@noinline rce_hand_any!(@nospecialize(val), a) = (rce_fill_any!(val, a); nothing)
+@noinline function rce_error_and_array(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        throw(RCEHeld(x))
+    catch err
+        rce_hand_any!(err, a)
+        rce_hand_any!(err.b, a)
+    end
+    return a
+end
+# The array comes from the error by the number of its field, or from a helper that may also return the error.
+@noinline function rce_field_by_number(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        throw(RCEHeld(x))
+    catch err
+        rce_fill_any!(getfield(err, 1), a)
+    end
+    return a
+end
+@noinline rce_unwrap(@nospecialize(err)) = err isa RCEHeld ? err.b : err
+@noinline function rce_field_or_error(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        throw(RCEHeld(x))
+    catch err
+        rce_fill_any!(rce_unwrap(err), a)
+    end
+    return a
+end
+const RCEWritesByMethod = Union{
+    typeof(rce_field_by_number), typeof(rce_field_or_error),
+    typeof(rce_array_by_method), typeof(rce_field_by_latest), typeof(rce_hands_on_entry), typeof(rce_number_of_caller),
+    typeof(rce_number_of_first), typeof(rce_helpers_in_turn), typeof(rce_helper_in_itself), typeof(rce_abstract_field),
+    typeof(rce_fetches_number_later), typeof(rce_error_and_array),
+}
+const RCEWritesFetched = Union{
+    typeof(rce_fetches_in_catch), typeof(rce_fetches_outer), typeof(rce_fetches_number), typeof(rce_fetches_number_below),
+    typeof(rce_fetches_into_ref), typeof(rce_fetches_into_ref_below), typeof(rce_fetches_untyped),
+    typeof(rce_fetches_untyped_below), typeof(rce_fetches_both_untyped), typeof(rce_fetches_array_untyped),
+    typeof(rce_fetches_number_untyped), typeof(rce_field_untyped), typeof(rce_field_untyped_below),
+    typeof(rce_fetches_in_foreach), typeof(rce_wrapped), typeof(rce_fetches_entry), typeof(rce_fetches_pair),
+    typeof(rce_fetches_each), typeof(rce_passes_entry), typeof(rce_held_in_tuple), typeof(rce_held_as_argument),
+    typeof(rce_same_field), typeof(rce_method_of_bounds), typeof(rce_method_of_either),
+    typeof(rce_fetches_untyped_in_catch), typeof(rce_fetches_twice),
+}
 const RCEWritesReviewed = Union{
     typeof(rce_other_error), typeof(rce_rethrown), typeof(rce_given_before_throw), typeof(rce_made_and_set),
     typeof(rce_helper_reads_and_throws), typeof(rce_helper_reads_and_logs), typeof(rce_gets_current),
@@ -541,7 +998,7 @@ const RCEWritesPlainly = Union{
     typeof(rce_throws_with_tuple),
 }
 const RCEWrites = Union{
-    RCEWritesBoth, RCEWritesPlainly, RCEWritesReviewed,
+    RCEWritesBoth, RCEWritesPlainly, RCEWritesReviewed, RCEWritesFetched, RCEWritesByMethod,
     typeof(rce_bounds), typeof(rce_own), typeof(rce_made_before), typeof(rce_helper_throws),
     typeof(rce_helper_writes), typeof(rce_stack), typeof(rce_untyped), typeof(rce_returned), typeof(rce_nested),
     typeof(rce_made_by_helper), typeof(rce_helper_reads), typeof(rce_returned_untyped), typeof(rce_passed_untyped),
@@ -751,7 +1208,176 @@ end
     end
     return a
 end
+# A helper fetches the error itself, and writes nothing into the array.
+const RCE_COUNT = Ref(0)
+@noinline rce_count_errors!() = (RCE_COUNT[] += length(current_exceptions()); nothing)
+@noinline function rce_counts_errors(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_count_errors!()
+    end
+    return a
+end
+@noinline function rce_count_in_catch!()
+    try
+        error("second")
+    catch
+        RCE_COUNT[] += length(current_exceptions())
+    end
+    return nothing
+end
+@noinline function rce_counts_in_catch(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_count_in_catch!()
+    end
+    return a
+end
+@noinline rce_count!(n) = (RCE_COUNT[] += n; nothing)
+@noinline function rce_counts_untyped(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        Base.inferencebarrier(rce_count!)(1)
+    end
+    return a
+end
+@noinline rce_name_fetched!(r) = (r[] = string(nameof(typeof(rce_first_error()))); nothing)
+@noinline function rce_names_fetched(x, a)
+    r = Ref("")
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_name_fetched!(r)
+    end
+    isempty(r[]) && return zero(a)
+    return a
+end
+@noinline rce_look_and_fetch(x) = (RCE_COUNT[] += length(x) + length(current_exceptions()); nothing)
+@noinline function rce_looks_and_fetches(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_look_and_fetch(x)
+    end
+    return a
+end
+@noinline function rce_keeps_fetched(x, a)
+    r = Ref(zeros(3))
+    try
+        throw(RCEHeld(x))
+    catch
+        rce_keep_fetched!(r)
+    end
+    length(r[]) == 3 || return zero(a)
+    return a
+end
+@noinline function rce_prints_length(x, a)
+    try
+        x[10]
+    catch
+        println(devnull, "failed ", length(x))
+    end
+    return a
+end
+# The program has dropped the error with the array before, or catches it later.
+@noinline function rce_fetches_own_error(x, a)
+    y = zeros(3)
+    try
+        x[10]
+    catch
+    end
+    try
+        throw(RCEHeld(y))
+    catch
+        fill!((rce_first_error()::RCEHeld).b, a)
+    end
+    return length(y) == 3 ? a : zero(a)
+end
+@noinline rce_call_untyped(n) = (Base.inferencebarrier(rce_count!)(n); nothing)
+@noinline function rce_calls_before_try(x, a)
+    rce_call_untyped(1)
+    try
+        x[10]
+    catch
+    end
+    return a
+end
+@noinline function rce_calls_after_try(x, a)
+    try
+        x[10]
+    catch
+    end
+    rce_call_untyped(1)
+    return a
+end
+@noinline function rce_length_or_errors(x)
+    return try
+        length(x)
+    catch
+        length(current_exceptions())
+    end
+end
+@noinline function rce_reads_before_try(x, a)
+    n = rce_length_or_errors(x)
+    try
+        x[10]
+    catch
+    end
+    return n == 3 ? a : zero(a)
+end
+# Only the method for an error that is never thrown would write.
+@noinline rce_look_at!(::RCENumbered, a) = nothing
+@noinline rce_look_at!(::RCEHeld, a) = nothing
+@noinline rce_look_at!(::RCENumber, a) = nothing
+@noinline rce_look_at!(err::BoundsError, a) = (fill!(err.a::Vector{Float64}, a); nothing)
+@noinline function rce_method_not_met(x, a)
+    try
+        length(x) > 100 && throw(RCENumbered(1))
+        throw(RCEHeld(x))
+    catch err
+        rce_look_at!(err, a)
+    end
+    return a
+end
+# LLVM copies the head of the loop, which enters the `try`.
+@noinline function rce_tries_until_error(x, a)
+    while true
+        try
+            x[10]
+        catch
+            break
+        end
+    end
+    rce_call_untyped(1)
+    return a
+end
+# The function writes into a copy, or writes what is no derivative.
+@noinline function rce_writes_copy(x, a)
+    y = Base.inferencebarrier(x)[1:2]::Vector{Float64}
+    y[1] = a
+    return y[1]
+end
+@noinline rce_shift_and_count!(x) = (x[1] = x[2] - 10; RCE_COUNT[] += length(current_exceptions()); nothing)
+@noinline function rce_shifts_and_counts(x, a)
+    try
+        x[10]
+    catch
+        rce_shift_and_count!(x)
+    end
+    return a
+end
+const RCEReadsFetched = Union{
+    typeof(rce_writes_copy), typeof(rce_shifts_and_counts),
+    typeof(rce_method_not_met), typeof(rce_tries_until_error), typeof(rce_prints_length), typeof(rce_fetches_own_error), typeof(rce_calls_before_try), typeof(rce_calls_after_try),
+    typeof(rce_reads_before_try),
+    typeof(rce_counts_errors), typeof(rce_counts_in_catch), typeof(rce_counts_untyped), typeof(rce_names_fetched),
+    typeof(rce_looks_and_fetches), typeof(rce_keeps_fetched),
+}
 const RCEReads = Union{
+    RCEReadsFetched,
     typeof(rce_named_length), typeof(rce_undone_last), typeof(rce_undone_sum),
     typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named), typeof(rce_reads_current), typeof(rce_counted),
     typeof(rce_both_read), typeof(rce_both_logged), typeof(rce_held_kept), typeof(rce_both_kept),
@@ -830,6 +1456,12 @@ end
             rce_other_error, rce_rethrown, rce_given_before_throw, rce_made_and_set, rce_helper_reads_and_throws,
             rce_helper_reads_and_logs, rce_gets_current, rce_throws_after_address,
             rce_mixes_old, rce_assigned_before_throw, rce_kept_before_throw,
+            rce_fetches_in_catch, rce_fetches_outer, rce_fetches_number, rce_fetches_number_below, rce_fetches_into_ref,
+            rce_fetches_into_ref_below, rce_fetches_untyped, rce_fetches_untyped_below, rce_fetches_both_untyped,
+            rce_fetches_array_untyped, rce_fetches_number_untyped, rce_field_untyped, rce_field_untyped_below,
+            rce_fetches_in_foreach, rce_wrapped, rce_fetches_entry, rce_fetches_pair, rce_fetches_each, rce_passes_entry,
+            rce_held_in_tuple, rce_held_as_argument, rce_same_field, rce_method_of_bounds, rce_method_of_either,
+            rce_fetches_untyped_in_catch, rce_fetches_twice,
         )
         result, _ = rce_run(how, f)
         # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
@@ -847,6 +1479,8 @@ end
             rce_prints, rce_both_read, rce_both_logged, rce_held_kept, rce_both_kept, rce_throws_after_reset, rce_throws_copy,
             rce_throws_message, rce_undone, rce_throws_in_finally, rce_named, rce_reads_current, rce_counted,
             rce_named_length, rce_undone_last, rce_undone_sum,
+            rce_counts_errors, rce_counts_in_catch, rce_counts_untyped, rce_names_fetched, rce_looks_and_fetches, rce_keeps_fetched,
+            rce_prints_length, rce_fetches_own_error, rce_calls_before_try, rce_calls_after_try, rce_reads_before_try,
         )
         result, constant = Base.CoreLogging.with_logger(() -> rce_run(how, f), Base.CoreLogging.NullLogger())
         # From Julia 1.12 on, a helper gets the array and the number in two arguments, and the number may come from anywhere.
@@ -858,9 +1492,35 @@ end
         # From a tuple, any write gives the array a shadow, whatever number it writes. On Julia 1.10, LLVM removes the tuple
         # of `rce_beside`.
         writes = (undone || f in (rce_throws_after_reset, rce_held_kept, rce_both_kept)) && how !== rce_direct
-        # So does an error that a helper returns into the stack frame of the function.
-        @test constant skip = cautious || writes || f === rce_reads_current && how !== rce_direct
+        # So does an error that a helper returns into the stack frame of the function, or what a helper takes out of the list of
+        # `current_exceptions()`, as Julia does not know its type.
+        fetched = f in (rce_reads_current, rce_counts_untyped, rce_names_fetched, rce_looks_and_fetches, rce_keeps_fetched)
+        @test constant skip = cautious || writes || fetched && how !== rce_direct
     end
+end
+
+@testset "A rule whose function writes by a method that Julia looks up ($how)" for how in (rce_tuple, rce_direct)
+    @testset "$f" for f in (
+            rce_array_by_method, rce_field_by_latest, rce_hands_on_entry, rce_number_of_caller, rce_number_of_first,
+            rce_helpers_in_turn, rce_helper_in_itself, rce_abstract_field, rce_fetches_number_later, rce_error_and_array,
+            rce_field_by_number, rce_field_or_error,
+        )
+        @test rce_run(how, f)[1] == (how === rce_direct ? RCEStorageError : [1.5, 5.5, 0.0])
+    end
+    @testset "$f" for f in (rce_method_not_met, rce_tries_until_error, rce_writes_copy, rce_shifts_and_counts)
+        result, constant = rce_run(how, f)
+        @test result == [60.0, 1.0, 0.0]
+        # From a tuple, any write gives the array a shadow, and so does a method that Julia looks up.
+        @test constant skip = how !== rce_direct && f !== rce_tries_until_error
+    end
+end
+
+# The function writes, but nothing reads the array afterwards, so the rule needs no shadow.
+rce_unread(f, q, d) = q[1] * f(d, q[2])
+@testset "Nothing reads what a method wrote ($f)" for f in (rce_method_of_bounds, rce_method_of_either, rce_method_not_met)
+    q, dq = [1.5, 0.5], zeros(2)
+    autodiff(Reverse, Const(rce_unread), Active, Const(f), Duplicated(q, dq), Const([10.0, 20.0, 30.0]))
+    @test dq == [0.5, 1.5]
 end
 
 @testset "The rule and the later read get the array without a shadow ($how)" for how in (rce_with_number, rce_in_constant_ref)
