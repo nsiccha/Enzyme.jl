@@ -127,6 +127,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   assigned inside the `try`, or if the function also reads it from a `Vector{Any}`, or
   from a list or an object that it made itself. On Julia 1.10, this also happens if the
   array comes in a struct that another function returned.
+- Reverse no longer copies a `Const` array on every call because another call of the same function passes active data in its
+  place, also if that function calls itself, as `Base.mapreduce_impl` does. A loop that sums `abs2(X[i, j] - m[i, j])` for
+  each column with `mapreduce_impl`, called once with `X` and `m` and elsewhere with the two exchanged, made a zero-filled
+  copy of the whole constant matrix for each column, even where the second call never ran. The gradient was right. The calls
+  that pass constant data are now differentiated through a copy of the function that calls itself. Check for
+  `recursive_constant_callers` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
