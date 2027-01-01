@@ -4128,6 +4128,7 @@ include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
 include("compiler/property_calls.jl")
 include("compiler/opaque_closures.jl")
+include("compiler/rule_dispatches.jl")
 include("compiler/world_calls.jl")
 include("compiler/swallowed_errors.jl")
 include("compiler/error_only_callees.jl")
@@ -4359,8 +4360,10 @@ function enzyme!(
         enzyme_ctx.const_read_plan = plan_const_args(primalf, TT, boxedArgs, enzyme_ctx)
     end
     # With runtime activity, only for what a caller got from an error that it caught.
-    (!runtimeActivity || !isempty(read_later)) &&
+    if !runtimeActivity || !isempty(read_later)
+        resolve_rule_dispatches!(mod, primalf, args_activity, read_later, runtimeActivity, mode)
         mark_constant_storage!(mod, primalf, args_activity, read_later, runtimeActivity)
+    end
     mark_caught_error_stores!(mod, primalf, args_activity, read_later, runtimeActivity)
     mark_overwritten_reads!(mod, primalf, args_activity)
     # After the passes above, so that they see each slot as the function uses it. Not for a derivative that may

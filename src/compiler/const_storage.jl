@@ -489,6 +489,9 @@ the stack. A store of such a pointer into an object with other names then counts
 With `dispatched`, the only stores are the dynamic calls that get the object and may get an active
 number: what the method does with them is not known here (`hand_to_dispatch!`). `StorageUse.late_at` then
 has the places that are read, not those where the store leaves something.
+
+`rule_dispatches` gets the calls in the functions of custom rules that Julia resolves at run time and that may write to
+the object, or return a part of it (`resolve_rule_dispatches!`).
 """
 struct StorageSummaries
     known::KnownStorageUses
@@ -509,26 +512,27 @@ struct StorageSummaries
     choices::Bool
     bodies::Union{Nothing, StorageSummaries}
     dispatched::Bool
+    rule_dispatches::Union{Nothing, Vector{LLVM.CallInst}}
 end
 StorageSummaries(
     direct::Bool = false; copies_only::Bool = false, rules::Int = RULES_FOLLOWED, headers::Bool = direct,
     copies::Dict{Tuple{LLVM.Value, Int}, Int} = Dict{Tuple{LLVM.Value, Int}, Int}(), choices::Bool = false,
-    dispatched::Bool = false,
+    dispatched::Bool = false, rule_dispatches::Union{Nothing, Vector{LLVM.CallInst}} = nothing,
 ) = StorageSummaries(
     KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies, Dict{Int, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing, choices,
     rules == RULE_BODIES ? StorageSummaries(direct; copies_only, headers, copies, choices) :
         rules == RULE_RESULTS || (rules == RULES_FOLLOWED && direct && !copies_only) ?
-        StorageSummaries(direct; copies_only, headers, copies, choices, rules = IN_RULE) : nothing,
-    dispatched,
+        StorageSummaries(direct; copies_only, headers, copies, choices, rules = IN_RULE, rule_dispatches) : nothing,
+    dispatched, rule_dispatches,
 )
 
 # The summaries for a walk of memory that the function makes (`filled_from_active`). They share
 # what such walks found in callees.
 origin_summaries(summaries::StorageSummaries, origins::ActiveOrigins)::StorageSummaries = StorageSummaries(
     origins.known, origins.open, false, origins.recursive, origins.copies, Dict{Int, Int}(), false, RULES_FOLLOWED, Ref(false), true, Ref(false),
-    Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false, nothing, false,
+    Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(), summaries.rounds, origins, false, nothing, false, nothing,
 )
 
 # Whether a read at `read_at` may miss what was stored at `written` (`StorageSummaries`).
@@ -3501,12 +3505,22 @@ function hand_slot_to_dispatch!(
                     op == ptr && push!(positions, i)
                 end
                 isempty(positions) && continue
+                note_rule_dispatch!(summaries, user, positions, true)
+                summaries.dispatched || continue
                 for (at, path) in held
                     hand_to_dispatch!(use, user, positions, path, gutils, summaries, place_in_memory(at, path))
                 end
             end
         end
     end
+    return nothing
+end
+
+# Record in `summaries.rule_dispatches` that `call` gets the object at `positions`, or memory that holds it `beside` other
+# data.
+function note_rule_dispatch!(summaries::StorageSummaries, call::LLVM.CallInst, positions::Vector{Int}, beside::Bool)::Nothing
+    found = summaries.rule_dispatches
+    (found !== nothing && summaries.rules == IN_RULE && may_change_in_rule(call, positions, beside)) && push!(found, call)
     return nothing
 end
 
@@ -4790,7 +4804,8 @@ function follow_slots!(
                     known_by_address(held, from) && push!(by_address, inst)
             end
             moved === nothing || empty!(moved)
-            summaries.dispatched && hand_slot_to_dispatch!(use, slot, held, gutils, summaries, dead)
+            (summaries.dispatched || summaries.rule_dispatches !== nothing) &&
+                hand_slot_to_dispatch!(use, slot, held, gutils, summaries, dead)
             (unseen === nothing || summaries.dispatched && is_dispatch(unseen)) && continue
             # A second walk follows these (`follow_memory!`).
             (
@@ -7473,6 +7488,7 @@ function call_storage_use!(
         hand_to_dispatch!(use, user, positions, path, gutils, summaries)
         return nothing
     end
+    note_rule_dispatch!(summaries, user, positions, false)
     blas = isa(called, LLVM.Function) ? blas_operands(user, called, positions) : nothing
     if blas === nothing
         # Code without a body may read what the pointer reaches. For where numbers come from, it
