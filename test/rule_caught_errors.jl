@@ -672,8 +672,21 @@ end
     end
     return a
 end
+# Julia puts the number of elements into a box for the error.
+struct RCECounted <: Exception
+    b::Vector{Float64}
+    n::Any
+end
+@noinline rce_throws_count(x) = throw(RCECounted(x, length(x)))
+@noinline function rce_counted(x, a)
+    try
+        length(x) > 1 && rce_throws_count(x)
+    catch
+    end
+    return a
+end
 const RCEReads = Union{
-    typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named), typeof(rce_reads_current),
+    typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named), typeof(rce_reads_current), typeof(rce_counted),
     typeof(rce_both_read), typeof(rce_both_logged), typeof(rce_held_kept), typeof(rce_both_kept),
     typeof(rce_throws_after_reset), typeof(rce_throws_copy), typeof(rce_throws_message),
     typeof(rce_checks), typeof(rce_ignores), typeof(rce_looks), typeof(rce_finally), typeof(rce_logs), typeof(rce_logs_array),
@@ -764,10 +777,12 @@ end
     @testset "$f" for f in (
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,
             rce_prints, rce_both_read, rce_both_logged, rce_held_kept, rce_both_kept, rce_throws_after_reset, rce_throws_copy,
-            rce_throws_message, rce_undone, rce_throws_in_finally, rce_named, rce_reads_current,
+            rce_throws_message, rce_undone, rce_throws_in_finally, rce_named, rce_reads_current, rce_counted,
         )
         result, constant = Base.CoreLogging.with_logger(() -> rce_run(how, f), Base.CoreLogging.NullLogger())
-        @test result == [60.0, 1.0, 0.0]
+        # From Julia 1.12 on, a helper gets the array and the number in two arguments, and the number may come from anywhere.
+        split = f === rce_undone && VERSION >= v"1.12-" && how in (rce_direct, rce_beside)
+        @test result == [60.0, 1.0, 0.0] || split && result == RCEStorageError
         # The macro catches the error of a forced bounds check of `x[1]`, which holds the memory of the array since Julia 1.11.
         cautious = f === rce_logs_array && VERSION >= v"1.11-" && Base.JLOptions().check_bounds == 1
         # From a tuple, any write gives the array a shadow, whatever number it writes. On Julia 1.10, LLVM removes the tuple

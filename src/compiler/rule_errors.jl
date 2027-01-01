@@ -428,7 +428,10 @@ function writes_before_throw(
     is_block_copy(inst) && return !in_new_memory(inst.arguments[1])
     callee = inst.called_operand
     rule_dispatch_operands(inst) === nothing || return !makes_exception(inst)
-    (isa(callee, LLVM.Function) && !isempty(callee.blocks)) || return writes_memory(inst) && !throws_error(inst)
+    if !isa(callee, LLVM.Function) || isempty(callee.blocks)
+        # `jl_box_int64` and the like only make an object, such as the value in an `InexactError`.
+        return writes_memory(inst) && !throws_error(inst) && !startswith(public_runtime_name(called_function_name(inst)), "jl_box_")
+    end
     # Such as `throw_boundserror`, which only makes the error.
     (callee in seen || !(callee in readers) && !gets_memory(inst)) && return false
     push!(seen, callee)
@@ -438,14 +441,15 @@ function writes_before_throw(
     return false
 end
 
-# Whether `call` may get a pointer to memory of the program, other than to a number.
+# Whether `call` may get a pointer to memory of the program, other than to a number or a text.
 function gets_memory(call::LLVM.CallInst)::Bool
     for arg in call.arguments
         (isa(arg, LLVM.Constant) || isa(arg.value_type, LLVM.FloatingPointType) || is_task_memory(arg)) && continue
         # Julia 1.10 passes a `Ptr` as an integer.
         isa(arg.value_type, LLVM.PointerType) || return true
         T = abs_typeof(arg, enzyme_context())[2]
-        T !== nothing && T <: Number || return true
+        # Julia 1.12 loads a text that the code contains from a global variable.
+        T !== nothing && T <: Union{Number, String, Symbol} || return true
     end
     return false
 end
