@@ -4642,6 +4642,7 @@ function enzyme!(
             LLVM.erase!(fn)
         end
         unmark_constant_storage!(mod, mode)
+        forget_rule_bodies!(enzyme_ctx)
         unmark_lost_updates!(mod)
         unmark_returned_slot_reads!(mod)
         type_repeated_tape_reads!(mod)

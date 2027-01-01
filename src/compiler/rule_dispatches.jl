@@ -3,8 +3,9 @@
 # In differentiated code, the method that such a call reaches gets a derivative of its own when the program runs, and
 # that has the checks of `Const` data (`hand_to_dispatch!`). No derivative is made of the function of a custom rule, so
 # what a method wrote there into a `Const` array was not seen, and its derivative was lost without an error. Here the
-# method is looked up when the derivative is compiled, from the types of what the call gets. Its code replaces the
-# call, and the checks see what it does.
+# method is looked up when the derivative is compiled, from the types of what the call gets. This is done in a copy of
+# the module, where its code replaces the call (`resolve_rule_dispatches!`). The checks read the functions of custom rules
+# there (`rule_body`). The code that runs still resolves its calls itself: a function can define a method and then call it.
 
 """
     KnownArgument{v}
@@ -22,43 +23,52 @@ into it. `Invoked` is the signature given to `invoke`, or `Nothing` for an ordin
 """
 struct RuleCall{Sig <: Tuple, Invoked} end
 
-# The most operands that a `RuleCall` takes.
-const MAX_RULE_CALL_OPERANDS = 32
+# The most operands that a `RuleCall` takes. Julia leaves the types of up to 32 arguments open, and `rule_result` has two
+# more.
+const MAX_RULE_CALL_OPERANDS = 30
 
 # Each number of operands has a method of its own. In one for all, Julia puts the operands into a tuple that it reads
 # through its runtime, where the checks do not follow them.
 for n in 1:MAX_RULE_CALL_OPERANDS
     given = [Symbol(:x, i) for i in 1:n]
+    untyped = [:(@nospecialize($x)) for x in given]
     known = [:(rule_argument(fieldtype(Sig, $i), $(given[i]))) for i in 1:n]
-    @eval @noinline function (::RuleCall{Sig, Invoked})($([:(@nospecialize($x)) for x in given]...)) where {Sig, Invoked}
-        result = if Invoked === Nothing
+    # What the method returns, with its type.
+    @eval @inline function rule_result(::RuleCall{Sig, Invoked}, $(untyped...)) where {Sig, Invoked}
+        return if Invoked === Nothing
             @inline $(known[1])($(known[2:end]...))
         else
             @inline invoke($(known[1]), Invoked, $(known[2:end]...))
         end
-        # The caller expects an object, also for a number.
-        return Base.compilerbarrier(:type, result)
     end
+    # The caller expects an object, also for a number.
+    @eval @noinline (call::RuleCall)($(untyped...)) = Base.compilerbarrier(:type, @inline rule_result(call, $(given...)))
 end
 
 @inline rule_argument(::Type{KnownArgument{v}}, @nospecialize(x)) where {v} = v
 @inline rule_argument(::Type{Any}, @nospecialize(x)) = x
 @inline rule_argument(::Type{T}, @nospecialize(x)) where {T} = x::T
 
-# Builtins that read or write a part of an object, by the name of their function in Julia's runtime. Compiled code only
-# calls that if it does not know the type of the object or which part it is.
-const PART_BUILTINS = Dict{String, Core.Builtin}(
+# Builtins that read or write a part of an object, or call a method, by the name of their function in Julia's runtime.
+# Compiled code only calls that if it does not know a type, or which part or method it is. Since Julia 1.12, `arrayref`
+# and `arrayset` are ordinary functions.
+const RULE_BUILTINS = Dict{String, Core.Builtin}(
     "jl_f_" * rstrip(string(name), '!') => getfield(Core, name) for name in (
             :getfield, :setfield!, :swapfield!, :modifyfield!, :replacefield!, :setfieldonce!, :arrayref, :arrayset,
             :memoryrefget, :memoryrefset!, :memoryrefswap!, :memoryrefmodify!, :memoryrefreplace!, :memoryrefsetonce!,
-        ) if isdefined(Core, name)
+            :invoke, :_apply_iterate,
+        ) if isdefined(Core, name) && getfield(Core, name) isa Core.Builtin
 )
 
-# The first operand of `call` that it hands to a method or to one of `PART_BUILTINS`, and that builtin, or `nothing`
+# The first operand of `call` that it hands to a method or to one of `RULE_BUILTINS`, and that builtin, or `nothing`
 # if `call` is no such call.
-function rule_dispatch_operands(call::LLVM.CallInst)::Union{Nothing, Tuple{Int, Union{Nothing, Core.Builtin}}}
+function rule_dispatch_operands(@nospecialize(call::LLVM.Value))::Union{Nothing, Tuple{Int, Union{Nothing, Core.Builtin}}}
+    isa(call, LLVM.CallInst) || return nothing
+    name = runtime_callee_name(call)
+    # The method is that of another world, which is not known here.
+    name in ("jl_f_invoke_in_world", "jl_f__call_in_world") && return nothing
     is_dispatch(call) && return first(dynamic_call_operands(call)::Tuple{Int, Bool}), nothing
-    builtin = get(PART_BUILTINS, runtime_callee_name(call), nothing)
+    builtin = get(RULE_BUILTINS, name, nothing)
     return builtin === nothing ? nothing : (3, builtin)
 end
 
@@ -117,6 +127,8 @@ function rule_operand_type(
     while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
         val = val.operands[1]
     end
+    R = rule_result_type(val, enzyme_ctx)
+    R === nothing || return R
     val in seen && return Union{}
     push!(seen, val)
     sources = rule_operand_sources(val)
@@ -131,6 +143,17 @@ function rule_operand_type(
     return found
 end
 
+# The type of what `val`, a call of the code of a `RuleCall`, returns, and `nothing` for anything else. That code does
+# not say it.
+function rule_result_type(@nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext)::Union{Nothing, Type}
+    (isa(val, LLVM.CallInst) && isa(val.called_operand, LLVM.Function)) || return nothing
+    mi, _ = enzyme_custom_extract_mi(val.called_operand, false)
+    mi === nothing && return nothing
+    types = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
+    types[1] <: RuleCall || return nothing
+    return Core.Compiler.return_type(Tuple{typeof(rule_result), types...}, enzyme_ctx.world)
+end
+
 # The values that `val` can be, or none if they are not all known.
 function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value}
     sources = LLVM.Value[]
@@ -141,8 +164,10 @@ function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value
         i = findfirst(==(val), collect(fn.parameters))::Int
         calls = LLVM.CallInst[]
         direct_call_sites!(calls, fn, fn.parent) || return sources
+        ruled = custom_rule_callee(fn)
         for call in calls
-            push!(sources, call.arguments[i])
+            # A helper without a rule may get something else from the differentiated code.
+            (ruled || may_run_in_rule(call.parent.parent)) && push!(sources, call.arguments[i])
         end
     elseif isa(val, LLVM.CallInst)
         fn = val.called_operand
@@ -175,6 +200,7 @@ end
 function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{Nothing, Type}
     first, builtin = rule_dispatch_operands(call)::Tuple{Int, Union{Nothing, Core.Builtin}}
     args = call.arguments
+    length(args) - first + 2 > MAX_RULE_CALL_OPERANDS && return nothing
     signature = Any[]
     types = Any[]
     if builtin !== nothing
@@ -184,7 +210,7 @@ function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{N
     for i in first:length(args)
         known, object = absint(args[i], enzyme_ctx)
         object = known ? unbind(object) : nothing
-        if known && (isa(object, Symbol) || isbits(object))
+        if known && (isa(object, Union{Symbol, Type}) || isbits(object))
             push!(signature, KnownArgument{object})
             push!(types, Core.Typeof(object))
         else
@@ -197,7 +223,11 @@ function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{N
     F = types[1]
     F === Any && return nothing
     # Without all types, a call of a builtin stays what it is.
-    F <: Core.Builtin && return Any in types ? nothing : RuleCall{Tuple{signature...}, Nothing}
+    if F <: Core.Builtin
+        # `invoke` names the types itself.
+        named = F === typeof(Core.invoke) && length(types) > 2 && types[2] !== Any && signature[3] <: KnownArgument
+        return named || !(Any in types) ? RuleCall{Tuple{signature...}, Nothing} : nothing
+    end
     F <: Core.OpaqueClosure && return nothing
     method = rule_method(Tuple{types...}, enzyme_ctx)
     invoked = invoked_instance(call, enzyme_ctx)
@@ -227,92 +257,6 @@ function invoked_instance(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union
     return isa(mi, Core.MethodInstance) ? mi : nothing
 end
 
-# Whether `fn` only runs in the function of a custom rule.
-function runs_only_in_rules(fn::LLVM.Function, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
-    (custom_rule_callee(fn) || fn in seen) && return true
-    push!(seen, fn)
-    callers = LLVM.Function[]
-    (push_callers!(callers, fn) && !isempty(callers)) || return false
-    for caller in callers
-        runs_only_in_rules(caller, seen) || return false
-    end
-    return true
-end
-
-"""
-    separate_rule_callees!(mod, calls)::Bool
-
-Give the functions with a custom rule a copy of each function that has one of `calls`, or leads to one, and that
-other code calls, too. The derivative is made from the body of such a function for the other code, where these calls
-have rules of their own. Returns whether there is a new copy.
-"""
-function separate_rule_callees!(mod::LLVM.Module, calls::Vector{LLVM.CallInst})::Bool
-    leads = Set{LLVM.Function}()
-    todo = LLVM.Function[]
-    for call in calls
-        fn = call.parent.parent
-        runs_only_in_rules(fn) || push!(todo, fn)
-    end
-    isempty(todo) && return false
-    while !isempty(todo)
-        fn = pop!(todo)
-        (fn in leads || custom_rule_callee(fn)) && continue
-        push!(leads, fn)
-        push_callers!(todo, fn)
-    end
-    budget = READONLY_COPY_FLOOR
-    recursive = Dict{LLVM.Function, Bool}()
-    changed = false
-    for rule in collect(LLVM.Function, mod.functions)
-        (custom_rule_callee(rule) && !isempty(rule.blocks)) || continue
-        for fn in functions_below(rule)
-            (fn in leads && !runs_only_in_rules(fn)) || continue
-            n = instruction_count(fn)
-            (n > budget || calls_itself(fn, recursive)) && continue
-            sites = LLVM.CallInst[]
-            direct_call_sites!(sites, fn, mod)
-            filter!(in_rules_only, sites)
-            isempty(sites) && continue
-            budget -= n
-            # Both functions stay in the module, so its debug information is copied too.
-            dup = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
-            dup.linkage = LLVM.Linkage.Internal
-            withdraw_shared_callee!(dup, "a copy for the function of a custom rule")
-            for site in sites
-                site.called_function = dup
-            end
-            changed = true
-        end
-    end
-    return changed
-end
-
-in_rules_only(call::LLVM.CallInst)::Bool = runs_only_in_rules(call.parent.parent)
-
-# The functions with a body that `rule` reaches through direct calls, each after those that call it, unless they
-# call each other.
-function functions_below(rule::LLVM.Function)::Vector{LLVM.Function}
-    done = LLVM.Function[]
-    seen = Set{LLVM.Function}()
-    todo = Tuple{LLVM.Function, Bool}[(rule, false)]
-    while !isempty(todo)
-        fn, visited = pop!(todo)
-        if visited
-            push!(done, fn)
-            continue
-        end
-        fn in seen && continue
-        push!(seen, fn)
-        push!(todo, (fn, true))
-        for bb in fn.blocks, inst in bb.instructions
-            isa(inst, LLVM.CallInst) || continue
-            called = inst.called_operand
-            isa(called, LLVM.Function) && !isempty(called.blocks) && !(called in seen) && push!(todo, (called, false))
-        end
-    end
-    return reverse!(done)
-end
-
 # Whether the function of a custom rule in `mod` may have a call that Julia resolves at run time.
 function dispatches_in_rule(mod::LLVM.Module)::Bool
     for name in ("julia.call", "julia.call2")
@@ -331,83 +275,145 @@ const MAX_RULE_DISPATCH_ROUNDS = 8
 """
     resolve_rule_dispatches!(mod, primalf, args_activity, read_later, only_read_later, mode)
 
-Replace the calls that Julia resolves at run time in the functions of custom rules by the code of the methods that they
-reach, where these are known. This is for the calls that get an object of a `Const` argument that
-`mark_constant_storage!` checks next, and may write to it or return a part of it (`may_change_in_rule`). The other
-arguments are those of that function.
+Give the checks that follow a copy of `mod` (`EnzymeContext.rule_bodies`), in which the calls that Julia resolves at run
+time in the functions of custom rules are direct calls of the methods that they reach, where these are known. This is for
+the calls that get an object of a `Const` argument that `mark_constant_storage!` checks, and may write to it or return a
+part of it (`may_change_in_rule`). Without one, there is no copy. The other arguments are those of that function.
 """
 function resolve_rule_dispatches!(
         mod::LLVM.Module, primalf::LLVM.Function, args_activity::Vector{API.CDIFFE_TYPE},
         read_later::Vector{Pair{Int, Tuple}}, only_read_later::Bool, mode::API.CDerivativeMode,
     )::Nothing
     dispatches_in_rule(mod) || return nothing
-    constants = LLVM.Argument[]
+    constants = Int[]
     for (n, (p, act)) in enumerate(zip(primalf.parameters, args_activity))
         (act == API.DFT_CONSTANT && holds_pointer(p.value_type)) || continue
-        only_read_later && isempty(read_places(read_later, n)) || push!(constants, p)
+        only_read_later && isempty(read_places(read_later, n)) || push!(constants, n)
     end
+    isempty(rule_dispatches(primalf, constants)) && return nothing
     enzyme_ctx = enzyme_context()
+    # The copy is no part of what this compilation links.
+    nested_cache = copy(enzyme_ctx.nested_cache)
+    imported_thunks = copy(enzyme_ctx.imported_thunks)
+    bodies = copy(mod)
+    primal = bodies.functions[primalf.name]
     functions = Dict{Type, Union{Nothing, String}}()
     for _ in 1:MAX_RULE_DISPATCH_ROUNDS
-        calls = rule_dispatches(primalf, constants)
-        isempty(calls) && return nothing
-        separate_rule_callees!(mod, calls) && (calls = rule_dispatches(primalf, constants))
-        # Linking a module can merge functions of `mod`, so the calls are looked for again after that.
-        emitted = false
-        for call in calls
-            T = in_rules_only(call) ? rule_call_type(call, enzyme_ctx) : nothing
-            (T === nothing || haskey(functions, T)) && continue
-            functions[T] = rule_call_function!(mode, mod, T, length(T.parameters[1].parameters))
-            emitted = true
-        end
-        emitted && (calls = rule_dispatches(primalf, constants))
         replaced = false
-        for call in calls
-            T = in_rules_only(call) ? rule_call_type(call, enzyme_ctx) : nothing
-            name = T === nothing ? nothing : get(functions, T, nothing)
-            name === nothing && continue
-            replaced |= call_directly!(call, mod.functions[name])
+        for call in rule_dispatches(primal, constants)
+            T = rule_call_type(call, enzyme_ctx)
+            T === nothing && continue
+            haskey(functions, T) || (functions[T] = rule_call_function!(mode, bodies, T, length(T.parameters[1].parameters)))
+            name = functions[T]
+            # The code of the method can itself have the same call, if Julia does not know the method there either.
+            (name === nothing || call.parent.parent.name == name) && continue
+            replaced |= call_directly!(call, bodies.functions[name])
         end
-        replaced || return nothing
+        replaced || break
     end
+    enzyme_ctx.nested_cache = nested_cache
+    enzyme_ctx.imported_thunks = imported_thunks
+    enzyme_ctx.rule_bodies = bodies
+    return nothing
+end
+
+# The function whose body says what `fn` does in a custom rule (`resolve_rule_dispatches!`).
+function rule_body(fn::LLVM.Function)::LLVM.Function
+    bodies = enzyme_context().rule_bodies
+    bodies === nothing && return fn
+    functions = (bodies::LLVM.Module).functions
+    # What came into the module after the copy was made is not there.
+    return haskey(functions, fn.name) ? functions[fn.name] : fn
+end
+
+function forget_rule_bodies!(enzyme_ctx::EnzymeContext)::Nothing
+    bodies = enzyme_ctx.rule_bodies
+    bodies === nothing && return nothing
+    enzyme_ctx.rule_bodies = nothing
+    dispose(bodies::LLVM.Module)
     return nothing
 end
 
 # The calls in question, in the order in which the walk meets them.
-function rule_dispatches(primalf::LLVM.Function, constants::Vector{LLVM.Argument})::Vector{LLVM.CallInst}
+function rule_dispatches(primalf::LLVM.Function, constants::Vector{Int})::Vector{LLVM.CallInst}
     found = LLVM.CallInst[]
     summaries = StorageSummaries(true; rule_dispatches = found)
-    for p in constants
-        storage_use(LLVM.Value[p], primalf, nothing, summaries)
+    for n in constants
+        storage_use(LLVM.Value[primalf.parameters[n]], primalf, nothing, summaries)
     end
     return unique!(found)
 end
 
-# The name of the function in `mod` that has the code of `T`, a `RuleCall` for `n` operands.
-function rule_call_function!(mode::API.CDerivativeMode, mod::LLVM.Module, @nospecialize(T::Type), n::Int)::String
+# The name of the function in `mod` that has the code of `T`, a `RuleCall` for `n` operands, or `nothing` if Enzyme cannot
+# compile it. The program only runs it if the rule does, and does not need it here.
+function rule_call_function!(
+        mode::API.CDerivativeMode, mod::LLVM.Module, @nospecialize(T::Type), n::Int,
+    )::Union{Nothing, String}
     enzyme_ctx = enzyme_context()
-    nlinked = length(enzyme_ctx.modules_to_link)
-    fn = nested_codegen!(mode, mod, T.instance, Tuple{ntuple(Returns(Any), n)...})
-    name = fn.name
-    # `nested_codegen!` records the module of the function that it emits last.
-    length(enzyme_ctx.modules_to_link) > nlinked && link_split_existing!(mod, pop!(enzyme_ctx.modules_to_link))
+    pending = enzyme_ctx.modules_to_link
+    nlinked = length(pending)
+    name = try
+        nested_codegen!(mode, mod, T.instance, Tuple{ntuple(Returns(Any), n)...}).name
+    catch err
+        err isa InvalidIRError || rethrow()
+        nothing
+    end
+    # The module of that function is the last one, after those that its own code needs.
+    while length(pending) > nlinked
+        other = pop!(pending)
+        if name === nothing
+            dispose(other)
+            continue
+        end
+        haskey(other.functions, name) && type_rule_operands!(other.functions[name], T)
+        type_rule_memory!(other, enzyme_ctx)
+        LLVM.link!(mod, other)
+    end
     return name
+end
+
+# Tell the parameters of `fn`, the code of the `RuleCall` `T`, the types of the objects that they get. To Julia, each is
+# an object of any type.
+function type_rule_operands!(fn::LLVM.Function, @nospecialize(T::Type))::Nothing
+    signature = (T.parameters[1]::DataType).parameters
+    length(fn.parameters) == length(signature) || return nothing
+    for (i, S) in enumerate(signature)
+        isconcretetype(S) && !(S <: KnownArgument) || continue
+        attributes = fn.parameter_attributes[i]
+        push!(attributes, StringAttribute("enzymejl_parmtype", string(convert(UInt, unsafe_to_pointer(S)))))
+        push!(attributes, StringAttribute("enzymejl_parmtype_ref", string(UInt(GPUCompiler.MUT_REF))))
+    end
+    return nothing
+end
+
+# Mark what the code in `mod` moves with its type, as in the differentiated code. On Julia 1.12, LLVM copies a number out
+# of an object as an integer, and only the type of the memory says that it is one (`moves_number`).
+function type_rule_memory!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothing
+    dl = mod.datalayout
+    for fn in mod.functions, bb in fn.blocks, inst in bb.instructions
+        if isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)
+            types = loadstore_entries(enzyme_ctx.world, inst, dl, enzyme_ctx)
+            types === nothing || (inst.metadata["enzyme_truetype"] = fullmd_entries_to_md(types))
+        elseif isa(inst, LLVM.CallInst) && is_block_copy(inst)
+            types = copy_truetype(enzyme_ctx.world, inst, enzyme_ctx)
+            types === nothing || (inst.metadata["enzyme_truetype"] = types)
+            copy_without_derivative(enzyme_ctx.world, inst, enzyme_ctx) &&
+                (inst.metadata[COPY_WITHOUT_DERIVATIVE] = MDNode(LLVM.Metadata[]))
+        end
+    end
+    return nothing
 end
 
 # Call `fn`, the code of a `RuleCall`, in the place of `call`. Returns whether it takes and returns the same.
 function call_directly!(call::LLVM.CallInst, fn::LLVM.Function)::Bool
     first, builtin = rule_dispatch_operands(call)::Tuple{Int, Union{Nothing, Core.Builtin}}
-    params = LLVM.parameters(fn.function_type)
     args = LLVM.Value[]
     # `RuleCall` ignores an operand that it knows.
     builtin === nothing || push!(args, LLVM.null(call.value_type))
     for i in first:length(call.arguments)
         push!(args, call.arguments[i])
     end
-    (fn.function_type.return_type == call.value_type && length(args) == length(params)) || return false
-    for (arg, T) in zip(args, params)
-        arg.value_type == T || return false
-    end
+    matches_call_signature(args, fn.function_type, call) || return false
     B = IRBuilder()
     position!(B, LLVM.before(call))
     B.debug_location = call.debug_location

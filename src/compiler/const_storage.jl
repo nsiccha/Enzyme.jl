@@ -3499,14 +3499,14 @@ function hand_slot_to_dispatch!(
             user = u.user
             if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
                 push!(todo, user)
-            elseif is_dispatch(user) && !(user.parent in dead)
+            elseif isa(user, LLVM.CallInst) && !(user.parent in dead)
                 positions = Int[]
                 for (i, op) in enumerate(user.arguments)
                     op == ptr && push!(positions, i)
                 end
                 isempty(positions) && continue
                 note_rule_dispatch!(summaries, user, positions, true)
-                summaries.dispatched || continue
+                (summaries.dispatched && is_dispatch(user)) || continue
                 for (at, path) in held
                     hand_to_dispatch!(use, user, positions, path, gutils, summaries, place_in_memory(at, path))
                 end
@@ -3902,7 +3902,7 @@ function followed_beside!(
     called = call.called_operand::LLVM.Function
     bodies = summaries.bodies
     told = tells_beside(inner, beside) && !(called in summaries.recursive) &&
-        !(bodies !== nothing && called in bodies.recursive) &&
+        !(bodies !== nothing && rule_body(called) in bodies.recursive) &&
         (summaries.rules in (RULES_FOLLOWED, RULE_BODIES, IN_RULE) || !reaches_rule(called))
     told && isempty(inner.fed_back) && return beside
     lose_beside!(use, call, beside)
@@ -6827,7 +6827,8 @@ point to memory that holds pointers into it, each at the byte offset and pointin
 the place given. Computed once for each such set of parameters. A recursive call met
 while it is computed adds nothing the walk does not find, if `held` is empty. With
 `held`, a call of `fn` met while `fn` is summarized with such memory gives `nothing`,
-which keeps the places from growing without end.
+which keeps the places from growing without end. What a function with a custom rule does is read
+from its `rule_body`.
 """
 function callee_storage_use(
         fn::LLVM.Function,
@@ -6835,6 +6836,7 @@ function callee_storage_use(
         held::Vector{Tuple{Int, Int, StoragePath}},
         summaries::StorageSummaries,
     )::Union{Nothing, StorageUse}
+    has_own_shadows(fn) && (fn = rule_body(fn))
     key = (fn, direct, held)
     open = summaries.open
     found = get(summaries.known, key, nothing)

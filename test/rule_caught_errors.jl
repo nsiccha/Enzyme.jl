@@ -255,11 +255,6 @@ end
             rce_nested, rce_made_by_helper, rce_helper_reads, rce_returned_untyped, rce_passed_untyped,
         )
         result, _ = rce_run(how, f)
-        if f === rce_passed_untyped && VERSION >= v"1.11-" && how in (rce_direct, rce_beside)
-            # Enzyme calls a method for arguments of unknown type through the runtime there, and does not see what it writes.
-            @test result === RCEStorageError || result == [1.5, 5.5, 0.0] broken = result == [1.5, 1.0, 0.0]
-            continue
-        end
         # The right gradient, or an error that says what to change.
         @test result === RCEStorageError || result == [1.5, 5.5, 0.0]
         # Without a place for a shadow, only the error is right.

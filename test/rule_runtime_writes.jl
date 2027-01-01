@@ -44,10 +44,14 @@ rrw_keyword!(y; a) = fill!(y, a)
 # The array comes back from a method that only hands it on.
 @noinline rrw_handed(x, a) = (fill!(vec(rrw_hide(x))::Vector{Float64}, a); a)
 @noinline rrw_scaled(x, a) = (copyto!(rrw_hide(x), [a, a, a]); a)
+@noinline rrw_splat(x, a) = (fill!(rrw_hide((x, a))...); a)
+# Nothing says which method this calls when the derivative is compiled.
+const RRW_WRITERS = Any[fill!]
+@noinline rrw_unknown(x, a) = (RRW_WRITERS[1](x, a); a)
 const RRWWrites = Union{
     typeof(rrw_hidden), typeof(rrw_ref), typeof(rrw_elements), typeof(rrw_broadcast), typeof(rrw_unspecialized),
     typeof(rrw_invoke), typeof(rrw_latest), typeof(rrw_field), typeof(rrw_twice), typeof(rrw_together), typeof(rrw_callable),
-    typeof(rrw_keywords), typeof(rrw_handed), typeof(rrw_scaled),
+    typeof(rrw_keywords), typeof(rrw_handed), typeof(rrw_scaled), typeof(rrw_splat), typeof(rrw_unknown),
 }
 
 # These write nothing with a derivative, so the program keeps working.
@@ -118,7 +122,7 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
 @testset "A rule whose function writes through a call resolved at run time ($how)" for how in RRW_WAYS
     @testset "$f" for f in (
             rrw_hidden, rrw_ref, rrw_elements, rrw_broadcast, rrw_unspecialized, rrw_invoke, rrw_latest, rrw_field, rrw_twice,
-            rrw_together, rrw_callable, rrw_keywords, rrw_handed, rrw_scaled,
+            rrw_together, rrw_callable, rrw_keywords, rrw_handed, rrw_scaled, rrw_splat,
         )
         result, _ = rrw_run(how, f)
         # The right gradient, or an error that says what to change.
@@ -133,6 +137,10 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
         )
         result, _ = Base.CoreLogging.with_logger(() -> rrw_run(how, f), Base.CoreLogging.NullLogger())
         @test result == [60.0, 1.0, 0.0]
+    end
+    if how !== rrw_tuple
+        # Such a write is not seen.
+        @test rrw_run(how, rrw_unknown)[1] === RRWStorageError broken = true
     end
 end
 

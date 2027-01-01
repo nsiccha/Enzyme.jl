@@ -1,0 +1,2 @@
+summary = "Reverse no longer loses the derivative of numbers that the function of a custom rule writes into Const data through a call that Julia only resolves at run time: Enzyme looks up the method when it compiles the derivative and raises EnzymeRuntimeActivityError if it writes them. A write behind a call whose method is not known then, such as a callback from a Vector{Any}, can still be lost"
+tests = ["test/rule_runtime_writes.jl"]
