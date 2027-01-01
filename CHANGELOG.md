@@ -72,6 +72,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   does Reverse if `reshape`, a custom rule or a function known only at run time gets the array. A `Const` array used as
   temporary storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with
   `Enzyme.has_dogfood_repair`.
+- On Julia 1.12, Reverse no longer makes a zero-filled copy of every `Const` array in a struct or closure on each call if the
+  struct or closure also holds a tuple of numbers. This happened if a function reads the tuple with `t[c]`, in a loop that the
+  compiler does not unroll, or if the compiler copies the tuple into the closure as a whole. An example is
+  `ntuple(j -> row(s, t, j), Val(K))` with constant arrays in `s` and active numbers in `t`. The copies grew with the size of
+  the arrays, also of those that the function never reads, for example 720 kB per call for an array of 300 x 300. Values and
+  gradients do not change. Check for `indexed_constant_fields` with `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations

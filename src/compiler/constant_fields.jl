@@ -146,7 +146,7 @@
 # object on the host (`is_array_field_pointer`). There is no copy to fall back on there: without
 # this proof, a `Const` array beside an active one ends in `EnzymeRuntimeActivityError`.
 # `split_record_copies!` copies such a record field by field for it. A `memcpy` that is left
-# copies other bytes and leaves the proof of the pointers as it is (`copies_part`).
+# copies other bytes and leaves the proof of the pointers as it is.
 #
 # The tags hold only for the activities of the current compilation;
 # `strip_activity_inactive_md!` removes them after `enzyme!`.
@@ -189,8 +189,8 @@ mutable struct ConstantFields
     stores::Dict{LLVM.Value, Vector{Tuple{LLVM.StoreInst, Int}}}
     # (offset, length) of each zero `memset`, a store of null to the fields it covers.
     zeroed::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
-    # (offset, length) of each `memcpy` from or to part of the memory (`copies_part`). The fields
-    # in these bytes escape. `record_constant_fields!` moves them all to the roots.
+    # (offset, length) of each `memcpy` from or to part of the memory. The fields in these bytes
+    # escape. `record_constant_fields!` moves them all to the roots.
     copied::Dict{LLVM.Value, Vector{Tuple{Int, Int}}}
     # (offset, length) of each `memset` with a constant byte that is not zero, and of each copy of
     # literal numbers (`copies_literal_numbers`): constant data, and no reference.
@@ -570,6 +570,83 @@ function stores_zero_word(store::LLVM.StoreInst)::Bool
     return isa(val, LLVM.ConstantInt) && LLVM.width(val.value_type) == 8 * sizeof(Int) && convert(Int, val) == 0
 end
 
+# Whether `ptr`, which points into a slot at an offset known only at run time, only serves to
+# read numbers, as `t[c]` reads a tuple of numbers that a closure holds beside an array.
+#
+# A floating-point number is never a reference, so no such read takes a pointer out of the slot
+# or changes one, whatever the index. An integer could be the address in a field, so it may only
+# serve as an index (`only_an_index`). A write through `ptr`, a read of a pointer, or any other
+# use makes the slot escape: it could reach any field.
+function only_reads_numbers(cf::ConstantFields, @nospecialize(ptr::LLVM.Value), visited::Set{LLVM.Value})::Bool
+    ptr in visited && return true
+    push!(visited, ptr)
+    for u in ptr.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        in_unreachable(cf, user) && continue
+        ok = if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            only_reads_numbers(cf, user, visited)
+        elseif isa(user, LLVM.GetElementPtrInst)
+            user.operands[1] == ptr && only_reads_numbers(cf, user, visited)
+        elseif isa(user, LLVM.LoadInst)
+            ty = user.value_type
+            holds_only_floats(ty) ||
+                (isa(ty, LLVM.IntegerType) && only_an_index(cf, user, Set{LLVM.Value}()))
+        elseif isa(user, LLVM.CallInst)
+            # A function that is not inlined can receive an element by reference.
+            callee = user.called_operand
+            isa(callee, LLVM.Function) && ptr in user.arguments && constant_field_callee(cf, callee) &&
+                callee_only_reads_numbers(cf, user, callee, ptr, visited)
+        else
+            isa(user, LLVM.ICmpInst)
+        end
+        ok || return false
+    end
+    return true
+end
+
+function callee_only_reads_numbers(
+        cf::ConstantFields, call::LLVM.CallInst, callee::LLVM.Function, @nospecialize(ptr::LLVM.Value), visited::Set{LLVM.Value},
+    )::Bool
+    for (i, arg) in enumerate(call.arguments)
+        arg == ptr || continue
+        only_reads_numbers(cf, callee.parameters[i], visited) || return false
+    end
+    return true
+end
+
+# Whether the integer `val`, and everything computed from it, is only compared or used as an
+# index. This is stricter than `never_pointer_again`, which lets a call that returns an integer
+# take it: that function could use it as an address, or keep it.
+function only_an_index(cf::ConstantFields, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
+    val in visited && return true
+    push!(visited, val)
+    for u in val.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        in_unreachable(cf, user) && continue
+        ok = if isa(user, LLVM.ICmpInst)
+            true
+        elseif isa(user, LLVM.GetElementPtrInst)
+            user.operands[1] != val
+        elseif isa(user, LLVM.CallBase)
+            isa(user, LLVM.CallInst) && integer_minmax(user) && only_an_index(cf, user, visited)
+        else
+            isa(user.value_type, LLVM.IntegerType) && !isa(user, LLVM.AtomicRMWInst) && only_an_index(cf, user, visited)
+        end
+        ok || return false
+    end
+    return true
+end
+
+# Whether a value of type `ty` consists of floating-point numbers only.
+function holds_only_floats(@nospecialize(ty::LLVM.LLVMType))::Bool
+    isa(ty, LLVM.FloatingPointType) && return true
+    (isa(ty, LLVM.ArrayType) || isa(ty, LLVM.VectorType)) && return holds_only_floats(ty.element_type)
+    isa(ty, LLVM.StructType) && return !isempty(ty.elements) && all(holds_only_floats, ty.elements)
+    return false
+end
+
 # Record every access to the memory of `base` reached through `ptr`, which points
 # `offset` bytes into it. Any use that could let other code read or write the
 # memory without going through such an access makes the whole slot escape.
@@ -586,7 +663,7 @@ function walk_constant_field_base!(cf::ConstantFields, @nospecialize(base::LLVM.
         elseif isa(user, LLVM.GetElementPtrInst) && user.operands[1] == ptr
             off = constant_gep_offset(user)
             if off === nothing
-                push!(cf.escaped, base)
+                only_reads_numbers(cf, user, Set{LLVM.Value}()) || push!(cf.escaped, base)
             else
                 walk_constant_field_base!(cf, base, user, offset + off)
             end
@@ -667,12 +744,6 @@ function constant_field_merge_base!(cf::ConstantFields, merge::LLVM.Instruction)
     return true
 end
 
-# Whether `call` copies a number of bytes known now, in a kernel. Such a `memcpy` of some bytes of a
-# record says nothing about the others. On the host the record escapes instead: the array of a field
-# without a proof is copied there, while in a kernel it is an error.
-copies_part(cf::ConstantFields, call::LLVM.CallInst)::Bool =
-    is_device_triple(cf.primalf.parent.triple) && copied_bytes(call) !== nothing
-
 function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.Value), call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), offset::Int)
     callee = call.called_operand
     if isa(callee, LLVM.Function)
@@ -694,8 +765,11 @@ function walk_constant_field_call!(cf::ConstantFields, @nospecialize(base::LLVM.
             push!(cf.filled[base], (offset, copied_bytes(call)::Int))
             return
         end
-        if copies_part(cf, call)
-            push!(cf.copied[base], (offset, copied_bytes(call)::Int))
+        # A `memcpy` of some bytes of a record says nothing about the others. LLVM moves a tuple
+        # of numbers so into the closure that holds it beside `Const` arrays.
+        len = copied_bytes(call)
+        if len !== nothing
+            push!(cf.copied[base], (offset, len))
             return
         end
         # `objectid` only hashes the slot (`OBJECT_ID_FUNCTIONS`), and no shadow call
