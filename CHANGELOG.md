@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
+  each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
+  as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
+  compares up to 64 constant arrays directly, however many arrays are written. Check for `many_written_ranges` with
+  `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
   memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
   Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
