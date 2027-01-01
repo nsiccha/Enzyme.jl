@@ -21,6 +21,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   that combines the bits of two addresses with `|`, `&` or `xor`, as to test the alignment of both, no longer stops with
   "Illegal binopIn(down)". This needs the new libEnzyme build. Check for `carried_masked_addresses` with
   `Enzyme.has_dogfood_repair`.
+- Compiling a Reverse derivative could use up all memory for a loop that has many branches after one of its exits. To find out how
+  often the loop runs, Enzyme searched for a way from each exit back to the loop's start, and the search remembered every path:
+  its memory could double with each branch that splits and rejoins, and 28 `if`/`else` branches needed 2 GiB. Enzyme now leaves the search out,
+  because every exit of a loop has such a way. The derivative is unchanged. Check for `loop_limit_memory` with
+  `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
