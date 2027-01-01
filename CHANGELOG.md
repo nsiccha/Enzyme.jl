@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now differentiates a loop that makes an object and then tests its type, as in `E = c .* Diagonal(u); s += E[end, end]` on
+  Julia 1.10, where the type of `E` is only known when the program runs, if the loop is in a function that is called and not inlined,
+  or if the forward and the reverse pass are separate (`autodiff_thunk`). The reverse pass tested the type before it had made the object
+  again. It stopped with an `EnzymeRuntimeException` ("The original primal code hits this error condition"), or ended Julia with a
+  segmentation fault if the loop read a field, as in `E isa Diagonal ? E.diag[end] : E[end, end]`. Check for `split_replay_type_test`
+  with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
