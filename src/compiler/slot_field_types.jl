@@ -293,12 +293,22 @@ function slot_field_layout(
     return ty, offset
 end
 
+# Whether `gep` counts the elements of `slot`, an array, from its start: `gep T, slot, i`. That is the address of
+# `gep [N x T], slot, 0, i`, which `slot_field_layout` follows. Julia 1.12 writes it for a tuple of references read at a
+# run-time index with a bounds check. A load there reads an element, as the slot holds nothing else.
+function indexes_whole_slot(gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst)::Bool
+    operands = gep.operands
+    ty = slot.allocated_type
+    return length(operands) == 2 && operands[1] == slot && !isa(operands[2], LLVM.ConstantInt) &&
+        isa(ty, LLVM.ArrayType) && gep.source_element_type == ty.element_type
+end
+
 # The byte offsets a load such as `caches[i]` in a vararg tuple can read. Julia
 # checks the index of the tuple against the length of just this array of pointers.
 function indexed_slot_fields(
         gep::LLVM.GetElementPtrInst, slot::LLVM.AllocaInst, dl::LLVM.DataLayout,
     )::Union{Nothing, StepRange{Int, Int}}
-    field = slot_field_layout(gep, slot, dl; indexed = true)
+    field = indexes_whole_slot(gep, slot) ? (slot.allocated_type, 0) : slot_field_layout(gep, slot, dl; indexed = true)
     field === nothing && return nothing
     ty, offset = field
     (isa(ty, LLVM.ArrayType) && ty.length > 0 && isa(ty.element_type, LLVM.PointerType)) || return nothing

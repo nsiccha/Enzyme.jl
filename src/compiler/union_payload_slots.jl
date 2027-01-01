@@ -100,6 +100,20 @@ function union_slot_functions(mod::LLVM.Module)
     return found
 end
 
+# Every function of `mod` that returns a union through a payload slot, with the index of its slot
+# parameter. Unlike `union_slot_functions`, this includes a union whose members need no slot each,
+# such as the `Union{Base._InitialValue, Float64}` of Base's `_foldl_impl`: its callers test the box
+# bit too (`fold_union_tag_tests!`).
+function union_returning_functions(mod::LLVM.Module)
+    found = Dict{LLVM.Function, Int}()
+    for fn in mod.functions
+        isempty(fn.blocks) && continue
+        index = union_slot_parameter(fn)
+        index === nothing || (found[fn] = index)
+    end
+    return found
+end
+
 # Whether every user of `fn` is a direct call that passes a stack slot as its union slot.
 function union_slot_callers_direct(fn::LLVM.Function, index::Int)
     for use in fn.uses
@@ -1134,8 +1148,10 @@ end
 
 # A test of a returned type index that comes out the same for every index the call can
 # return: Julia tests the box bit of a union whose members are all stored in the slot, and
-# the arm that reads the box, never taken, reads it as each member's layout. Fold the test,
-# with the selects on it, before Julia's selects are split into branches.
+# the arm that reads the box, never taken, reads it as each member's layout. Where the slot holds
+# constant data but the box could be an object with a derivative, as far as activity analysis can
+# tell, the select between the two would have mixed activity. Fold the test, with the selects on
+# it, before Julia's selects are split into branches.
 function fold_union_tag_tests!(fn::LLVM.Function, slots, domains)
     tests = Tuple{LLVM.Instruction, Bool}[]
     for bb in fn.blocks, inst in bb.instructions
@@ -1213,8 +1229,9 @@ member that function returns boxed into the slot. Returns the number of slots an
 edges changed.
 """
 function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
+    unions = union_returning_functions(mod)
+    isempty(unions) && return 0
     slots = union_slot_functions(mod)
-    isempty(slots) && return 0
     dl = LLVM.datalayout(mod)
     changed = 0
     for (fn, (index, members)) in slots
@@ -1226,7 +1243,7 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
     folded = 0
     for fn in mod.functions
         isempty(fn.blocks) && continue
-        folded += fold_union_tag_tests!(fn, slots, domains)
+        folded += fold_union_tag_tests!(fn, unions, domains)
         folded += fold_union_slot_null_tests!(fn)
     end
     if folded != 0

@@ -136,10 +136,9 @@ end
     a = [1.0]
     arrays = ntuple(i -> [Float64(i)], IC.INLINE_READ_MAX_RANGES + 2)
     f = Const(arrays)
-    for (buf, room) in (
-            (a, IC.INLINE_READ_MAX_RANGES),
-            (ntuple(i -> [Float64(i)], 7), IC.PLAIN_DISJOINT_INLINE_PAIRS ÷ 7),
-        )
+    room = IC.INLINE_READ_MAX_RANGES
+    # However many arrays the other arguments hold.
+    for buf in (a, ntuple(i -> [Float64(i)], 7))
         args = (Duplicated(buf, deepcopy(buf)),)
         @test length(IC.inline_read_layout(Core.svec(typeof(f), typeof(args[1])), false).consts) == room
         last_listed, _ = offsets_plan(f, args, ((room - 1) * sizeof(Int),))
@@ -437,6 +436,76 @@ end
     end
 end
 
+# The numbers of arrays on both sides, around the number of pairs up to which each has code of its own.
+@testset "Many written arrays are compared without a walk" begin
+    limit = IC.PLAIN_DISJOINT_INLINE_PAIRS
+    ptr = Ptr{Cvoid}(UInt(168))
+    for (n, m) in ((16, 7), (16, 8), (40, 4), (64, 4))
+        arrays = ntuple(i -> [Float64(i), 0.0], n)
+        # The last is not read, and the field beside them is one that no check can see through.
+        f = Const((arrays, [0.0], Ref{Any}(nothing)))
+        slots = ntuple(i -> Ref([0.0]), m)
+        x = [1.0]
+        args = (Duplicated(slots, deepcopy(slots)), Duplicated(x, zero(x)))
+        written = 2m + 1
+        @test (n * written > limit) == ((n, m) != (16, 7))
+        nodes = Union{Nothing, IC.ConstReadNode}[nothing, nothing, nothing]
+        root = IC.BuildReadNode()
+        for i in 1:n
+            root.children[(i - 1) * sizeof(Int)] = IC.BuildReadNode()
+        end
+        nodes[1] = IC.compile_read_node(root, Ref(UInt32(0)))
+        plan = IC.ConstReadPlan(nodes, Tuple{typeof(f), map(typeof, args)...})
+        @test plan.inline_signature === Tuple{typeof(f), typeof(args)}
+        IC.record_const_read_plan!(ptr, plan)
+        @test applies_without_walk(ptr, f, args)
+        allocated_by_check(ptr, f, args)
+        @test allocated_by_check(ptr, f, args) == 0
+        # Every array the plan reads against every slot, and against the vector that is an argument.
+        found = true
+        for array in arrays
+            for slot in slots
+                own = slot[]
+                slot[] = array
+                found &= !IC.inline_planned_disjoint(f, args, plan.read_mask)
+                slot[] = own
+            end
+            found &= !IC.inline_planned_disjoint(f, (args[1], Duplicated(array, zero(array))), plan.read_mask)
+        end
+        @test found
+        @test applies_without_walk(ptr, f, args)
+        for (shared, expected) in (
+                (arrays[1], false), (arrays[n], false), (view(arrays[n], 2:2), false), (Float64[], true), (f.val[2], true),
+            )
+            beside = (args[1], Duplicated(shared, deepcopy(shared)))
+            again = IC.ConstReadPlan(nodes, Tuple{typeof(f), map(typeof, beside)...})
+            @test IC.inline_planned_disjoint(f, beside, again.read_mask) == expected
+            @test (IC.walk_args_disjointness(f, beside, typemax(Int), again) == IC.WALK_DISJOINT) == expected
+        end
+    end
+    # Arrays alone, which need no plan.
+    consts, others = ntuple(i -> [Float64(i)], 20), ntuple(i -> [Float64(i)], 20)
+    f = Const(consts)
+    @test IC.plain_annotations(f, (Duplicated(others, deepcopy(others)),))
+    @test IC.const_args_disjoint(f, (Duplicated(others, deepcopy(others)),))
+    @test all(1:20) do i
+        buf = Base.setindex(others, consts[21 - i], i)
+        !IC.const_args_disjoint(f, (Duplicated(buf, deepcopy(buf)),))
+    end
+    # A list of structs of arrays beside them.
+    pair = TwoArrays()
+    f = Const((consts, [TwoArrays(), pair], Ref{Any}(nothing)))
+    args = (Duplicated((others, Ref([0.0])), deepcopy((others, Ref([0.0])))),)
+    plan = reading_plan(f, args, 20 * sizeof(Int))
+    @test plan.follow_mask != 0
+    IC.record_const_read_plan!(ptr, plan)
+    @test applies_without_walk(ptr, f, args)
+    allocated_by_check(ptr, f, args)
+    @test allocated_by_check(ptr, f, args) == 0
+    args[1].val[2][] = pair.a
+    @test !IC.disjoint_derivative_applies(ptr, f, args)
+end
+
 @testset "The walk decides on long lists" begin
     x = [0.0]
     args = (Duplicated(x, zero(x)),)
@@ -475,7 +544,7 @@ end
 
 @testset "Boxes the derivative never reads do not force the walk" begin
     a = [1.0]
-    f = Const((a, ntuple(i -> Ref{Any}(i), 40)...))
+    f = Const((a, ntuple(i -> Ref{Any}(i), IC.INLINE_READ_MAX_RANGES)...))
     buf = ntuple(i -> [Float64(i)], 7)
     args = (Duplicated(buf, deepcopy(buf)),)
     root = IC.BuildReadNode()
@@ -616,6 +685,59 @@ end
     @test c.y[1] == -6.5
     slot.val.tape = scratch
     @test IC.disjoint_derivative_applies(ptr, f, (point, slot))
+end
+
+# Products with many constant matrices, each stored in one of several slots that a later step overwrites.
+struct ManyMatrices{N}
+    matrices::NTuple{N, Matrix{Float64}}
+    note::Any
+end
+@noinline store_product!(y, X, u) = mul!(y, X, u)
+@generated function (c::ManyMatrices{N})(u, slots::NTuple{M, Base.RefValue{Vector{Float64}}}) where {N, M}
+    steps = (
+        quote
+            y = slots[$(mod1(k, M))][]
+            store_product!(y, c.matrices[$k], u)
+            s += y[1]
+            y .= u .* s
+        end for k in 1:N
+    )
+    return Expr(:block, :(s = 0.0), steps..., :s)
+end
+
+function slots_gradient!(f, u, slots)
+    fill!(u.dval, 0.0)
+    foreach(slot -> fill!(slot[], 0.0), slots.dval)
+    autodiff(Reverse, f, Active, u, slots)
+    return copy(u.dval)
+end
+
+@testset "A gradient that reads many matrices and writes many vectors" begin
+    matrices = ntuple(k -> [0.1k 0.2; 0.3 0.4], 16)
+    f = Const(ManyMatrices(matrices, "a note"))
+    u = Duplicated([1.0, 2.0], zeros(2))
+    buffers = ntuple(_ -> Ref(zeros(2)), 8)
+    slots = Duplicated(buffers, deepcopy(buffers))
+    # Each product adds its first element, the first row of its matrix times `u`.
+    expected = [sum(X -> X[1, 1], matrices), sum(X -> X[1, 2], matrices)]
+    before = keys(IC.disjoint_checks())
+    @test slots_gradient!(f, u, slots) ≈ expected
+    ptr = Ptr{Cvoid}(only(setdiff(keys(IC.disjoint_checks()), before)))
+    @test IC.disjoint_check(ptr).inline_signature === Tuple{typeof(f), typeof((u, slots))}
+    @test applies_without_walk(ptr, f, (u, slots))
+    # The second step writes a slot that holds the first column of the first matrix, which the first step
+    # has read by then. The reverse of that step needs the matrix as it was.
+    shared = Const(ManyMatrices((copy(matrices[1]), Base.tail(matrices)...), "a note"))
+    own = buffers[2][]
+    GC.@preserve shared begin
+        buffers[2][] = unsafe_wrap(Array, pointer(shared.val.matrices[1]), 2)
+        @test !IC.disjoint_derivative_applies(ptr, shared, (u, slots))
+        @test slots_gradient!(shared, u, slots) ≈ expected
+        @test shared.val.matrices[1] != matrices[1]
+        buffers[2][] = own
+    end
+    @test applies_without_walk(ptr, f, (u, slots))
+    @test slots_gradient!(f, u, slots) ≈ expected
 end
 
 # As `InlineCoefficients`, beside a record of how the callable was built.

@@ -1,0 +1,2 @@
+summary = "Reverse and Forward no longer raise EnzymeRuntimeActivityError (Mismatched activity for a select) where a function returns a number in a slot, such as Base's sum over a generator of constant data, next to a struct with an active number: the test for a box that is never returned is folded, as in mul!(C, A, B, α, β) with a 3x3 Tridiagonal A on Julia 1.12"
+tests = ["test/union_box_tests.jl"]

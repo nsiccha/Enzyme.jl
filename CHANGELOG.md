@@ -7,6 +7,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
+  each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
+  as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
+  compares up to 64 constant arrays directly, however many arrays are written. Check for `many_written_ranges` with
+  `Enzyme.has_dogfood_repair`.
+- `mul!(C, A, B, α, β)` with a `Tridiagonal` matrix `A` of up to 3×3 and a matrix `B` no longer stops on Julia 1.12 if `α`
+  or `β` has a derivative and `A` and `B` have none. It stopped with `EnzymeRuntimeActivityError` ("Mismatched activity
+  for: ... select ..."). LinearAlgebra computes each entry there with `sum` over a generator, which returns its number in
+  a slot of the caller, but the caller also tests whether the number came as an object. It never does. Enzyme could not
+  rule out that this object holds `α` and `β`, while the slot holds constant data. Enzyme now removes the test if the
+  function never returns an object. A function of your own that computes such a sum next to a struct with an active number
+  could stop on Julia 1.13 too. Check for `union_box_tests` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
   memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
   Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
@@ -23,8 +35,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
   `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
   types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
-  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
-  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
+  function now gets a value that can only be one of those that pass the test. Check for `tested_merges` with
+  `Enzyme.has_dogfood_repair`.
+- The same programs no longer stop with `IllegalTypeAnalysisException` on Julia 1.10, where LLVM can make one `switch` of the
+  tests for a `Matrix` and for a `Diagonal`, say. Enzyme read single comparisons only. It now also reads what each case of such
+  a `switch` tells about the value, and removes the cases that are never taken. Check for `type_test_switches` with
+  `Enzyme.has_dogfood_repair`.
 - `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
   share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
@@ -85,6 +101,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the arrays of such a broadcast in a stack slot that it clears first, and Enzyme did not know that the slot holds
   references. Enzyme can still print "Cannot deduce type of store" or "of load" with that option off. Check for
   `cleared_reference_slots` with `Enzyme.has_dogfood_repair`.
+- With `Enzyme.API.strictAliasing!(false)` and `--check-bounds=yes`, which `Pkg.test` uses by default, Reverse could stop on
+  Julia 1.12 with an `EnzymeNoTypeError` ("Cannot deduce type of phi"), or crash while it wrote that message. This happened
+  for a sum over an array that a loop took out of a tuple, such as `for out in (a, b)`. Check for `indexed_tuple_reloads`
+  with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
