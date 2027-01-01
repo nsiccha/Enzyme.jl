@@ -1,3 +1,3 @@
 summary = "Reverse differentiates a function that compares an address used only as an integer with an integer from memory or an argument, such as the bounds check (uintptr_t)p < bounds->begin in C and C++"
-libenzyme_build = "7ee21aad3afb3409325b1f8ce63ca7109e89707d"
+libenzyme_build = "8cc9a57158ff8310c7eaccfb27c5bec5199db145"
 tests = ["test/integer_address_keys.jl"]
