@@ -11,6 +11,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
   bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
   undefined. Check for `emptied_union_slots` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now give the right derivative with respect to `C` in `mul!(C, A', A, α, β)` and `mul!(C, A, A', α, β)`,
+  also with `transpose`, when `C` happens to be symmetric and `β` is not 0, as in `C = Matrix(1.0I, n, n)`. In this case
+  LinearAlgebra computes one triangle of `C` and copies it over the other, so it reads only half of the old `C`. Reverse gave
+  twice the derivative for the entries in one triangle and 0 for the other, without an error. The sum of the two was right, so a
+  `C` that stays symmetric whatever the inputs are was not affected. If `C` has a derivative, Enzyme now computes the full
+  product, and the result is still exactly symmetric, as `cholesky` needs it. Check for `symmetric_output_slopes` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
@@ -131,6 +138,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   assigned inside the `try`, or if the function also reads it from a `Vector{Any}`, or
   from a list or an object that it made itself. On Julia 1.10, this also happens if the
   array comes in a struct that another function returned.
+- Reverse no longer copies a `Const` array on every call because another call of the same function passes active data in its
+  place, also if that function calls itself, as `Base.mapreduce_impl` does. A loop that sums `abs2(X[i, j] - m[i, j])` for
+  each column with `mapreduce_impl`, called once with `X` and `m` and elsewhere with the two exchanged, made a zero-filled
+  copy of the whole constant matrix for each column, even where the second call never ran. The gradient was right. The calls
+  that pass constant data are now differentiated through a copy of the function that calls itself. Check for
+  `recursive_constant_callers` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially

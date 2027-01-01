@@ -1,0 +1,2 @@
+summary = "Forward and Reverse give the right derivative with respect to C in mul!(C, A', A, α, β) and mul!(C, A, A', α, β), also with transpose, when C happens to be symmetric and β is not 0. LinearAlgebra then computes one triangle and copies it, and the derivative was silently doubled in one triangle of C and 0 in the other"
+tests = ["test/symmetric_outputs.jl"]
