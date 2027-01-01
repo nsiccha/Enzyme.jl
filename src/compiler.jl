@@ -4179,6 +4179,9 @@ function enzyme!(
     end
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
+    # An object that is passed on after a test of its type, which may be known by now (repair `tested_merges`).
+    fold_type_tests!(mod, enzyme_ctx)
+    narrow_tested_merges!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod, enzyme_ctx)
     # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
     reverse_mode = mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
@@ -7543,6 +7546,34 @@ function memtransfer_truetype(world::UInt, @nospecialize(ptr::LLVM.Value), @nosp
     return fullmd_entries_to_md(entries)
 end
 
+# The `enzyme_truetype` metadata for a `memset` of `sz` bytes at `ptr`. Julia passes the references of an argument in a
+# stack slot of their own, which it clears first and which has no Julia type. Say that the `memset` clears pointers.
+# libEnzyme otherwise learns that from the stores into the slot. With `strictAliasing!(false)`, one in a branch says
+# nothing about a `memset` before that branch. An untyped `memset` then stops Reverse if anything between it and the
+# `alloca` may write memory, as the call that `mark_overwritten_reads!` adds for `Const` arrays does for libEnzyme.
+function memset_truetype(
+        world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), dl::LLVM.DataLayout,
+        enzyme_ctx::EnzymeContext,
+    )
+    types = memtransfer_truetype(world, ptr, sz, enzyme_ctx)
+    types === nothing || return types
+    sz isa LLVM.ConstantInt && covers_only_references(ptr, convert(Int, sz), dl) || return nothing
+    return fullmd_entries_to_md([(API.DT_Pointer, 0)])
+end
+
+# Whether the `nbytes` bytes at `ptr` start at a reference in a stack slot declared to hold nothing but references to
+# Julia objects, and end inside that slot.
+function covers_only_references(@nospecialize(ptr::LLVM.Value), nbytes::Int, dl::LLVM.DataLayout)::Bool
+    slot, offset = get_base_and_offset(ptr)
+    slot isa LLVM.AllocaInst && offset >= 0 && nbytes > 0 || return false
+    ty = slot.allocated_type
+    offset + nbytes <= Int(LLVM.abi_size(dl, ty)) || return false
+    while ty isa LLVM.ArrayType
+        ty = ty.element_type
+    end
+    return is_tracked_pointer(ty) && offset % Int(LLVM.abi_size(dl, ty)) == 0
+end
+
 # The `enzyme_truetype` metadata for `copy`, a `memcpy` or `memmove`: by the type of where that goes, or else of where it
 # is from. The destination is often a fresh stack slot with no Julia type of its own, being filled piecewise from an
 # object that does have one.
@@ -8938,7 +8969,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     intr == LLVM.Intrinsic("llvm.memmove") ||
                     intr == LLVM.Intrinsic("llvm.memset")
                 md = if intr == LLVM.Intrinsic("llvm.memset")
-                    memtransfer_truetype(job.world, inst.operands[1], inst.operands[3], enzyme_ctx)
+                    memset_truetype(job.world, inst.operands[1], inst.operands[3], DL, enzyme_ctx)
                 else
                     copy_truetype(job.world, inst, enzyme_ctx)
                 end
@@ -10320,6 +10351,8 @@ const WITHOUT_TAPE_ARENA = ScopedValues.ScopedValue(false)
 # So is one that notes which elements of shared arrays are stored and read (`takes_range_notes`).
 # So is one that keeps fields of a returned struct, which have no type there (`returned_slot_reads`).
 # So is one whose zero shadows are kept arrays with any contents (`unread_shadow`).
+# So is one in which `lower_data_distances!` replaced the distance of a shadow from the start of its memory: the outer
+# derivative would take the distance of a vector for its tangent, too.
 # A growth wrapper maintains task-local state for the caller after Reverse.
 # Import the adjoint itself, keeping its tape layout and omitting that bookkeeping.
 uses_tape_arena(mod::LLVM.Module) =
@@ -10329,6 +10362,7 @@ uses_tape_arena(mod::LLVM.Module) =
     haskey(LLVM.flags(mod), UNREAD_SHADOWS_USED) ||
     haskey(LLVM.flags(mod), "enzyme_grown_shadow_slot") ||
     haskey(LLVM.flags(mod), RETURNED_SLOT_READS_KEPT) ||
+    haskey(LLVM.flags(mod), LOWERED_DATA_DISTANCES) ||
     needs_growth_recompile(mod)
 
 # adjoint/primal pointer => the thunk's IR, for nested differentiation

@@ -13,6 +13,29 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   again. It stopped with an `EnzymeRuntimeException` ("The original primal code hits this error condition"), or ended Julia with a
   segmentation fault if the loop read a field, as in `E isa Diagonal ? E.diag[end] : E[end, end]`. Check for `split_replay_type_test`
   with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
+  memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
+  Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
+  Reverse could also stop with an `IllegalTypeAnalysisException`, even if the starts were the same. Check for
+  `nested_shadow_starts` with `Enzyme.has_dogfood_repair`.
+- Reverse and Forward no longer stop on Julia 1.12 where a value is a `Diagonal` or a `Matrix` and the code reads the size
+  of the `Diagonal`, as in `E = c .* Diagonal(u); E[end, end]` in a loop, or `E = Diagonal(u) .+ c` where `E` is used
+  again. They stopped with `EnzymeNoDerivativeError: cannot handle unknown binary operator` and the warning "Cannot deduce
+  type of load". Julia tests for the `Matrix` only, and takes the value for a `Diagonal` if the test fails. Enzyme took the
+  type of such a value from a test that succeeded only. It now also takes it from tests that failed, if they leave one
+  type. Check for `remaining_object_types` with `Enzyme.has_dogfood_repair`.
+- Reverse and Forward no longer stop with `IllegalTypeAnalysisException` where a value is a `Diagonal` or a `Matrix`, say,
+  and the code passes it to a function for a `Matrix` after it has tested that it is one. Enzyme took the layout of the
+  `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
+  `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
+  types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
+  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
+  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
+- `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
+  share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
+  time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
+  stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
+  `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
@@ -51,6 +74,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   They stopped with "No forward mode derivative found for `jl_uv_associate_julia_struct`" and "No augmented forward pass found
   for `jl_uv_associate_julia_struct`". The function still waits, and the derivative goes past the wait. Check for
   `sleep_calls` with `Enzyme.has_dogfood_repair`.
+- With the option `Enzyme.API.strictAliasing!(false)`, Reverse could stop on Julia 1.12 with an `EnzymeNoTypeError`
+  ("Cannot deduce type of memset") for a function that broadcasts into an array, such as `b .= 0.5 .* a .+ x`. Julia passes
+  the arrays of such a broadcast in a stack slot that it clears first, and Enzyme did not know that the slot holds
+  references. Enzyme can still print "Cannot deduce type of store" or "of load" with that option off. Check for
+  `cleared_reference_slots` with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
@@ -60,6 +88,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   does Reverse if `reshape`, a custom rule or a function known only at run time gets the array. A `Const` array used as
   temporary storage still raises an `EnzymeRuntimeActivityError`. Check for `unread_zero_shadows` with
   `Enzyme.has_dogfood_repair`.
+- On Julia 1.12, Reverse no longer makes a zero-filled copy of every `Const` array in a struct or closure on each call if the
+  struct or closure also holds a tuple of numbers. This happened if a function reads the tuple with `t[c]`, in a loop that the
+  compiler does not unroll, or if the compiler copies the tuple into the closure as a whole. An example is
+  `ntuple(j -> row(s, t, j), Val(K))` with constant arrays in `s` and active numbers in `t`. The copies grew with the size of
+  the arrays, also of those that the function never reads, for example 720 kB per call for an array of 300 x 300. Values and
+  gradients do not change. Check for `indexed_constant_fields` with `Enzyme.has_dogfood_repair`.
 - Reverse clears the old derivative when a called function overwrites an array element
   with a constant in a `catch`. On Julia 1.12 and 1.13, it also handles a cache cleared
   after the `try` and an array held in a `Vector{Any}` across loop iterations
@@ -359,7 +393,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   read tangents from there. These cases can still give a wrong derivative without an error if the starts differ:
   - The function asks for the start of the vector itself, with `Base.memoryrefoffset(v.ref)`.
   - The elements are small unions, such as `Union{Float64, Missing}`. Enzyme can then also write outside the shadow.
-  - You take a second derivative, such as Forward over Reverse. If the starts are the same, it is right.
   - `push!` or a similar function moves the shadow to new memory, but not the vector, as that has reserved some.
   - The function moves the start itself, with `setfield!(v, :ref, …)`, after a loop with `eachindex(v)`. That is so for equal
     starts, too.
