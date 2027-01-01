@@ -107,8 +107,10 @@ end
 
 ub_pointer(ctx, T) = LLVM.supports_typed_pointers(ctx) ? "$T*" : "ptr"
 
-# The caller of a function that returns a number in a slot with index 2, or as `last` says.
-function ub_selects_left(last)
+# The caller of a function that returns a number in a slot with index 2, or as `last` says. With
+# `tested`, the caller first branches on index 1, as `sum` does for an empty collection: the pass
+# for selects, which runs first, then decides the test for a box by itself.
+function ub_selects_left(last; tested = false)
     return LLVM.Context() do ctx
         box, words, double = (ub_pointer(ctx, T) for T in ("i8", "i64", "double"))
         slot = "$words \"enzymejl_sret_union_bytes\"=\"8\""
@@ -132,6 +134,11 @@ function ub_selects_left(last)
                 %union = call { $box, i8 } @returned($slot %slot, double %x)
                 %box = extractvalue { $box, i8 } %union, 0
                 %tag = extractvalue { $box, i8 } %union, 1
+                $(tested ? "%none = icmp eq i8 %tag, 1" : "")
+                $(tested ? "br i1 %none, label %empty, label %read" : "br label %read")
+            empty:
+                ret double 0.0
+            read:
                 %boxed = icmp slt i8 %tag, 0
                 %own = bitcast $words %slot to $box
                 %either = select i1 %boxed, $box %box, $box %own
@@ -141,6 +148,7 @@ function ub_selects_left(last)
             }
             """
         )
+        Enzyme.Compiler.simplify_conditioned_selects!(mod)
         Enzyme.Compiler.split_union_payload_slots!(mod, Enzyme.Compiler.EnzymeContext(Base.get_world_counter()))
         LLVM.verify(mod)
         return count(inst -> inst isa LLVM.SelectInst, inst for bb in mod.functions["test"].blocks for inst in bb.instructions)
@@ -148,7 +156,9 @@ function ub_selects_left(last)
 end
 
 @testset "The test for a box goes only if no return has one" begin
-    @test ub_selects_left(("null", "1")) == 0
-    @test ub_selects_left(("@object", "-126")) == 1
-    @test ub_selects_left(("null", "undef")) == 1
+    for tested in (false, true)
+        @test ub_selects_left(("null", "1"); tested) == 0
+        @test ub_selects_left(("@object", "-126"); tested) == 1
+        @test ub_selects_left(("null", "undef"); tested) == 1
+    end
 end
