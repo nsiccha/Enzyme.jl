@@ -180,7 +180,6 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - Forward over Reverse no longer stops with an `EnzymeNoDerivativeError` ("cannot handle unknown binary operator") if only one
   branch of a function needs an integer for its reverse pass. This happened on Julia 1.12 for the length of a vector in
   `insert!(v, length(v), a)` if another branch removes elements. Check for `repeated_tape_reads` with `Enzyme.has_dogfood_repair`.
-  The repair is now in libEnzyme and needs the build that this version declares.
 - Reverse could raise `EnzymeNoTypeError` in a loop that selects a `Float32` or a `Float64`. LLVM can split
   the double into two integers and put its bits back together (Julia 1.10), or pack the single into the
   low half of a wider value (Julia 1.12). Enzyme now uses the original load when all its bits reach the
