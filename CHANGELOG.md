@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse differentiate `@fastmath rem(x, y)`. Reverse had no derivative for it, and Forward could crash Julia 1.10.
+  Its derivatives are those of `rem(x, y)`. Check for `fast_remainder` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Reverse differentiates a direct call of the C function `fmod` or `remainder`, as in
+  `ccall(:fmod, Float64, (Float64, Float64), x, y)`. It stopped with "No reverse pass found for `__fmod_finite`", a second name
+  that the C library on Linux has for the same function. Check for `libm_finite_aliases` with `Enzyme.has_dogfood_repair`.
+- If Forward reaches a compiler function for which Enzyme has no derivative, such as counting the leading zeros of the bits of
+  a number, it raises `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
+  Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
 - Reverse can now differentiate the weights in a vectorized product when the loop
   carries the address of a constant input as an integer and uses masked loads.
   Enzyme could stop at the pointer increment with `Could not keep minus one`

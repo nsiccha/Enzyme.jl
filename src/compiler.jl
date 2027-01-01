@@ -656,6 +656,8 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     typeof(Base.cospi) => (:cospi, 1, nothing),
     typeof(Base.:^) => (:pow, 2, nothing),
     typeof(Base.rem) => (:fmod, 2, nothing),
+    # calls `Base.rem_internal`, which works on the bits of the number
+    typeof(Base.FastMath.rem_fast) => (:fmod, 2, nothing),
     typeof(Base.cos) => (:cos, 1, nothing),
     typeof(Base.tan) => (:tan, 1, nothing),
     typeof(Base.exp) => (:exp, 1, nothing),
@@ -4121,7 +4123,6 @@ include("compiler/field_readers.jl")
 include("compiler/argument_copies.jl")
 include("compiler/forward_slot_fields.jl")
 include("compiler/returned_slots.jl")
-include("compiler/tape_types.jl")
 include("compiler/memory_lengths.jl")
 include("compiler/undefined_shadow_stores.jl")
 include("compiler/bitcode_wrappers.jl")
@@ -4637,7 +4638,6 @@ function enzyme!(
         unmark_constant_storage!(mod, mode)
         unmark_lost_updates!(mod)
         unmark_returned_slot_reads!(mod)
-        type_repeated_tape_reads!(mod)
         LLVM.verify(mod)
 
         API.EnzymeLogicErasePreprocessedFunctions(logic)
