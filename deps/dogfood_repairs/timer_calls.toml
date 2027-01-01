@@ -1,0 +1,2 @@
+summary = "Differentiate functions that make a `Timer`, wait for it and close it, and stop with an error of its own for `Timer(f, seconds)`"
+tests = ["test/timers.jl"]

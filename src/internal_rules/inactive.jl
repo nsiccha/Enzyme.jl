@@ -138,9 +138,64 @@ function EnzymeRules.inactive_noinl(::typeof(Base.time), args...)
 end
 # `sleep` only waits and returns `nothing`. Its body makes a `Timer` with calls into
 # Julia's event loop that have no derivative rule, so it must not be inlined.
-# `wait` is not inactive: it can run other tasks whose work has a derivative.
 function EnzymeRules.inactive(::typeof(Base.sleep), args...)
     return nothing
+end
+# The same for a `Timer` that the function makes, waits for and closes itself. Only these
+# methods: another `wait` can be for a task whose work has a derivative, which its own rule
+# takes. `Timer(f, seconds)` starts such work, see `EnzymeTimerCallbackError`.
+function EnzymeRules.inactive(::Type{Base.Timer}, ::Real; kwargs...)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.wait), ::Base.Timer)
+    return nothing
+end
+function EnzymeRules.inactive(::typeof(Base.close), ::Base.Timer)
+    return nothing
+end
+
+# `Timer(f, seconds)` makes a task that calls `f`, and Julia's event loop starts it. No rule sees
+# that start, so nothing would start the reverse pass of the task, and the derivative of what `f`
+# does would be lost without an error. An `f` without data that has a derivative runs as it is.
+function timer_with_callback(config, f::Annotation, seconds::Annotation; kwargs...)
+    f isa Const || throw(Compiler.EnzymeTimerCallbackError())
+    timer = Base.Timer(f.val, seconds.val; kwargs...)
+    primal = EnzymeRules.needs_primal(config) ? timer : nothing
+    # A timer holds nothing with a derivative, so it is its own shadow.
+    shadow = if !EnzymeRules.needs_shadow(config)
+        nothing
+    elseif EnzymeRules.width(config) == 1
+        timer
+    else
+        ntuple(Returns(timer), Val(EnzymeRules.width(config)))
+    end
+    return primal, shadow
+end
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{Type{Base.Timer}}, ::Type{RT},
+        f::Annotation{<:Function}, seconds::Annotation; kwargs...,
+    ) where {RT}
+    primal, shadow = timer_with_callback(config, f, seconds; kwargs...)
+    return EnzymeRules.AugmentedReturn(primal, shadow, nothing)
+end
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{Type{Base.Timer}}, ::Type{RT}, tape,
+        f::Annotation{<:Function}, seconds::Annotation; kwargs...,
+    ) where {RT}
+    f isa Const || throw(Compiler.EnzymeTimerCallbackError())
+    seconds isa Active || return (nothing, nothing)
+    zero_seconds = zero(seconds.val)
+    EnzymeRules.width(config) == 1 && return (nothing, zero_seconds)
+    return (nothing, ntuple(Returns(zero_seconds), Val(EnzymeRules.width(config))))
+end
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{Type{Base.Timer}}, ::Type{RT},
+        f::Annotation{<:Function}, seconds::Annotation; kwargs...,
+    ) where {RT}
+    primal, shadow = timer_with_callback(config, f, seconds; kwargs...)
+    EnzymeRules.needs_shadow(config) || return primal
+    EnzymeRules.needs_primal(config) || return shadow
+    return EnzymeRules.forward_rule_return_type(config, RT)(primal, shadow)
 end
 import Printf as _EnzymePrintf
 function EnzymeRules.inactive_noinl(::typeof(_EnzymePrintf.format), args...)
