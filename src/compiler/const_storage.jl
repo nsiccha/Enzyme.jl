@@ -1034,7 +1034,7 @@ function comes_from_active(
             op in origins.active && return true
         end
         # An integer matters for the bits that it gives a number (`holds_float_bits`).
-        from_bits = isa(cur.value_type, LLVM.IntegerType) && isa(cur, BitStep) ||
+        from_bits = holds_bits(cur.value_type) && (isa(cur, BitStep) || isa(cur, LLVM.ExtractValueInst) || isa(cur, LLVM.InsertValueInst)) ||
             isa(cur, LLVM.BitCastInst) && is_float_data(cur.value_type)
         for op in (from_bits && isa(cur, BitStep) ? bit_operands(cur) : operands)
             (from_bits || holds_pointer(op.value_type) || holds_float(op.value_type)) && push!(todo, op)
@@ -1648,7 +1648,7 @@ end
 function from_constants(@nospecialize(val::LLVM.Value), seen::Set{LLVM.Value})::Bool
     (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
     isa(val, LLVM.SelectInst) && chooses_sign(val) && return true
-    bits = isa(val.value_type, LLVM.IntegerType)
+    bits = holds_bits(val.value_type)
     (bits ? isa(val, BitStep) || isa(val, LLVM.BitCastInst) : isa(val, FloatStep)) || return false
     push!(seen, val)
     for op in (bits ? bit_operands(val) : val.operands)
@@ -1786,7 +1786,9 @@ with the byte offset of one such pointer and where it points.
   stack slot, and so are Julia 1.10's runtime calls that grow or shrink a vector
   at its end (`ARRAY_RELOCATIONS`).
 
-Code on a path that ends in `unreachable` (a bounds error) is ignored. What any
+Code on a path that ends in `unreachable` (a bounds error) is ignored, but in the code of
+a custom rule, what a `catch` reads from the error may point into the object
+(`reach_caught_errors!`). What any
 other call without a body writes is not seen, and neither is a store through a
 pointer this walk has lost (one read back from other memory). `paths` receives
 where each pointer the walk met points, and `slots` the memory that holds pointers into the
@@ -1818,7 +1820,9 @@ function storage_use(
         slots::Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}} = Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(),
         follows_return::Bool = false,
         dead::Set{LLVM.BasicBlock} = guaranteed_unreachable(fn),
-        loads::Union{Nothing, SlotLoadCache} = nothing,
+        loads::Union{Nothing, SlotLoadCache} = nothing;
+        # Only summaries are made of a function in the code of a custom rule.
+        errors::Vector{RuleError} = gutils === nothing ? rule_errors(fn) : RuleError[],
     )::StorageUse
     use = StorageUse(summaries.headers)
     returned = nothing
@@ -1857,12 +1861,14 @@ function storage_use(
     end
     for (slot, at, path) in held_roots
         hold!(slots, slot, at, path)
+        reach_caught_errors!(use, paths, todo, errors, slot, path, summaries)
     end
     # Following a slot can reach more pointers, and walking those can fill more slots.
     while true
         while !isempty(todo)
             cur = pop!(todo)
             path = paths[cur]
+            reach_caught_errors!(use, paths, todo, errors, cur, path, summaries)
             for u in cur.uses
                 user = u.user
                 if isa(user, LLVM.ConstantExpr)
@@ -1979,7 +1985,7 @@ function storage_use(
                         elseif may_be_active(gutils, source, summaries)
                             record_copy!(use, path, user, path)
                         end
-                    elseif (holds_float(stored.value_type) || holds_float_bits(stored) || moves_number(user)) &&
+                    elseif (holds_float(stored.value_type) || moves_number(user) || holds_float_bits(stored)) &&
                             may_be_active(gutils, stored, summaries)
                         record_access!(use.stores, path, user)
                     elseif summaries.headers && holds_pointer(stored.value_type) && !isa(stored, LLVM.Constant) &&
@@ -2026,6 +2032,9 @@ function storage_use(
                         source === nothing || push!(copied_blocks, (path, user, source))
                     end
                     call_storage_use!(use, moves, calls, slots, paths, todo, user, cur, path, gutils, dead, summaries, summary)
+                    # A `catch` in the code of a custom rule may get the object from its error this way.
+                    gutils === nothing && reads_part(user) && reads_part_in_rule(errors, user, cur) &&
+                        reach!(paths, todo, user, below(path))
                 else
                     record_lost!(use, below(path), user)
                 end
@@ -2327,7 +2336,7 @@ function leading_parameters(
             add_put_values!(todo, cur)
             continue
         end
-        from_bits = isa(cur.value_type, LLVM.IntegerType) || isa(cur, LLVM.BitCastInst)
+        from_bits = holds_bits(cur.value_type) || isa(cur, LLVM.BitCastInst)
         ops = isa(cur, LLVM.CallInst) ? leading_operands(cur, origins) : isa(cur, BitStep) ? bit_operands(cur) : cur.operands
         for op in ops
             (from_bits || holds_pointer(op.value_type) || holds_float(op.value_type)) && push!(todo, op)
@@ -2652,41 +2661,260 @@ end
 
 # Whether `inst`, a load or store of an integer, moves a number: LLVM copies a single element of an
 # array this way. The Julia layout of the memory gives the type (`loadstore_entries`).
-function moves_number(@nospecialize(inst::LLVM.Value))::Bool
-    (isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)) || return false
-    haskey(inst.metadata, "enzyme_truetype") || return false
-    types = inst.metadata["enzyme_truetype"]
-    isa(types, LLVM.MDNode) || return false
-    for entry in types.operands
-        isa(entry, LLVM.MDString) && startswith(convert(String, entry), "Float@") && return true
+moves_number(@nospecialize(inst::LLVM.Value))::Bool =
+    (isa(inst, LLVM.LoadInst) || isa(inst, LLVM.StoreInst)) && holds_number_at(listed_parts(inst), 0, typemax(Int), false)
+
+# The name of the type and the first byte of each part of what `inst` moves, if `loadstore_entries` or `copy_truetype`
+# found them.
+function listed_parts(inst::LLVM.Instruction)::Vector{Tuple{String, Int}}
+    parts = Tuple{String, Int}[]
+    haskey(inst.metadata, "enzyme_truetype") || return parts
+    entries = metadata_operands(inst.metadata["enzyme_truetype"])
+    for i in 1:2:(length(entries) - 1)
+        add_part_type!(parts, entries[i], entries[i + 1])
+    end
+    return parts
+end
+
+# The same for what `load` reads, which may only have a type tree: after its own name, a byte and the tree of what is
+# there, for each part.
+function loaded_parts(load::LLVM.LoadInst)::Vector{Tuple{String, Int}}
+    parts = listed_parts(load)
+    isempty(parts) && haskey(load.metadata, "enzyme_type") || return parts
+    entries = metadata_operands(load.metadata["enzyme_type"])
+    for i in 2:2:(length(entries) - 1)
+        tree = metadata_operands(entries[i + 1])
+        isempty(tree) || add_part_type!(parts, first(tree), entries[i])
+    end
+    return parts
+end
+
+metadata_operands(@nospecialize(md))::Vector{Any} = isa(md, LLVM.MDNode) ? collect(Any, md.operands) : Any[]
+
+# In a type tree, the byte -1 stands for all bytes.
+function add_part_type!(parts::Vector{Tuple{String, Int}}, @nospecialize(name), @nospecialize(at))::Nothing
+    isa(name, LLVM.MDString) && isa(at, LLVM.ConstantAsMetadata) || return nothing
+    push!(parts, (convert(String, name), max(convert(Int, LLVM.Value(at)), 0)))
+    return nothing
+end
+
+# Whether one of `parts` has a number in the `size` bytes at `from`. With `whole`, these have to hold all of the number.
+function holds_number_at(parts::Vector{Tuple{String, Int}}, from::Int, size::Int, whole::Bool)::Bool
+    for (i, (name, at)) in enumerate(parts)
+        startswith(name, "Float@") || continue
+        next = i < length(parts) ? parts[i + 1][2] : typemax(Int)
+        if whole
+            # There may be several numbers in a part.
+            len = float_bytes(name)
+            start = at + len * cld(max(from - at, 0), len)
+            start + len <= next && start + len - from <= size && return true
+        else
+            (at - from >= size || at < next <= from) || return true
+        end
     end
     return false
 end
 
+# Whether `parts` say that all of the `size` bytes at `from` are those of integers.
+function holds_integer_at(parts::Vector{Tuple{String, Int}}, from::Int, size::Int)::Bool
+    length(parts) == 1 && return first(parts) == ("Integer", 0)
+    for at in from:(from + size - 1)
+        ("Integer", at) in parts || return false
+    end
+    return true
+end
+
+function float_bytes(name::String)::Int
+    endswith(name, "@double") && return 8
+    endswith(name, "@float") && return 4
+    return endswith(name, "@half") || endswith(name, "@bf16") ? 2 : 16
+end
+
+# Whether `ty` is an integer or an array of integers. Julia 1.12 loads the two parts of a `ComplexF64` or of a tuple
+# `(1, 2.0)` at once, as two integers.
+holds_bits(@nospecialize(ty::LLVM.LLVMType))::Bool =
+    isa(ty, LLVM.IntegerType) || isa(ty, LLVM.ArrayType) && isa(ty.element_type, LLVM.IntegerType)
+
+# What `holds_float_bits` still has to look at and what it has met: a value, the first byte and the number of bytes of it that
+# count, and whether they were shifted. For a pointer, they are bytes of the memory there. `looked` counts the steps.
+mutable struct NumberSearch
+    const todo::Vector{Tuple{LLVM.Value, Int, Int, Bool}}
+    const seen::Set{Tuple{LLVM.Value, Int, Int, Bool}}
+    const dl::LLVM.DataLayout
+    looked::Int
+end
+
+# After that many steps, `holds_float_bits` takes the integer for a number.
+const MAX_NUMBER_STEPS = 1024
+
 # Whether the integer `val` has the bits of a number: LLVM loads and stores a number as an integer
 # where its bits are only copied or changed. What is left of one number after a shift, such as its
-# sign, is none, but one of several numbers is.
+# sign, is none, but one of several numbers is. The same for an array of integers, if one of them has.
 function holds_float_bits(@nospecialize(val::LLVM.Value))::Bool
-    (isa(val.value_type, LLVM.IntegerType) && LLVM.width(val.value_type) in (16, 32, 64, 128)) || return false
-    seen = Set{Tuple{LLVM.Value, Bool}}()
-    todo = Tuple{LLVM.Value, Bool}[(val, false)]
-    while !isempty(todo)
-        cur, shifted = pop!(todo)
-        (isa(cur.value_type, LLVM.IntegerType) && isa(cur, LLVM.Instruction) && !((cur, shifted) in seen)) || continue
-        push!(seen, (cur, shifted))
-        if isa(cur, LLVM.BitCastInst)
-            from = cur.operands[1].value_type
-            is_float_data(from) && !(shifted && isa(from, LLVM.FloatingPointType)) && return true
+    (isa(val, LLVM.Instruction) && holds_bits(val.value_type)) || return false
+    part = isa(val.value_type, LLVM.ArrayType) ? val.value_type.element_type : val.value_type
+    LLVM.width(part) in (16, 32, 64, 128) || return false
+    dl = val.parent.parent.parent.datalayout
+    first_step = (val, 0, Int(LLVM.storage_size(dl, val.value_type)), false)
+    search = NumberSearch([first_step], Set{Tuple{LLVM.Value, Int, Int, Bool}}(), dl, 0)
+    while !isempty(search.todo)
+        cur, from, size, shifted = step = pop!(search.todo)
+        step in search.seen && continue
+        push!(search.seen, step)
+        (search.looked += 1) > MAX_NUMBER_STEPS && return true
+        if isa(cur.value_type, LLVM.PointerType)
+            (isa(cur, LLVM.Instruction) || isa(cur, LLVM.Argument)) && gets_number!(search, cur, from, size, shifted) && return true
+            continue
         end
-        !shifted && isa(cur, LLVM.LoadInst) && moves_number(cur) && return true
-        isa(cur, BitStep) || continue
-        flips_sign(cur) && !shifted && return true
-        shifted |= isa(cur, LLVM.LShrInst) || isa(cur, LLVM.TruncInst)
-        for op in bit_operands(cur)
-            push!(todo, (op, shifted))
+        (holds_bits(cur.value_type) && isa(cur, LLVM.Instruction)) || continue
+        if isa(cur, LLVM.BitCastInst)
+            holds_number_at(dl, cur.operands[1].value_type, from, size, shifted) && return true
+        elseif isa(cur, LLVM.ExtractValueInst)
+            whole = cur.operands[1]
+            at, _ = read_plan_aggregate_offset(dl, whole.value_type, read_plan_extract_indices(cur))
+            push!(search.todo, (whole, at + from, size, shifted))
+        elseif isa(cur, LLVM.InsertValueInst)
+            whole, part = cur.operands
+            at, _ = member_offset(dl, whole.value_type, value_indices(cur))
+            len = Int(LLVM.storage_size(dl, part.value_type))
+            add_part!(search, part, at, len, from, size, shifted)
+            # Of the other value, what `part` does not replace.
+            from < at && push!(search.todo, (whole, from, min(size, at - from), shifted))
+            rest = max(from, at + len)
+            rest < from + size && push!(search.todo, (whole, rest, from + size - rest, shifted))
+        elseif isa(cur, LLVM.LoadInst)
+            parts = loaded_parts(cur)
+            holds_number_at(parts, from, size, shifted) && return true
+            holds_integer_at(parts, from, size) && continue
+            # Julia keeps a number in a stack slot, as an integer, that is used after a `try` and known before it.
+            memory, at = constant_field_pointer(cur.operands[1])
+            push!(search.todo, (memory, at + from, size, shifted))
+        elseif isa(cur, BitStep)
+            flips_sign(cur) && !shifted && return true
+            shifted |= isa(cur, LLVM.LShrInst) || isa(cur, LLVM.TruncInst)
+            add_operand_bits!(search, cur, from, size, shifted)
         end
     end
     return false
+end
+
+# Look at what the `size` bytes at `from` get from `part`, which has the `len` bytes at `at`.
+function add_part!(
+        search::NumberSearch, @nospecialize(part::LLVM.Value), at::Int, len::Int, from::Int, size::Int, shifted::Bool,
+    )::Nothing
+    start, stop = max(from, at), min(from + size, at + len)
+    start < stop && push!(search.todo, (part, start - at, stop - start, shifted))
+    return nothing
+end
+
+# Look at what the `size` bytes at `from` of what `step` computes get from its operands.
+function add_operand_bits!(search::NumberSearch, step::LLVM.Instruction, from::Int, size::Int, shifted::Bool)::Nothing
+    if !(isa(step, LLVM.LShrInst) || isa(step, LLVM.ShlInst))
+        low, high = masked_bytes(step)
+        for op in bit_operands(step)
+            stop = min(high, Int(LLVM.storage_size(search.dl, op.value_type)), from + size)
+            start = max(low, from)
+            start < stop && push!(search.todo, (op, start, stop - start, shifted))
+        end
+        return nothing
+    end
+    op, amount = step.operands
+    if isa(amount, LLVM.ConstantInt)
+        by = isa(step, LLVM.LShrInst) ? convert(Int, amount) : -convert(Int, amount)
+        low, high = max(8 * from + by, 0), min(8 * (from + size) + by, Int(LLVM.width(op.value_type)))
+        # A number that has lost a bit is none.
+        start, stop = shifted ? (cld(low, 8), fld(high, 8)) : (fld(low, 8), cld(high, 8))
+        start < stop && push!(search.todo, (op, start, stop - start, shifted))
+        return nothing
+    end
+    # A shift by an unknown number of bits leaves only a part of a number as large as the integer.
+    len = Int(LLVM.storage_size(search.dl, op.value_type)) - Int(shifted)
+    for start in 0:Int(shifted)
+        len > 0 && push!(search.todo, (op, start, len, shifted))
+    end
+    return nothing
+end
+
+# The bytes that `step` keeps if it is an `and` with a constant: LLVM widens a part of an integer with one.
+function masked_bytes(step::LLVM.Instruction)::Tuple{Int, Int}
+    if isa(step, LLVM.AndInst) && LLVM.width(step.value_type) <= 64
+        for op in step.operands
+            isa(op, LLVM.ConstantInt) || continue
+            mask = convert(UInt64, op)
+            return trailing_zeros(mask) ÷ 8, cld(64 - leading_zeros(mask), 8)
+        end
+    end
+    return 0, typemax(Int)
+end
+
+# Whether a value of type `ty` has a number in the `size` bytes at `from`. After a shift, only a whole number counts.
+function holds_number_at(dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), from::Int, size::Int, shifted::Bool)::Bool
+    if isa(ty, LLVM.StructType)
+        for (i, member) in enumerate(ty.elements)
+            at = Int(LLVM.API.LLVMOffsetOfElement(dl, ty, i - 1))
+            holds_number_at(dl, member, from - at, size, shifted) && return true
+        end
+        return false
+    elseif isa(ty, LLVM.ArrayType) || isa(ty, LLVM.VectorType)
+        member = ty.element_type
+        stride = Int(LLVM.abi_size(dl, member))
+        stride == 0 && return false
+        for i in max(fld(from, stride), 0):min(fld(from + size - 1, stride), Int(ty.length) - 1)
+            holds_number_at(dl, member, from - i * stride, size, shifted) && return true
+        end
+        return false
+    end
+    isa(ty, LLVM.FloatingPointType) || return false
+    len = Int(LLVM.storage_size(dl, ty))
+    return shifted ? from <= 0 && len <= from + size : from < len && from + size > 0
+end
+
+# Whether the function puts a number into the `size` bytes at `from` of the memory at `ptr`, such as a stack slot. What it
+# stores there as integers, or copies from other memory, is looked at next.
+function gets_number!(search::NumberSearch, @nospecialize(ptr::LLVM.Value), from::Int, size::Int, shifted::Bool)::Bool
+    dl = search.dl
+    for u in ptr.uses
+        (search.looked += 1) > MAX_NUMBER_STEPS && return true
+        user = u.user
+        if isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst)
+            gets_number!(search, user, from, size, shifted) && return true
+        elseif isa(user, LLVM.GetElementPtrInst)
+            offset = constant_gep_offset(user)
+            offset === nothing || gets_number!(search, user, from - offset, size, shifted) && return true
+        elseif isa(user, LLVM.StoreInst) && user.operands[2] == ptr
+            stored = user.operands[1]
+            holds_number_at(dl, stored.value_type, from, size, shifted) && return true
+            add_part!(search, stored, 0, Int(LLVM.storage_size(dl, stored.value_type)), from, size, shifted)
+        elseif isa(user, LLVM.CallInst) && is_block_copy(user)
+            user.arguments[1] == ptr || continue
+            len = user.arguments[3]
+            start, stop = max(from, 0), isa(len, LLVM.ConstantInt) ? min(from + size, convert(Int, len)) : from + size
+            start < stop || continue
+            holds_number_at(listed_parts(user), start, stop - start, shifted) && return true
+            memory, at = constant_field_pointer(user.arguments[2])
+            push!(search.todo, (memory, at + start, stop - start, shifted))
+        elseif isa(user, LLVM.CallInst)
+            ty = returned_type(user, ptr)
+            ty === nothing || holds_number_at(dl, ty, from, size, shifted) && return true
+        end
+    end
+    return false
+end
+
+# The type of what `call` returns in the memory at `ptr`, or `nothing`.
+function returned_type(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value))::Union{Nothing, LLVM.LLVMType}
+    fn = call.called_operand
+    for (i, arg) in enumerate(call.arguments)
+        arg == ptr || continue
+        for attr in call_argument_attributes(call, i)
+            ty = sret_attr_type(attr)
+            if ty === nothing && is_string_attr(attr, "enzyme_sret") && isa(fn, LLVM.Function) && i <= length(fn.parameters)
+                ty = sret_ty(fn, i, nothing, false)
+            end
+            ty === nothing || return ty
+        end
+    end
+    return nothing
 end
 
 # Whether the integer `val` is taken for the bits of a number (`holds_float_bits`).
@@ -6868,6 +7096,46 @@ function reach!(
     return nothing
 end
 
+# Whether `fn`, which reads the error that its caller caught, or a function that it calls for this, stores a number
+# through what it reads.
+function writes_to_error(
+        fn::LLVM.Function, path::StoragePath, summaries::StorageSummaries, readers::Set{LLVM.Function},
+        seen::Set{LLVM.Function} = Set{LLVM.Function}(),
+    )::Bool
+    fn in seen && return false
+    push!(seen, fn)
+    reads = error_reads(fn, readers)
+    roots = Tuple{LLVM.Value, StoragePath}[]
+    for read in reads
+        push!(roots, (read, path))
+        gives_number(read) && writes_to_error(read.called_operand, path, summaries, readers, seen) && return true
+    end
+    dead = guaranteed_unreachable(fn)
+    use = storage_use(
+        roots, Tuple{LLVM.Value, Int, StoragePath}[], fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true;
+        errors = RuleError[RuleError(fn, nothing, dead, reads)],
+    )
+    return !isempty(use.stores.found)
+end
+
+# Record that what `fn` reads from one of `errors`, which it catches, leads to `path` if the error may hold `val`,
+# a pointer to it or to memory that holds one.
+function reach_caught_errors!(
+        use::StorageUse, paths::Dict{LLVM.Value, StoragePath}, todo::Vector{LLVM.Value}, errors::Vector{RuleError},
+        @nospecialize(val::LLVM.Value), path::StoragePath, summaries::StorageSummaries,
+    )::Nothing
+    for error in errors
+        may_lead_to(error, val) || continue
+        for read in error.reads
+            (val == read || haskey(paths, read) && same_path(paths[read], below(path))) && continue
+            reach!(paths, todo, read, below(path))
+            gives_number(read) && writes_to_error(read.called_operand, below(path), summaries, error_readers(error.fn.parent)) &&
+                record_access!(use.stores, below(path), read)
+        end
+    end
+    return nothing
+end
+
 # Whether `copy`, a `memcpy` or `memmove`, moves nothing that has a derivative or leads to one, as the Julia type says
 # (`memory_without_derivative`). Julia copies a struct of two words or more this way, such as a handle of a C library
 # with a number. A copy by integer loads and stores uses `COPIED_ADDRESS` instead.
@@ -7842,6 +8110,18 @@ function constant_storage_message(
     return String(take!(io))
 end
 
+# The last place in `bb` before it enters a `try`, for a check that may raise. On Julia 1.10 the handler is in place
+# once the block has entered it, but the block only tests at its end whether it runs again for an error. An error
+# raised in between was raised again and again, without end.
+function outside_try(bb::LLVM.BasicBlock)::LLVM.Instruction
+    for inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        name = called_function_name(inst)
+        (name in EXCEPTION_HANDLER_PUSHES || name in EXCEPTION_HANDLER_ENTRIES) && return inst
+    end
+    return bb.terminator
+end
+
 """
     mark_constant_storage!(mod, primalf, args_activity, read_later = Pair{Int, Tuple}[], only_read_later = false)
 
@@ -7940,7 +8220,7 @@ function mark_constant_storage!(
     for fn in mod.functions, p in fn.parameters
         haskey(marked, p) || continue
         push!(checked, fn)
-        position!(builder, LLVM.before(fn.entry.terminator))
+        position!(builder, LLVM.before(outside_try(fn.entry)))
         call!(
             builder, fty, check,
             LLVM.Value[first_pointer!(builder, p), ConstantInt(LLVM.Int32Type(), marked[p] ? CHECK_COPIES : CHECK_ALL)],
