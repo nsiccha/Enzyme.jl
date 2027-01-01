@@ -113,6 +113,14 @@ function gives_number(read::LLVM.CallInst)::Bool
     return false
 end
 
+# Whether `fn` is a method of Julia's own functions that only return the errors or where they were thrown.
+function returns_exceptions(fn::LLVM.Function)::Bool
+    mi, _ = enzyme_custom_extract_mi(fn, false)
+    isa(mi, Core.MethodInstance) || return false
+    F = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters[1]
+    return F === typeof(Base.current_exceptions) || F === typeof(Base.catch_backtrace)
+end
+
 # Whether `fn` is a function with a custom rule, or one that such a function may call.
 function may_run_in_rule(fn::LLVM.Function)::Bool
     seen = Set{LLVM.Function}()
@@ -154,7 +162,7 @@ function may_lead_to(error::RuleError, @nospecialize(ptr::LLVM.Value), seen::Set
                 for arg in user.arguments
                     (arg != ptr && isa(arg.value_type, LLVM.PointerType)) || continue
                     holder, _ = constant_field_pointer(arg)
-                    is_stack_slot(holder) && may_lead_to(error, holder, seen) && return true
+                    (is_stack_slot(holder) || is_fresh_object(holder)) && may_lead_to(error, holder, seen) && return true
                 end
             end
         elseif holds_pointer(user.value_type)
@@ -323,3 +331,78 @@ end
 
 # Whether `call` is a call of the runtime that returns an element of an array.
 reads_element(call::LLVM.CallInst)::Bool = public_runtime_name(called_function_name(call)) in ELEMENT_CALLS
+
+# The blocks among `dead`, those of `fn` that never return, in which the code of a custom rule may write something before an
+# error that it catches, and those that lead there.
+function blocks_before_caught_throws(fn::LLVM.Function, dead::Set{LLVM.BasicBlock})::Set{LLVM.BasicBlock}
+    caught = Set{LLVM.BasicBlock}()
+    (isempty(dead) || isempty(handler_entries(fn.parent)) || !may_run_in_rule(fn)) && return caught
+    todo = LLVM.BasicBlock[]
+    for bb in dead
+        for inst in bb.instructions
+            writes_before_throw(inst) && is_throw_caught(inst) || continue
+            push!(caught, bb)
+            push!(todo, bb)
+            break
+        end
+    end
+    while !isempty(todo)
+        for bb in pop!(todo).predecessors
+            (bb in dead && !(bb in caught)) || continue
+            push!(caught, bb)
+            push!(todo, bb)
+        end
+    end
+    return caught
+end
+
+# Whether `inst` may write to memory that the function did not make: a store, a copy, or a call of code that may do so. The
+# functions in `seen` are being looked at, or do not write.
+function writes_before_throw(inst::LLVM.Instruction, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
+    isa(inst, LLVM.StoreInst) && return !in_own_memory(inst.operands[2]) && !sets_handler(inst)
+    isa(inst, LLVM.CallInst) || return false
+    is_block_copy(inst) && return !in_own_memory(inst.arguments[1])
+    callee = inst.called_operand
+    rule_dispatch_operands(inst) === nothing || return !makes_exception(inst)
+    (isa(callee, LLVM.Function) && !isempty(callee.blocks)) || return writes_memory(inst) && !throws_error(inst)
+    # Such as `throw_boundserror`, which only makes the error.
+    callee in seen && return false
+    push!(seen, callee)
+    for bb in callee.blocks, inner in bb.instructions
+        writes_before_throw(inner, seen) && return true
+    end
+    return false
+end
+
+# Whether `store` tells the task where the `try` begins, as the compiled code does itself from Julia 1.12 on.
+function sets_handler(store::LLVM.StoreInst)::Bool
+    buffer = store.operands[1]
+    isa(buffer, LLVM.ExtractValueInst) || return false
+    enter = buffer.operands[1]
+    return isa(enter, LLVM.CallInst) && enter in handler_entries(store.parent.parent.parent)
+end
+
+function in_own_memory(@nospecialize(ptr::LLVM.Value))::Bool
+    holder, _ = constant_field_pointer(ptr)
+    return is_stack_slot(holder) || is_fresh_object(holder)
+end
+
+# Whether the program goes on after an error that `inst` leads to: it is in a `try` whose `catch` returns, or in a function
+# that is called in one.
+function is_throw_caught(inst::LLVM.Instruction, seen::Set{LLVM.Instruction} = Set{LLVM.Instruction}())::Bool
+    inst in seen && return false
+    push!(seen, inst)
+    fn = inst.parent.parent
+    for enter in handler_entries(fn.parent)
+        (enter.parent.parent == fn && catch_block_resumes(enter)) || continue
+        region = try_region(enter)
+        (region === nothing || is_inside(handler_depths(region), inst)) && return true
+    end
+    for u in fn.uses
+        call = u.user
+        # Anything may call it otherwise.
+        (isa(call, LLVM.CallInst) && call.called_operand == fn) || return true
+        is_throw_caught(call, seen) && return true
+    end
+    return false
+end

@@ -34,10 +34,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   error that it caught, such as the array in a `BoundsError`. The gradient is right if the rule gets that array as
   `Duplicated`, because it came in a tuple or an object with differentiated data, and the program later reads the array from
   there, too. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a function that writes into the array
-  directly. A rule still gets `Const` if its function only checks bounds, or only reads, prints or logs the error that it
-  caught. If the function hands the error to other code that Enzyme cannot see through, the rule may get `Duplicated` although
-  nothing is written. A write can still be lost without an error if a helper of the function does it: one that gets an error
-  which holds the number, too, or one that always throws after the write. Check for `rule_caught_errors` with
+  directly. This includes a write in a helper that only gets the error, if that holds the number, too, and a write before an
+  error that the function catches, as in a helper that always throws. A rule still gets `Const` if its function only checks
+  bounds, or only reads, prints or logs the error that it caught. If the function hands the error to other code that Enzyme
+  cannot see through, the rule may get `Duplicated` although nothing is written. Check for `rule_caught_errors` with
   `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into an array from a `Const`
   tuple or immutable object, if the function first puts the array and the number into a new tuple, `Ref` or object and a helper

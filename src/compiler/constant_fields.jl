@@ -362,17 +362,21 @@ function aggregate_only_used_in(dead::Set{LLVM.BasicBlock}, agg::LLVM.InsertValu
 end
 
 # Whether `inst` never runs differentiated: it is in a function the differentiated
-# function cannot reach, or in a block from which every path ends in `unreachable`.
+# function cannot reach, or in a block from which every path ends in `unreachable`. The code of a
+# custom rule may catch that error, and then what such a block writes counts (`blocks_before_caught_throws`).
 function in_unreachable(cf::ConstantFields, inst::LLVM.Instruction)::Bool
     bb = inst.parent
     f = bb.parent
-    f in cf.reachable || return true
+    return !(f in cf.reachable) || bb in unreachable_blocks(cf, f)
+end
+
+function unreachable_blocks(cf::ConstantFields, f::LLVM.Function)::Set{LLVM.BasicBlock}
     dead = get(cf.unreachable, f, nothing)
-    if dead === nothing
-        dead = guaranteed_unreachable(f)
-        cf.unreachable[f] = dead
-    end
-    return bb in dead
+    dead === nothing || return dead
+    dead = guaranteed_unreachable(f)
+    setdiff!(dead, blocks_before_caught_throws(f, dead))
+    cf.unreachable[f] = dead
+    return dead
 end
 
 # Whether all call sites of `f` are visible: a defined internal function, used only
@@ -1061,10 +1065,24 @@ function caught_errors_only_read(cf::ConstantFields, f::LLVM.Function, @nospecia
     end
     for error in errors
         may_lead_to(error, val) || continue
-        for read in error.reads
-            gives_number(read) && return false
-            only_reported(read, false, error.dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, read, visited, true) || return false
-        end
+        only_reads_error(cf, error.reads, visited, Set{LLVM.Function}()) || return false
+    end
+    return true
+end
+
+# The same for the calls `reads`, which read an error. A function that they call may write to the error itself.
+function only_reads_error(
+        cf::ConstantFields, reads::Vector{LLVM.CallInst}, visited::Set{LLVM.Value}, seen::Set{LLVM.Function},
+    )::Bool
+    for read in reads
+        gives_number(read) && return false
+        dead = unreachable_blocks(cf, read.parent.parent)
+        only_reported(read, false, dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, read, visited, true) || return false
+        callee = read.called_operand
+        (isa(callee, LLVM.Function) && !isempty(callee.blocks) && !(callee in seen) && !returns_exceptions(callee)) || continue
+        push!(seen, callee)
+        inner = error_reads(callee, error_readers(callee.parent))
+        only_reads_error(cf, inner, visited, seen) || return false
     end
     return true
 end

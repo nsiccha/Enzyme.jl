@@ -52,6 +52,37 @@ rrw_keyword!(y; a) = fill!(y, a)
 @noinline rrw_handed(x, a) = (fill!(vec(rrw_hide(x))::Vector{Float64}, a); a)
 @noinline rrw_scaled(x, a) = (copyto!(rrw_hide(x), [a, a, a]); a)
 @noinline rrw_splat(x, a) = (fill!(rrw_hide((x, a))...); a)
+# The method throws after the write, and the function goes on.
+@noinline rrw_fill_throw!(x, a) = (fill!(x, a); throw(ArgumentError("no")))
+@noinline function rrw_throws(x, a)
+    try
+        rrw_fill_throw!(rrw_hide(x), a)
+    catch
+    end
+    return a
+end
+@noinline rrw_hidden_throw!(x, a) = (fill!(rrw_hide(x), a); throw(ArgumentError("no")))
+@noinline function rrw_throws_inside(x, a)
+    try
+        rrw_hidden_throw!(x, a)
+    catch
+    end
+    return a
+end
+# The method only gets an error, which holds the array and the number. The compiler knows neither type.
+struct RRWBoth <: Exception
+    b::Vector{Float64}
+    a::Float64
+end
+@noinline rrw_put_own!(err) = (fill!(err.b, err.a); nothing)
+@noinline function rrw_error(x, a)
+    try
+        throw(RRWBoth(x, a))
+    catch err
+        rrw_hide(rrw_put_own!)(rrw_hide(err))
+    end
+    return a
+end
 # Nothing says which method this calls when the derivative is compiled.
 const RRW_WRITERS = Any[fill!]
 @noinline rrw_unknown(x, a) = (RRW_WRITERS[1](x, a); a)
@@ -59,6 +90,7 @@ const RRWWrites = Union{
     typeof(rrw_hidden), typeof(rrw_ref), typeof(rrw_elements), typeof(rrw_broadcast), typeof(rrw_unspecialized),
     typeof(rrw_invoke), typeof(rrw_latest), typeof(rrw_field), typeof(rrw_twice), typeof(rrw_together), typeof(rrw_callable),
     typeof(rrw_keywords), typeof(rrw_handed), typeof(rrw_scaled), typeof(rrw_splat), typeof(rrw_unknown), typeof(rrw_open),
+    typeof(rrw_throws), typeof(rrw_throws_inside), typeof(rrw_error),
 }
 
 # These write nothing with a derivative, so the program keeps working.
@@ -199,7 +231,7 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
 @testset "A rule whose function writes through a call resolved at run time ($how)" for how in RRW_WAYS
     @testset "$f" for f in (
             rrw_hidden, rrw_ref, rrw_elements, rrw_broadcast, rrw_unspecialized, rrw_invoke, rrw_latest, rrw_field, rrw_twice,
-            rrw_together, rrw_callable, rrw_keywords, rrw_handed, rrw_scaled, rrw_splat,
+            rrw_together, rrw_callable, rrw_keywords, rrw_handed, rrw_scaled, rrw_splat, rrw_throws, rrw_throws_inside, rrw_error,
         )
         # In the tuple, the array has a shadow. Without one, only the error is right. `rrw_any!` is compiled for any
         # type, and the walk of that method finds the write without a lookup.
