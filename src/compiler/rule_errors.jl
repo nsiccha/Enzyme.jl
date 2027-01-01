@@ -443,11 +443,12 @@ end
 
 # Whether `call` may get a pointer to memory of the program, other than to a number or a text.
 function gets_memory(call::LLVM.CallInst)::Bool
-    for arg in call.arguments
+    params = call.called_operand.parameters
+    for (i, arg) in enumerate(call.arguments)
         (isa(arg, LLVM.Constant) || isa(arg.value_type, LLVM.FloatingPointType) || is_task_memory(arg)) && continue
-        # Julia 1.10 passes a `Ptr` as an integer.
-        isa(arg.value_type, LLVM.PointerType) || return true
         T = abs_typeof(arg, enzyme_context())[2]
+        # Julia 1.10 passes a `Ptr` as an integer. Only the parameter says which of the two it is.
+        T === nothing && i <= length(params) && (T = abs_typeof(params[i], enzyme_context())[2])
         # Julia 1.12 loads a text that the code contains from a global variable.
         T !== nothing && T <: Union{Number, String, Symbol} || return true
     end

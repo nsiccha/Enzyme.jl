@@ -450,6 +450,40 @@ end
     end
     return a
 end
+# The number in the error comes from the array and from `a`.
+@noinline function rce_mixes_old(x, a)
+    try
+        throw(RCEBoth(x, 0 * x[end] + a))
+    catch err
+        err isa RCEBoth && rce_put_own!(err)
+    end
+    return a
+end
+# The function takes the array into a variable or a `Ref` before it throws, and writes afterwards.
+@noinline function rce_assigned_before_throw(x, a)
+    y = zeros(3)
+    try
+        if length(x) > 2
+            y = x
+            throw(ArgumentError("no"))
+        end
+    catch
+    end
+    fill!(y, a)
+    return a
+end
+@noinline function rce_kept_before_throw(x, a)
+    r = Ref(zeros(3))
+    try
+        if length(x) > 2
+            r[] = x
+            throw(ArgumentError("no"))
+        end
+    catch
+    end
+    fill!(r[], a)
+    return a
+end
 # Here, a helper only returns the error, which Julia puts into the stack frame of the function.
 @noinline function rce_gets_current(x, a)
     try
@@ -491,6 +525,7 @@ end
 const RCEWritesReviewed = Union{
     typeof(rce_other_error), typeof(rce_rethrown), typeof(rce_given_before_throw), typeof(rce_made_and_set),
     typeof(rce_helper_reads_and_throws), typeof(rce_helper_reads_and_logs), typeof(rce_gets_current),
+    typeof(rce_mixes_old), typeof(rce_kept_before_throw),
 }
 const RCEWritesBoth = Union{
     typeof(rce_both), typeof(rce_both_untyped), typeof(rce_both_hidden), typeof(rce_both_changed),
@@ -499,6 +534,7 @@ const RCEWritesBoth = Union{
     typeof(rce_throws_on_error),
 }
 const RCEWritesPlainly = Union{
+    typeof(rce_assigned_before_throw),
     typeof(rce_number), typeof(rce_throws_after_address),
     typeof(rce_throws_after), typeof(rce_throws_after_loop), typeof(rce_throws_in_branch), typeof(rce_throws_two_down),
     typeof(rce_helper_throws_in_branch), typeof(rce_helper_catches), typeof(rce_throws_past_finally),
@@ -685,7 +721,38 @@ end
     end
     return a
 end
+# The text of the error has an integer in it.
+@noinline rce_refuse_length(x) = throw(RCENamed(x, "bad length $(length(x))"))
+@noinline function rce_named_length(x, a)
+    try
+        rce_refuse_length(x)
+    catch
+    end
+    return a
+end
+# The number is read at an index that is only known at run time, or computed from nothing but the array.
+@noinline rce_undo_last!(err) = (err.b[end] = err.a; nothing)
+@noinline function rce_undone_last(x, a)
+    old = x[end]
+    try
+        throw(RCEBoth(x, old))
+    catch err
+        err isa RCEBoth && rce_undo_last!(err)
+    end
+    return a
+end
+@noinline rce_undo_sum!(err) = (err.b[1] = err.a - err.b[2] - err.b[3]; nothing)
+@noinline function rce_undone_sum(x, a)
+    old = sum(x)
+    try
+        throw(RCEBoth(x, old))
+    catch err
+        err isa RCEBoth && rce_undo_sum!(err)
+    end
+    return a
+end
 const RCEReads = Union{
+    typeof(rce_named_length), typeof(rce_undone_last), typeof(rce_undone_sum),
     typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named), typeof(rce_reads_current), typeof(rce_counted),
     typeof(rce_both_read), typeof(rce_both_logged), typeof(rce_held_kept), typeof(rce_both_kept),
     typeof(rce_throws_after_reset), typeof(rce_throws_copy), typeof(rce_throws_message),
@@ -762,6 +829,7 @@ end
             rce_helper_catches, rce_throws_past_finally, rce_throws_with_tuple, rce_throws_on_error,
             rce_other_error, rce_rethrown, rce_given_before_throw, rce_made_and_set, rce_helper_reads_and_throws,
             rce_helper_reads_and_logs, rce_gets_current, rce_throws_after_address,
+            rce_mixes_old, rce_assigned_before_throw, rce_kept_before_throw,
         )
         result, _ = rce_run(how, f)
         # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
@@ -778,16 +846,18 @@ end
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,
             rce_prints, rce_both_read, rce_both_logged, rce_held_kept, rce_both_kept, rce_throws_after_reset, rce_throws_copy,
             rce_throws_message, rce_undone, rce_throws_in_finally, rce_named, rce_reads_current, rce_counted,
+            rce_named_length, rce_undone_last, rce_undone_sum,
         )
         result, constant = Base.CoreLogging.with_logger(() -> rce_run(how, f), Base.CoreLogging.NullLogger())
         # From Julia 1.12 on, a helper gets the array and the number in two arguments, and the number may come from anywhere.
-        split = f === rce_undone && VERSION >= v"1.12-" && how in (rce_direct, rce_beside)
+        undone = f in (rce_undone, rce_undone_last, rce_undone_sum)
+        split = undone && VERSION >= v"1.12-" && how in (rce_direct, rce_beside)
         @test result == [60.0, 1.0, 0.0] || split && result == RCEStorageError
         # The macro catches the error of a forced bounds check of `x[1]`, which holds the memory of the array since Julia 1.11.
         cautious = f === rce_logs_array && VERSION >= v"1.11-" && Base.JLOptions().check_bounds == 1
         # From a tuple, any write gives the array a shadow, whatever number it writes. On Julia 1.10, LLVM removes the tuple
         # of `rce_beside`.
-        writes = f in (rce_throws_after_reset, rce_held_kept, rce_both_kept, rce_undone) && how !== rce_direct
+        writes = (undone || f in (rce_throws_after_reset, rce_held_kept, rce_both_kept)) && how !== rce_direct
         # So does an error that a helper returns into the stack frame of the function.
         @test constant skip = cautious || writes || f === rce_reads_current && how !== rce_direct
     end

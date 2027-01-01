@@ -7358,11 +7358,23 @@ function brings_number(@nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, S
     return isa(val, LLVM.Argument) && holds_pointer(val.value_type) && may_bring_number(val)
 end
 
-# Whether `val` is loaded from the object that `paths` lead to.
-function from_object(@nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
-    isa(val, LLVM.LoadInst) || return false
-    path = source_path(val, paths)
-    return path !== nothing && !in_error(path)
+# Whether `val` is loaded from the object that `paths` lead to, or computed only from such numbers and those written in the
+# code (`from_constants`).
+function from_object(
+        @nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath}, seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    (isa(val, LLVM.Constant) || isa(val, LLVM.SIToFPInst) || isa(val, LLVM.UIToFPInst) || val in seen) && return true
+    if isa(val, LLVM.LoadInst)
+        path = source_path(val, paths)
+        return path !== nothing && !in_error(path)
+    end
+    bits = holds_bits(val.value_type)
+    (bits ? isa(val, BitStep) || isa(val, LLVM.BitCastInst) : isa(val, FloatStep)) || return false
+    push!(seen, val)
+    for op in (bits ? bit_operands(val) : val.operands)
+        (bits || holds_float(op.value_type)) && (from_object(op, paths, seen) || return false)
+    end
+    return true
 end
 
 # Where the memory that `load` reads belongs, if `paths` has that or where the pointer comes from. The walk may not have
@@ -7373,6 +7385,10 @@ function source_path(load::LLVM.LoadInst, paths::Dict{LLVM.Value, StoragePath}):
         ptr = from.operands[1]
         haskey(paths, ptr) && return paths[ptr]
         from, _ = constant_field_pointer(ptr)
+        # An element at an index that is only known at run time.
+        while isa(from, LLVM.GetElementPtrInst) && !haskey(paths, from)
+            from, _ = constant_field_pointer(from.operands[1])
+        end
         if isa(from, LLVM.CallInst) && called_function_name(from) == "julia.gc_loaded"
             from = from.arguments[2]
         end
