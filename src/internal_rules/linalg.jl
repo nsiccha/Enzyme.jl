@@ -24,6 +24,31 @@
     end
 end
 
+import .Compiler.Interpreter: skip_zero_factor
+
+# Whether a loop leaves out the term of a zero factor (src/compiler/zero_factors.jl). The term of a
+# factor with a derivative has a slope, so it is never left out. The answer itself has no derivative.
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(skip_zero_factor)}, ::Type{<:Const}, x::Annotation{<:Base.IEEEFloat},
+    )
+    return EnzymeRules.needs_primal(config) ? x isa Const && iszero(x.val) : nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(skip_zero_factor)}, ::Type{<:Const}, x::Annotation{<:Base.IEEEFloat},
+    )
+    primal = EnzymeRules.needs_primal(config) ? x isa Const && iszero(x.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(skip_zero_factor)}, ::Type{<:Const}, ::Nothing, x::Annotation{<:Base.IEEEFloat},
+    )
+    x isa Active || return (nothing,)
+    none = zero(x.val)
+    return (EnzymeRules.width(config) == 1 ? none : ntuple(Returns(none), Val(EnzymeRules.width(config))),)
+end
+
 # How `A \ b` solves with a matrix, as LinearAlgebra's `\` decides it (generic.jl, the same
 # on Julia 1.10, 1.12 and 1.13): a diagonal, lower or upper triangular solve, or an LU
 # factorization of a square matrix, and a pivoted QR factorization of a rectangular one.
