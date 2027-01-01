@@ -30,6 +30,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   here, while `rem` itself uses 9. It now computes `n` from the remainder. The same holds for `fmod` and `remainder` in C and
   C++ and for Fortran's `MOD` and `MODULO`. At an exact multiple, where the function jumps, the derivative is still that of one
   side. Check for `remainder_quotient` with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- Forward and Reverse no longer lose the derivative with respect to an entry of `B` that is exactly zero in a product
+  `A * B` that does not go to BLAS, for example if `A` is a view with gaps in its rows or an integer matrix, real or
+  complex. **The derivative was 0 there without an error.** Since Julia 1.11, LinearAlgebra leaves out the terms of such an
+  entry, and Enzyme differentiated only the terms that were computed. `dot(x, A, y)` had the same fault in the zeros of `y`
+  (before Julia 1.10.14 and 1.13; with a sparse `A` on every Julia 1.10). So had `dot(x, A, y)` with a symmetric sparse `A`
+  where `x` and `y` are both zero, as in a quadratic form `dot(x, A, x)`, `A * x` in the stored zeros of a sparse vector
+  `x`, and `mul!(C, c, s * I, α, β)` at `s == 0`. The values stay as Julia computes them, also if `A` has an `Inf` or `NaN`
+  beside a zero of `B`: that term has no part in the value or in the derivative. A zero in a `Const` factor is still left
+  out, so it costs no time; a zero in an active factor now takes the time of any other entry. On Julia 1.11, `dot(x, A, y)`
+  with a symmetric sparse `A` stays as it is: Julia itself leaves out too many terms there, so the value is wrong too if
+  only one of `x` and `y` is zero in a place. Write `dot(x, A * y)`. Check for `zero_factor_slopes` with
+  `Enzyme.has_dogfood_repair`.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another

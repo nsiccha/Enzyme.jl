@@ -14,6 +14,7 @@ const nofreefns = Set{String}(
         "jl_lazy_load_and_lookup",
         "ijl_lazy_load_and_lookup",
         "utf8proc_toupper",
+        "utf8proc_tolower",
         "utf8proc_isupper",
         "utf8proc_islower",
         "ClientGetAddressableDevices",
@@ -286,6 +287,7 @@ const inactivefns = Set{String}(
         "ijl_eval_globalref",
 
         "utf8proc_toupper",
+        "utf8proc_tolower",
         "utf8proc_isupper",
         "utf8proc_islower",
         "cuStreamIsCapturing",
