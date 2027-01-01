@@ -204,15 +204,12 @@ function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{N
     return method === nothing ? nothing : RuleCall{Tuple{signature...}, Nothing}
 end
 
-# The only method that a call with the signature `types` can reach.
+# The only method that a call with the signature `types` can reach. The derivative is compiled again once there may be another.
 function rule_method(@nospecialize(types::Type), enzyme_ctx::EnzymeContext)::Union{Nothing, Method}
-    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
-    matches = Base._methods_by_ftype(types, nothing, 1, enzyme_ctx.world, false, lo, hi, Ptr{Int32}(C_NULL))
-    # There may be another one by now.
-    (isa(matches, Vector) && length(matches) == 1 && hi[] == typemax(UInt)) || return nothing
-    match = matches[1]::Core.MethodMatch
-    match.fully_covers || return nothing
-    add_method_set_edge!(enzyme_ctx.edges, types, enzyme_ctx.world, lo, hi)
+    world = enzyme_ctx.world
+    match = reached_method(types, world)
+    match === nothing && return nothing
+    add_method_set_edge!(enzyme_ctx.edges, types, world, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)))
     return match.method
 end
 
