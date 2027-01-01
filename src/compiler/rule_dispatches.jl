@@ -174,8 +174,7 @@ function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value
         fn = val.called_operand
         isa(fn, LLVM.Function) || return sources
         if fn.name in CAUGHT_EXCEPTION_READS
-            add_thrown_objects!(sources, val)
-            return sources
+            return add_thrown_objects!(sources, val) ? sources : LLVM.Value[]
         end
         for bb in fn.blocks
             ret = bb.terminator
@@ -191,33 +190,35 @@ function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value
     return sources
 end
 
-# Add the objects that the error which `read` reads may be, as far as the code in the `try` shows them: those that it, or a
-# function that it calls, throws itself. The runtime may throw others, such as a `BoundsError`.
-function add_thrown_objects!(objects::Vector{LLVM.Value}, read::LLVM.CallInst)::Nothing
+# Add the objects that the error which `read` reads may be: those that the code in the `try`, or a function that it calls,
+# throws itself. Returns whether these are all, as the runtime may throw others there, such as a `BoundsError`.
+function add_thrown_objects!(objects::Vector{LLVM.Value}, read::LLVM.CallInst)::Bool
     seen = Set{LLVM.Function}()
     for error in rule_errors(read.parent.parent)
-        read in error.reads && add_thrown_objects!(objects, error.fn, error, seen)
+        read in error.reads && !add_thrown_objects!(objects, error.fn, error, seen) && return false
     end
-    return nothing
+    return true
 end
 
 function add_thrown_objects!(
         objects::Vector{LLVM.Value}, fn::LLVM.Function, error::Union{Nothing, RuleError}, seen::Set{LLVM.Function},
-    )::Nothing
+    )::Bool
     for bb in fn.blocks, call in bb.instructions
         (isa(call, LLVM.CallInst) && (error === nothing || is_in_try(error, call))) || continue
         callee = call.called_operand
-        isa(callee, LLVM.Function) || continue
-        if public_runtime_name(callee.name) == "jl_throw"
+        if public_runtime_name(called_function_name(call)) == "jl_throw"
             push!(objects, call.arguments[1])
         elseif runtime_callee_name(call) == "jl_f_throw"
             push!(objects, last(call.arguments))
-        elseif !isempty(callee.blocks) && !(callee in seen)
+        elseif isa(callee, LLVM.Function) && !isempty(callee.blocks)
+            callee in seen && continue
             push!(seen, callee)
-            add_thrown_objects!(objects, callee, nothing, seen)
+            add_thrown_objects!(objects, callee, nothing, seen) || return false
+        elseif may_throw(call)
+            return false
         end
     end
-    return nothing
+    return true
 end
 
 # What `fn` returns to `call`, as a value of the caller if that is an argument.

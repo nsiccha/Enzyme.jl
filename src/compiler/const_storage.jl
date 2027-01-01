@@ -6417,7 +6417,7 @@ function body_call_use!(
                     (i == j || !caught && chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
                 end
                 stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same, summaries) ||
-                    (caught && !is_number_array(called.parameters[i]) && may_be_active(gutils, call.arguments[i], summaries))
+                    (caught && !is_number_array(called.parameters[i]))
             end
             changed |= apply_callee_use!(
                 use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
@@ -7059,9 +7059,9 @@ function callee_storage_use(
     return use
 end
 
-# Add what `fn`, part of the code of a custom rule, stores into the object before an error that this code catches. A walk
-# passes over the blocks that lead to a `throw`, as they are not differentiated. What they read and throw still does not
-# count: that would take the error of a bounds check for a use of the array.
+# Add what `fn`, part of the code of a custom rule, stores into the object if this code catches an error that `fn` throws after
+# that. A walk passes over the blocks that lead to a `throw`, as they are not differentiated. What they read and throw still
+# does not count: that would take the error of a bounds check for a use of the array.
 function add_stores_before_throws!(
         use::StorageUse, roots::Vector{Tuple{LLVM.Value, StoragePath}}, held_roots::Vector{Tuple{LLVM.Value, Int, StoragePath}},
         fn::LLVM.Function, summaries::StorageSummaries,
@@ -7073,8 +7073,13 @@ function add_stores_before_throws!(
         roots, held_roots, fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true,
         Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(), false, setdiff(dead, caught),
     )
+    # The `catch` may also write through a pointer that is put into memory there.
     for (path, store) in all_accesses(full.stores)
-        store.parent in caught && record_access!(use.stores, path, store)
+        record_access!(use.stores, path, store)
+    end
+    # The caller may go on with a pointer into the object that it finds in its own memory.
+    for output in full.outputs
+        output[4].parent in caught && push!(use.outputs, output)
     end
     return nothing
 end
@@ -7305,8 +7310,10 @@ function writes_to_error(
         gets_number(read, path) && writes_to_error(read.called_operand, path, summaries, readers, seen) && return true
     end
     dead = guaranteed_unreachable(fn)
+    setdiff!(dead, blocks_before_caught_throws(fn, dead))
     use = storage_use(
-        roots, Tuple{LLVM.Value, Int, StoragePath}[], fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true;
+        roots, Tuple{LLVM.Value, Int, StoragePath}[], fn, nothing, summaries, Dict{LLVM.Value, StoragePath}(), true,
+        Dict{LLVM.Value, Vector{Tuple{Int, StoragePath}}}(), false, dead;
         errors = RuleError[RuleError(fn, nothing, dead, reads)],
     )
     return !isempty(use.stores.found)
@@ -7350,8 +7357,24 @@ end
 # Whether `val` is loaded from the object that `paths` lead to.
 function from_object(@nospecialize(val::LLVM.Value), paths::Dict{LLVM.Value, StoragePath})::Bool
     isa(val, LLVM.LoadInst) || return false
-    path = get(paths, val.operands[1], nothing)
+    path = source_path(val, paths)
     return path !== nothing && !in_error(path)
+end
+
+# Where the memory that `load` reads belongs, if `paths` has that or where the pointer comes from. The walk may not have
+# reached the pointer itself yet.
+function source_path(load::LLVM.LoadInst, paths::Dict{LLVM.Value, StoragePath})::Union{Nothing, StoragePath}
+    from::LLVM.Value = load
+    while isa(from, LLVM.LoadInst)
+        ptr = from.operands[1]
+        haskey(paths, ptr) && return paths[ptr]
+        from, _ = constant_field_pointer(ptr)
+        if isa(from, LLVM.CallInst) && called_function_name(from) == "julia.gc_loaded"
+            from = from.arguments[2]
+        end
+        haskey(paths, from) && return paths[from]
+    end
+    return nothing
 end
 
 # Whether the integer `val` may be the bits of a number that is loaded from a caught error. From Julia 1.12 on, LLVM copies
@@ -7368,11 +7391,12 @@ function moves_from_error(
         return false
     end
     isa(val, LLVM.LoadInst) || return false
-    path = get(paths, val.operands[1], nothing)
+    path = source_path(val, paths)
     (path !== nothing && in_error(path) && isempty(listed_parts(val))) || return false
     base, at = constant_field_pointer(val.operands[1])
     T = rule_operand_type(base, enzyme_context())
-    return !(isconcretetype(T) && isstructtype(T)) || has_float_at(T, at)
+    (at != ANY_OFFSET && isconcretetype(T) && isstructtype(T)) || return true
+    return has_float_in(T, at, at + cld(Int(LLVM.width(val.value_type)), 8))
 end
 
 # Whether `store` puts an integer into an array of floating-point numbers, as `x[i] = err.a` does then. That is the same
@@ -7388,14 +7412,15 @@ function fills_float_array(store::LLVM.StoreInst)::Bool
     return T !== nothing && T <: DenseArray && isconcretetype(T) && eltype(T) <: Union{AbstractFloat, Complex{<:AbstractFloat}}
 end
 
-# Whether an object of type `T` may have a floating-point number at byte `at`.
-function has_float_at(@nospecialize(T::Type), at::Int)::Bool
-    isa(T, Union) && return has_float_at(T.a, at) || has_float_at(T.b, at)
+# Whether an object of type `T` may have a floating-point number, or a part of one, in the bytes from `first` to before `stop`.
+function has_float_in(@nospecialize(T::Type), first::Int, stop::Int)::Bool
+    isa(T, Union) && return has_float_in(T.a, first, stop) || has_float_in(T.b, first, stop)
     T <: AbstractFloat && return true
     for i in 1:fieldcount(T)
         F = fieldtype(T, i)
-        from = at - Int(fieldoffset(T, i))
-        from >= 0 && Base.allocatedinline(F) && from < sizeof(F) && has_float_at(F, from) && return true
+        at = Int(fieldoffset(T, i))
+        (Base.allocatedinline(F) && at < stop && first < at + sizeof(F)) || continue
+        has_float_in(F, first - at, stop - at) && return true
     end
     return false
 end

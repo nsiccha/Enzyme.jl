@@ -386,6 +386,102 @@ end
     end
     return a
 end
+# Something else than the error that the function throws itself may be caught, so its type is not known.
+struct RCEOther <: Exception
+    n::Int
+end
+@noinline rce_fill_bounds!(err, a) = (err isa BoundsError && fill!(err.a::Vector{Float64}, a); nothing)
+@noinline function rce_other_error(x, a)
+    try
+        length(x) > 100 && throw(RCEOther(1))
+        Base.inferencebarrier(rce_get)(x, 10)
+    catch err
+        Base.inferencebarrier(rce_fill_bounds!)(err, a)
+    end
+    return a
+end
+@noinline rce_fill_held!(err, a) = (err isa RCEHeld && fill!(err.b, a); nothing)
+@noinline function rce_rethrown(x, a)
+    try
+        try
+            throw(RCEOther(1))
+        catch
+            rethrow(RCEHeld(x))
+        end
+    catch err
+        Base.inferencebarrier(rce_fill_held!)(err, a)
+    end
+    return a
+end
+# A helper puts the array into memory that the function goes on to use, and then throws.
+@noinline rce_give_and_throw!(r, x) = (r[] = x; throw(ArgumentError("no")))
+@noinline function rce_given_before_throw(x, a)
+    r = Ref(zeros(3))
+    try
+        rce_give_and_throw!(r, x)
+    catch
+        fill!(r[], a)
+    end
+    return a
+end
+# Helpers make the error and put the number there, before the `try`.
+@noinline rce_make_changing(x) = RCEChanging(x, 0.0)
+@noinline function rce_made_and_set(x, a)
+    made = rce_make_changing(x)
+    rce_set!(made, a)
+    try
+        throw(made)
+    catch err
+        err isa RCEChanging && rce_put_own!(err)
+    end
+    return a
+end
+# A helper gets the error from Julia, writes and then throws, or has a `try` of its own, which `@warn` makes.
+@noinline rce_current() = first(current_exceptions()).exception::RCEBoth
+@noinline rce_read_and_throw!() = (rce_put_own!(rce_current()); throw(ArgumentError("no")))
+@noinline function rce_helper_reads_and_throws(x, a)
+    try
+        try
+            throw(RCEBoth(x, a))
+        catch
+            rce_read_and_throw!()
+        end
+    catch
+    end
+    return a
+end
+@noinline function rce_read_and_log!()
+    err = first(current_exceptions()).exception::RCEBoth
+    @warn "restoring"
+    fill!(err.b, err.a)
+    return nothing
+end
+@noinline function rce_helper_reads_and_logs(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        rce_read_and_log!()
+    end
+    return a
+end
+# A helper only gets the address of the numbers.
+@noinline function rce_store_and_throw!(p::Ptr{Float64}, n, a)
+    for i in 1:n
+        unsafe_store!(p, a, i)
+    end
+    throw(ArgumentError("no"))
+end
+@noinline function rce_throws_after_address(x, a)
+    try
+        GC.@preserve x rce_store_and_throw!(pointer(x), length(x), a)
+    catch
+    end
+    return a
+end
+const RCEWritesReviewed = Union{
+    typeof(rce_other_error), typeof(rce_rethrown), typeof(rce_given_before_throw), typeof(rce_made_and_set),
+    typeof(rce_helper_reads_and_throws), typeof(rce_helper_reads_and_logs),
+}
 const RCEWritesBoth = Union{
     typeof(rce_both), typeof(rce_both_untyped), typeof(rce_both_hidden), typeof(rce_both_changed),
     typeof(rce_both_handed_on), typeof(rce_both_thrown_by_helper), typeof(rce_both_returned),
@@ -393,13 +489,13 @@ const RCEWritesBoth = Union{
     typeof(rce_throws_on_error),
 }
 const RCEWritesPlainly = Union{
-    typeof(rce_number),
+    typeof(rce_number), typeof(rce_throws_after_address),
     typeof(rce_throws_after), typeof(rce_throws_after_loop), typeof(rce_throws_in_branch), typeof(rce_throws_two_down),
     typeof(rce_helper_throws_in_branch), typeof(rce_helper_catches), typeof(rce_throws_past_finally),
     typeof(rce_throws_with_tuple),
 }
 const RCEWrites = Union{
-    RCEWritesBoth, RCEWritesPlainly,
+    RCEWritesBoth, RCEWritesPlainly, RCEWritesReviewed,
     typeof(rce_bounds), typeof(rce_own), typeof(rce_made_before), typeof(rce_helper_throws),
     typeof(rce_helper_writes), typeof(rce_stack), typeof(rce_untyped), typeof(rce_returned), typeof(rce_nested),
     typeof(rce_made_by_helper), typeof(rce_helper_reads), typeof(rce_returned_untyped), typeof(rce_passed_untyped),
@@ -523,7 +619,41 @@ end
     end
     return a
 end
+# The error holds the array and a number from it, and a helper puts that number back.
+@noinline rce_undo!(err) = (err.b[1] = err.a; nothing)
+@noinline function rce_undone(x, a)
+    old = x[1]
+    try
+        throw(RCEBoth(x, old))
+    catch err
+        err isa RCEBoth && rce_undo!(err)
+    end
+    return a
+end
+# Nothing catches the error of the helper, and nothing was written if the function returns.
+@noinline function rce_throws_in_finally(x, a)
+    try
+        a > 1.0e9 && rce_fill_and_throw!(x, a)
+    finally
+        length(x)
+    end
+    return a
+end
+# The helper only writes the number into the text of the error.
+struct RCENamed <: Exception
+    b::Vector{Float64}
+    text::String
+end
+@noinline rce_refuse(x, a) = throw(RCENamed(x, "bad number $a"))
+@noinline function rce_named(x, a)
+    try
+        rce_refuse(x, a)
+    catch
+    end
+    return a
+end
 const RCEReads = Union{
+    typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named),
     typeof(rce_both_read), typeof(rce_both_logged), typeof(rce_held_kept), typeof(rce_both_kept),
     typeof(rce_throws_after_reset), typeof(rce_throws_copy), typeof(rce_throws_message),
     typeof(rce_checks), typeof(rce_ignores), typeof(rce_looks), typeof(rce_finally), typeof(rce_logs), typeof(rce_logs_array),
@@ -597,6 +727,8 @@ end
             rce_arrays, rce_arrays_helper, rce_number,
             rce_throws_after, rce_throws_after_loop, rce_throws_in_branch, rce_throws_two_down, rce_helper_throws_in_branch,
             rce_helper_catches, rce_throws_past_finally, rce_throws_with_tuple, rce_throws_on_error,
+            rce_other_error, rce_rethrown, rce_given_before_throw, rce_made_and_set, rce_helper_reads_and_throws,
+            rce_helper_reads_and_logs, rce_throws_after_address,
         )
         result, _ = rce_run(how, f)
         # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
@@ -612,7 +744,7 @@ end
     @testset "$f" for f in (
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,
             rce_prints, rce_both_read, rce_both_logged, rce_held_kept, rce_both_kept, rce_throws_after_reset, rce_throws_copy,
-            rce_throws_message,
+            rce_throws_message, rce_undone, rce_throws_in_finally, rce_named,
         )
         result, constant = Base.CoreLogging.with_logger(() -> rce_run(how, f), Base.CoreLogging.NullLogger())
         @test result == [60.0, 1.0, 0.0]
@@ -620,7 +752,7 @@ end
         cautious = f === rce_logs_array && VERSION >= v"1.11-" && Base.JLOptions().check_bounds == 1
         # From a tuple, any write gives the array a shadow, whatever number it writes. On Julia 1.10, LLVM removes the tuple
         # of `rce_beside`.
-        writes = f in (rce_throws_after_reset, rce_held_kept, rce_both_kept) && how !== rce_direct
+        writes = f in (rce_throws_after_reset, rce_held_kept, rce_both_kept, rce_undone) && how !== rce_direct
         @test constant skip = cautious || writes
     end
 end
@@ -674,4 +806,44 @@ rce_count_and_sum(q, c) = (r = rce_counts(c, q[2]); r + q[1] * sum(c))
     q, dq = [1.5, 0.5, -1.0], zeros(3)
     autodiff(Reverse, Const(rce_count_and_sum), Active, Duplicated(q, dq), Const([1, 2, 3]))
     @test dq == [21.0, 1.0, 0.0]
+end
+
+# The number shares eight bytes with an integer, which LLVM may copy at once.
+struct RCEMixed{N, A}
+    first::N
+    second::A
+end
+struct RCEMixedError{T} <: Exception
+    b::Vector{T}
+    part::T
+end
+@noinline function rce_mixed(x, part, a)
+    try
+        throw(RCEMixedError(x, part))
+    catch err
+        err isa RCEMixedError{eltype(x)} && (err.b[1] = err.part)
+    end
+    return a
+end
+@noinline rce_number_first(x, a) = rce_mixed(x, RCEMixed(a, Int32(1)), a)
+@noinline rce_number_second(x, a) = rce_mixed(x, RCEMixed(Int32(1), a), a)
+const RCEMixes = Union{typeof(rce_number_first), typeof(rce_number_second)}
+function EnzymeRules.augmented_primal(config, f::Const{<:RCEMixes}, ::Type{<:Active}, x::Const, a::Active)
+    y = f.val(x.val, a.val)
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? y : nothing, nothing, nothing)
+end
+EnzymeRules.reverse(config, ::Const{<:RCEMixes}, dret::Active, tape, x::Const, a::Active) = (nothing, dret.val)
+rce_mix_and_read_first(a, x) = (r = rce_number_first(x, a); r + 2 * x[1].first)
+rce_mix_and_read_second(a, x) = (r = rce_number_second(x, a); r + 2 * x[1].second)
+rce_raises(f, x) = try
+    autodiff(Reverse, Const(f), Active, Active(1.5f0), Const(x))
+    false
+catch err
+    err isa RCEStorageError || rethrow()
+    true
+end
+@testset "A rule whose function copies a number and an integer from a caught error" begin
+    @test rce_raises(rce_mix_and_read_first, [RCEMixed(0.0f0, Int32(0))])
+    # The store counts for the first four bytes only. That is the same in any function that gets the number this way.
+    @test rce_raises(rce_mix_and_read_second, [RCEMixed(Int32(0), 0.0f0)]) broken = true
 end

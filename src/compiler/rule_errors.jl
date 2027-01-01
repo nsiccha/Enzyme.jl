@@ -64,8 +64,8 @@ function is_read_of(
     return true
 end
 
-# The functions of `mod` that read an error which their caller caught: they have no `try`, and read an error or call such a
-# function.
+# The functions of `mod` that read an error which their caller caught: they read an error outside of a `catch`, or call such a
+# function there.
 function error_readers(mod::LLVM.Module)::Set{LLVM.Function}
     readers = Set{LLVM.Function}()
     todo = LLVM.Function[]
@@ -78,12 +78,25 @@ function error_readers(mod::LLVM.Module)::Set{LLVM.Function}
             call = u.user
             isa(call, LLVM.CallInst) && call.called_operand == read || continue
             caller = call.parent.parent
-            (caller in readers || catches_exceptions(caller)) && continue
+            (caller in readers || catches_exceptions(caller) && in_catch(caller, call)) && continue
             push!(readers, caller)
             push!(todo, caller)
         end
     end
     return readers
+end
+
+# Whether `read` is in a `catch` of `fn`, and so reads an error that `fn` caught itself.
+function in_catch(fn::LLVM.Function, read::LLVM.CallInst)::Bool
+    found = false
+    @dispose tree = LLVM.DomTree(fn) begin
+        for enter in handler_entries(fn.parent)
+            enter.parent.parent == fn || continue
+            region = try_region(enter)
+            found |= region !== nothing && LLVM.dominates(tree, region.handler, read.parent)
+        end
+    end
+    return found
 end
 
 # The calls in `fn` that read a caught error, or that call one of `readers`.
@@ -107,8 +120,7 @@ function gives_number(read::LLVM.CallInst)::Bool
         ty = arg.value_type
         holds_float(ty) && return true
         holds_pointer(ty) || continue
-        base, _ = constant_field_pointer(arg)
-        isa(base, LLVM.CallInst) && called_function_name(base) == "julia.get_pgcstack" || return true
+        is_task_memory(arg) || return true
     end
     return false
 end
@@ -159,10 +171,11 @@ function may_lead_to(error::RuleError, @nospecialize(ptr::LLVM.Value), seen::Set
                 # What it returns, or puts into memory that it gets, may hold the pointer, as an error does that the
                 # function makes before the `try`.
                 holds_pointer(user.value_type) && may_lead_to(error, user, seen) && return true
-                for arg in user.arguments
+                for (i, arg) in enumerate(user.arguments)
                     (arg != ptr && isa(arg.value_type, LLVM.PointerType)) || continue
                     holder, _ = constant_field_pointer(arg)
-                    (is_stack_slot(holder) || is_fresh_object(holder)) && may_lead_to(error, holder, seen) && return true
+                    (is_stack_slot(holder) || is_fresh_object(holder) || may_put_into(user, ptr, i)) &&
+                        may_lead_to(error, holder, seen) && return true
                 end
             end
         elseif holds_pointer(user.value_type)
@@ -170,6 +183,27 @@ function may_lead_to(error::RuleError, @nospecialize(ptr::LLVM.Value), seen::Set
         end
     end
     return false
+end
+
+# Whether code of the program that `call` runs may store `val`, which it gets, into what its argument `i` points to.
+function may_put_into(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), i::Int)::Bool
+    callee = call.called_operand
+    (isa(callee, LLVM.Function) && !isempty(callee.blocks) || rule_dispatch_operands(call) !== nothing) || return false
+    (isa(call.arguments[i], LLVM.Constant) || is_task_memory(call.arguments[i])) && return false
+    for attr in call_argument_attributes(call, i)
+        isa(attr, LLVM.EnumAttribute) && attr.kind in (EnumAttribute(:readonly).kind, EnumAttribute(:readnone).kind) && return false
+    end
+    isa(val.value_type, LLVM.PointerType) || return true
+    for (j, arg) in enumerate(call.arguments)
+        arg == val && !any(is_nocapture_attr, call_argument_attributes(call, j)) && return true
+    end
+    return false
+end
+
+# Whether `ptr` points to what Julia keeps about the task.
+function is_task_memory(@nospecialize(ptr::LLVM.Value))::Bool
+    base, _ = constant_field_pointer(ptr)
+    return isa(base, LLVM.CallInst) && called_function_name(base) == "julia.get_pgcstack"
 end
 
 # The same for a pointer that is stored at `address`.
@@ -337,10 +371,11 @@ reads_element(call::LLVM.CallInst)::Bool = public_runtime_name(called_function_n
 function blocks_before_caught_throws(fn::LLVM.Function, dead::Set{LLVM.BasicBlock})::Set{LLVM.BasicBlock}
     caught = Set{LLVM.BasicBlock}()
     (isempty(dead) || isempty(handler_entries(fn.parent)) || !may_run_in_rule(fn)) && return caught
+    readers = error_readers(fn.parent)
     todo = LLVM.BasicBlock[]
     for bb in dead
         for inst in bb.instructions
-            writes_before_throw(inst) && is_throw_caught(inst) || continue
+            writes_before_throw(inst, readers) && is_throw_caught(inst) || continue
             push!(caught, bb)
             push!(todo, bb)
             break
@@ -356,9 +391,12 @@ function blocks_before_caught_throws(fn::LLVM.Function, dead::Set{LLVM.BasicBloc
     return caught
 end
 
-# Whether `inst` may write to memory that the function did not make: a store, a copy, or a call of code that may do so. The
-# functions in `seen` are being looked at, or do not write.
-function writes_before_throw(inst::LLVM.Instruction, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
+# Whether `inst` may write to memory that the function did not make: a store, a copy, or a call of code that may do so. That
+# needs such memory, or is one of `readers`, which get it from an error. The functions in `seen` are being looked at, or do
+# not write.
+function writes_before_throw(
+        inst::LLVM.Instruction, readers::Set{LLVM.Function}, seen::Set{LLVM.Function} = Set{LLVM.Function}(),
+    )::Bool
     isa(inst, LLVM.StoreInst) && return !in_own_memory(inst.operands[2]) && !sets_handler(inst)
     isa(inst, LLVM.CallInst) || return false
     is_block_copy(inst) && return !in_own_memory(inst.arguments[1])
@@ -366,20 +404,24 @@ function writes_before_throw(inst::LLVM.Instruction, seen::Set{LLVM.Function} = 
     rule_dispatch_operands(inst) === nothing || return !makes_exception(inst)
     (isa(callee, LLVM.Function) && !isempty(callee.blocks)) || return writes_memory(inst) && !throws_error(inst)
     # Such as `throw_boundserror`, which only makes the error.
-    callee in seen && return false
+    (callee in seen || !(callee in readers) && !gets_memory(inst)) && return false
     push!(seen, callee)
     for bb in callee.blocks, inner in bb.instructions
-        writes_before_throw(inner, seen) && return true
+        writes_before_throw(inner, readers, seen) && return true
     end
     return false
 end
 
-# Whether `store` tells the task where the `try` begins, as the compiled code does itself from Julia 1.12 on.
-function sets_handler(store::LLVM.StoreInst)::Bool
-    buffer = store.operands[1]
-    isa(buffer, LLVM.ExtractValueInst) || return false
-    enter = buffer.operands[1]
-    return isa(enter, LLVM.CallInst) && enter in handler_entries(store.parent.parent.parent)
+# Whether `call` may get a pointer to memory of the program, other than to a number.
+function gets_memory(call::LLVM.CallInst)::Bool
+    for arg in call.arguments
+        (isa(arg, LLVM.Constant) || isa(arg.value_type, LLVM.FloatingPointType) || is_task_memory(arg)) && continue
+        # Julia 1.10 passes a `Ptr` as an integer.
+        isa(arg.value_type, LLVM.PointerType) || return true
+        T = abs_typeof(arg, enzyme_context())[2]
+        T !== nothing && T <: Number || return true
+    end
+    return false
 end
 
 function in_own_memory(@nospecialize(ptr::LLVM.Value))::Bool
@@ -394,9 +436,10 @@ function is_throw_caught(inst::LLVM.Instruction, seen::Set{LLVM.Instruction} = S
     push!(seen, inst)
     fn = inst.parent.parent
     for enter in handler_entries(fn.parent)
-        (enter.parent.parent == fn && catch_block_resumes(enter)) || continue
+        enter.parent.parent == fn || continue
         region = try_region(enter)
-        (region === nothing || is_inside(handler_depths(region), inst)) && return true
+        # A `finally` goes on with the error.
+        (region === nothing || reaches_return(region.handler) && is_inside(handler_depths(region), inst)) && return true
     end
     for u in fn.uses
         call = u.user
