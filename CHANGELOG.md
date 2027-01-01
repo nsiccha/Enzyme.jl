@@ -37,7 +37,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   directly. This includes a write in a helper that only gets the error, if that holds the number, too, and a write before an
   error that the function catches, as in a helper that always throws. A rule still gets `Const` if its function only checks
   bounds, or only reads, prints or logs the error that it caught. If the function hands the error to other code that Enzyme
-  cannot see through, the rule may get `Duplicated` although nothing is written. Check for `rule_caught_errors` with
+  cannot see through, the rule may get `Duplicated` although nothing is written. A write can still be lost without an error if
+  a helper does not get the error, but fetches it with `current_exceptions()`. Check for `rule_caught_errors` with
   `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into an array from a `Const`
   tuple or immutable object, if the function first puts the array and the number into a new tuple, `Ref` or object and a helper
