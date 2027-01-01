@@ -371,9 +371,9 @@ const RULES_FOLLOWED = 0
 const RULES_SKIPPED = 1
 const RULE_RESULTS = 2
 const RULE_BODIES = 3
-# In the body of a function with a custom rule, for a walk with `RULE_RESULTS`, or one with `RULES_FOLLOWED` that looks
-# at more than copies. The derivative is not made from that body, so an object that it returns holds the array
-# whatever else is in there (`follows_holder`).
+# In the body of a function with a custom rule, for a walk with `RULE_RESULTS` or `RULE_BODIES`, or one with
+# `RULES_FOLLOWED` that looks at more than copies. The derivative is not made from that body, so an object that it makes
+# holds the array whatever else is in there (`follows_holder`).
 const IN_RULE = 4
 
 # A callee and what it gets of an object: parameters that point to it, and ones that point to memory
@@ -533,8 +533,7 @@ StorageSummaries(
     KnownStorageUses(), OpenSummaries(), direct, Set{LLVM.Function}(), copies, Dict{Int, Int}(),
     copies_only, rules, Ref(false), headers, Ref(false), Set{LLVM.Instruction}(), Dict{LLVM.Value, Tuple{Int, Bool}}(),
     Dict{LLVM.Function, Dict{LLVM.Instruction, LLVM.Instruction}}(), direct ? ActiveOrigins() : nothing, choices,
-    rules == RULE_BODIES ? StorageSummaries(direct; copies_only, headers, copies, choices, pass) :
-        rules == RULE_RESULTS || (rules == RULES_FOLLOWED && direct && !copies_only) ?
+    rules == RULE_BODIES || rules == RULE_RESULTS || (rules == RULES_FOLLOWED && direct && !copies_only) ?
         StorageSummaries(direct; copies_only, headers, copies, choices, rules = IN_RULE, rule_dispatches, pass) : nothing,
     dispatched, rule_dispatches, pass,
 )

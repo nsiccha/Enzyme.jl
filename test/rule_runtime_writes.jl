@@ -209,13 +209,9 @@ end
         (rrw_from_constant_tuple, d -> (d, 1)), (rrw_from_constant_object, d -> RRWFixed(d, 1)),
         (rrw_from_constant_object, d -> RRWChanging(d, 1)),
     )
-    for f in (rrw_hidden, rrw_elements)
+    for f in (rrw_hidden, rrw_elements, rrw_together, rrw_splat)
         @test rrw_run(how, f, make([10.0, 20.0, 30.0]))[1] === RRWStorageError
     end
-    # A function of a rule that puts the array and the number into one tuple, and writes through that, is not seen here,
-    # also if nothing in it is resolved at run time.
-    immutable = !ismutabletype(typeof(make([0.0])))
-    @test rrw_run(how, rrw_together, make([10.0, 20.0, 30.0]))[1] === RRWStorageError broken = immutable
     @test rrw_run(how, rrw_sums, make([10.0, 20.0, 30.0]))[1] == [60.0, 1.0, 0.0]
 end
 @testset "A tuple in each round of a loop" begin

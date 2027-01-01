@@ -37,6 +37,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   directly. A rule still gets `Const` if its function only checks bounds, or only reads, prints or logs the error that it
   caught. If the function hands the error to other code that Enzyme cannot see through, the rule may get `Duplicated` although
   nothing is written. Check for `rule_caught_errors` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses the derivative of a number that the function of a custom rule writes into an array from a `Const`
+  tuple or immutable object, if the function first puts the array and the number into a new tuple, `Ref` or object and a helper
+  writes through that. Enzyme raises `EnzymeRuntimeActivityError`, as it does if the array itself is a `Const` argument. A rule
+  whose function only reads through such a tuple works as before. Check for `rule_held_writes` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through a call
   that Julia only resolves at run time, such as `fill!(ref[], a)` with a `Ref{Any}`. Enzyme now looks up the method when it
   compiles the derivative, and raises `EnzymeRuntimeActivityError` if that method writes such a number, as it does for a
