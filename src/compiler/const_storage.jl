@@ -2052,7 +2052,7 @@ function storage_use(
                 elseif isa(user, LLVM.InsertValueInst) && summaries.direct && isa(cur.value_type, LLVM.PointerType)
                     # Followed through the tuple or the object that it is put into (`follow_slots!`).
                     hold!(slots, user, inserted_offset(user), path)
-                elseif isa(user, LLVM.CallInst) && returns_error_into(user, cur)
+                elseif isa(user, LLVM.CallInst) && returns_error_into(errors, user, cur)
                     # The call that reads a caught error puts it there (`error_holders`).
                 elseif isa(user, LLVM.CallInst)
                     if summaries.direct && path.copy == 0 && !path.deep && path.offset != ANY_OFFSET
@@ -7440,8 +7440,9 @@ function reach_caught_errors!(
         within = below(path)
         path.copy == 0 && error_may_hold_number(error, paths) && (within = with_own(within, IN_ERROR))
         for read in error.reads
-            (val == read || haskey(paths, read) && same_path(paths[read], within)) && continue
-            for holder in error_holders(read)
+            holders = error_holders(read)
+            (val in holders || haskey(paths, read) && same_path(paths[read], within)) && continue
+            for holder in holders
                 reach!(paths, todo, holder, within)
             end
             gets_number(read, within) && writes_to_error(read.called_operand, within, summaries, error_readers(error.fn.parent)) &&

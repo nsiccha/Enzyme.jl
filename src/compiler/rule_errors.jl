@@ -110,6 +110,14 @@ function error_reads(fn::LLVM.Function, readers::Set{LLVM.Function})::Vector{LLV
     return reads
 end
 
+# Whether `call` reads one of the `errors`.
+function is_error_read(errors::Vector{RuleError}, call::LLVM.CallInst)::Bool
+    for error in errors
+        call in error.reads && return true
+    end
+    return false
+end
+
 # What holds the error after `read`: what it returns, or the stack slots into which the function that it calls puts that.
 function error_holders(read::LLVM.CallInst)::Vector{LLVM.Value}
     holders = LLVM.Value[read]
@@ -119,9 +127,9 @@ function error_holders(read::LLVM.CallInst)::Vector{LLVM.Value}
     return holders
 end
 
-# Whether `call` puts what it returns into the stack slot that `val` points to.
-function returns_error_into(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
-    is_stack_slot(first(constant_field_pointer(val))) || return false
+# Whether `call` reads one of the `errors`, and puts it into the stack slot that `val` points to.
+function returns_error_into(errors::Vector{RuleError}, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    is_stack_slot(first(constant_field_pointer(val))) && is_error_read(errors, call) || return false
     for (i, arg) in enumerate(call.arguments)
         arg == val && any(is_result_slot_attr, call_argument_attributes(call, i)) && return true
     end
