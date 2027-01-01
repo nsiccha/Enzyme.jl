@@ -15,6 +15,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - If Forward reaches a compiler function for which Enzyme has no derivative, such as counting the leading zeros of the bits of
   a number, it raises `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
   Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
+  and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
+  includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
+  values stay the ones that Julia computes, also beside `Inf` and `NaN`, and a constant scale still takes the short way.
+  This needs a real or complex floating-point scale and an output `C` or `y` that is not sparse. Check for `scale_slopes`
+  with `Enzyme.has_dogfood_repair`.
+- A custom rule now receives a `Const` array as `Const` in two more cases where the array comes from a tuple or an object that
+  also holds active data: the function of the rule passes the array to a method that is only known when the program runs, if Julia
+  infers that this method changes nothing, as for `length` or `sum`, or keeps the array in a tuple or a broadcast that a function
+  which is not inlined reads. The rule used to get `Duplicated` with a zero-filled copy, made on every call. The gradient was
+  right, but a rule that accepts only `Const` for that argument stopped with its own error. A rule that accepts only `Duplicated`
+  there now has no matching method, as when the array is passed to it directly. For a method that may write to the array, such as
+  `fill!`, the rule still gets `Duplicated`. Check for `unknown_calls_in_rules` with `Enzyme.has_dogfood_repair`.
 - Reverse can now differentiate the weights in a vectorized product when the loop
   carries the address of a constant input as an integer and uses masked loads.
   Enzyme could stop at the pointer increment with `Could not keep minus one`

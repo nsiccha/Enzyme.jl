@@ -688,3 +688,202 @@ end
     @test dmodel.a ≈ -x .^ 2 ./ 2
     @test dmodel.b ≈ x
 end
+
+# The function of a rule can call a method that is only known when the program runs. LLVM then
+# does not mark the array argument `nocapture`, and the constant-field proof has to look at that
+# call itself. If Julia infers that the method reached changes nothing, the rule receives the
+# array as `Const`, as it does without a tuple.
+const UNKNOWN_SEEN = Pair{Symbol, Type}[]
+@noinline unknown_total(x, a) = a * sum(x)
+@noinline unknown_reads(x, a) = a * sum(x) + 0 * Base.inferencebarrier(length)(x)::Int
+@noinline unknown_length(x) = Base.inferencebarrier(length)(x)::Int
+@noinline unknown_helper(x, a) = a * sum(x) + 0 * unknown_length(x)
+@noinline unknown_drops(x, a) = (Base.inferencebarrier(length)(x); a * sum(x))
+@noinline unknown_tests(x, a) = Base.inferencebarrier(length)(x) isa Int ? a * sum(x) : 0.0
+@noinline unknown_compares(x, a) = (Base.inferencebarrier(length)(x) == 3 || error("length"); a * sum(x))
+@noinline unknown_reads_returned(x, a) = a * sum(Base.inferencebarrier(identity)(x)::Vector{Float64})
+@noinline unknown_converts(x, a) = a * sum(x) + 0 * Int(Base.inferencebarrier(length)(x))::Int
+# This one needs no such call. It keeps the array in a tuple beside the number, and a function that
+# is not inlined reads the tuple by reference, as a broadcast does with its arrays.
+@noinline kept_product(h) = h[1] * sum(h[2])
+@noinline unknown_keeps(x, a) = kept_product((a, x))
+# This call also gets the number, but it changes nothing either.
+@noinline unknown_multiplies(x, a) = Base.inferencebarrier(*)(a, Base.inferencebarrier(sum)(x))::Float64
+# The array of these can get the number: from the call, through what the call returns, through a
+# tuple, or from one tuple to another. The method can also find the number or leave the array
+# where the call does not show it.
+@noinline unknown_fills(x, a) = (Base.inferencebarrier(fill!)(x, a); a)
+@noinline unknown_returns(x, a) = (y = Base.inferencebarrier(identity)(x)::Vector{Float64}; fill!(y, a); a)
+@noinline kept_fill!(h) = (fill!(h[2], h[1]); h[1])
+@noinline unknown_fills_kept(x, a) = kept_fill!((a, x))
+@noinline kept_copy!(h, k) = (Base.inferencebarrier(copyto!)(h[2], k[2]); nothing)
+@noinline function unknown_copies_kept(x, a)
+    y = fill(a, length(x))
+    kept_copy!((1.0, x), (2.0, y))
+    kept_copy!((2.0, y), (1.0, x))
+    return a
+end
+const UNKNOWN_STATE = Ref(0.0)
+unknown_fill_state!(x) = fill!(x, UNKNOWN_STATE[])
+@noinline unknown_fills_state(x, a) = (UNKNOWN_STATE[] = a; Base.inferencebarrier(unknown_fill_state!)(x); a)
+const UNKNOWN_SAVED = Ref(Float64[])
+unknown_save!(x) = (UNKNOWN_SAVED[] = x; nothing)
+@noinline unknown_fills_saved(x, a) = (Base.inferencebarrier(unknown_save!)(x); fill!(UNKNOWN_SAVED[], a); a)
+# The type that this one gets is only known at run time, and has a method of its own.
+const UNKNOWN_TYPE = Ref{DataType}(Float64)
+unknown_by_type!(x, T) = length(x)
+unknown_by_type!(x, ::Type{Float64}) = fill!(x, UNKNOWN_STATE[])
+@noinline unknown_fills_by_type(x, a) = (UNKNOWN_STATE[] = a; Base.inferencebarrier(unknown_by_type!)(x, UNKNOWN_TYPE[]); a)
+# Julia infers nothing for a method of this module, and its entry for it does not say so.
+module UnknownUninferred
+    Base.Experimental.@compiler_options infer = false
+    import ..UNKNOWN_STATE
+    fill_state!(x) = fill!(x, UNKNOWN_STATE[])
+end
+@noinline unknown_fills_uninferred(x, a) = (UNKNOWN_STATE[] = a; Base.inferencebarrier(UnknownUninferred.fill_state!)(x); a)
+# These methods change nothing, but they give the array to the caller: in an error, or as a number.
+@noinline function unknown_fills_caught(x, a)
+    try
+        Base.inferencebarrier(getindex)(x, 10)
+    catch err
+        fill!((err::BoundsError).a::Vector{Float64}, a)
+    end
+    return a
+end
+@noinline function unknown_fills_address(x, a)
+    address, = Base.inferencebarrier(Base.dataids)(x)::Tuple{UInt}
+    GC.@preserve x for i in 1:3
+        unsafe_store!(Ptr{Float64}(address), a, i)
+    end
+    return a
+end
+# The method of the first one is replaced below, and so is the one that the method of the second calls.
+unknown_replaced!(x) = length(x)
+@noinline unknown_later(x, a) = (UNKNOWN_STATE[] = a; Base.inferencebarrier(unknown_replaced!)(x); a)
+@noinline unknown_inner!(x) = length(x)
+unknown_calls_inner!(x) = unknown_inner!(x)
+@noinline unknown_later_inner(x, a) = (UNKNOWN_STATE[] = a; Base.inferencebarrier(unknown_calls_inner!)(x); a)
+# This one passes two values to the call, both from the array.
+@noinline unknown_last(x, a) = a * sum(x) + 0 * Base.inferencebarrier(getindex)(x, Base.inferencebarrier(length)(x))::Float64
+const UnknownReads = Union{
+    typeof(unknown_total), typeof(unknown_reads), typeof(unknown_helper), typeof(unknown_drops),
+    typeof(unknown_tests), typeof(unknown_compares), typeof(unknown_reads_returned),
+    typeof(unknown_converts), typeof(unknown_keeps), typeof(unknown_last),
+    typeof(unknown_multiplies),
+}
+const UnknownWrites = Union{
+    typeof(unknown_fills), typeof(unknown_returns), typeof(unknown_fills_kept), typeof(unknown_copies_kept),
+    typeof(unknown_fills_state), typeof(unknown_fills_saved), typeof(unknown_later),
+    typeof(unknown_fills_by_type), typeof(unknown_fills_uninferred), typeof(unknown_fills_caught),
+    typeof(unknown_fills_address), typeof(unknown_later_inner),
+}
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfigWidth{1}, f::Const{<:Union{UnknownReads, UnknownWrites}},
+        ::Type{<:Active}, x::Annotation, a::Active,
+    )
+    push!(UNKNOWN_SEEN, nameof(f.val) => typeof(x))
+    tape = sum(x.val)
+    y = f.val(x.val, a.val)
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? y : nothing, nothing, tape)
+end
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1}, ::Const{<:UnknownReads}, dret::Active, total, x::Annotation, a::Active,
+    )
+    x isa Const || (x.dval .+= dret.val * a.val)
+    return (nothing, dret.val * total)
+end
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfigWidth{1}, ::Const{<:UnknownWrites}, dret::Active, _, x::Annotation, a::Active,
+    )
+    da = dret.val
+    if !(x isa Const)
+        da += sum(x.dval)
+        fill!(x.dval, 0.0)
+    end
+    return (nothing, da)
+end
+
+@noinline unknown_before(f, t) = unknown_total(t[1], t[2][1]) + f(t[1], t[2][2])
+@noinline unknown_after(f, t) = (r = f(t[1], t[2][2]); r + unknown_total(t[1], t[2][1]))
+@noinline unknown_object(f, h) = unknown_after(f, h[])
+@noinline unknown_both(f, t) = (r = f(t[1], t[2][1]); r + f(t[2], t[2][2]))
+
+@testset "A rule whose function calls an unknown method, or keeps its array in a tuple" begin
+    data = [10.0, 20.0, 30.0]
+    reads = (
+        unknown_reads, unknown_helper, unknown_drops, unknown_tests, unknown_compares, unknown_reads_returned,
+        unknown_converts, unknown_keeps, unknown_last, unknown_multiplies,
+    )
+    @testset "$f only reads, $order" for f in reads, order in (unknown_before, unknown_after, unknown_object)
+        g = (q, d) -> order(f, order === unknown_object ? Ref((d, q)) : (d, q))
+        q, dq, d = [1.5, 0.5, -1.0], zeros(3), copy(data)
+        empty!(UNKNOWN_SEEN)
+        autodiff(Reverse, Const(g), Active, Duplicated(q, dq), Const(d))
+        @test dq ≈ [60.0, 60.0, 0.0]
+        @test d == data
+        @test sort!(unique(first.(UNKNOWN_SEEN))) == sort!([:unknown_total, nameof(f)])
+        @test all(==(Const{Vector{Float64}}) ∘ last, UNKNOWN_SEEN)
+    end
+    # Whether the rule is also called on an active array does not matter.
+    @testset "$f on a constant and on an active array" for f in (unknown_reads, unknown_keeps)
+        g = (q, d) -> unknown_both(f, (d, q))
+        q, dq = [1.5, 0.5, -1.0], zeros(3)
+        empty!(UNKNOWN_SEEN)
+        autodiff(Reverse, Const(g), Active, Duplicated(q, dq), Const(copy(data)))
+        @test dq ≈ [60.5, 1.5, 0.5]
+        @test last.(UNKNOWN_SEEN) == [Const{Vector{Float64}}, Duplicated{Vector{Float64}}]
+    end
+    # The array holds `q[2]` where it is read again, so the derivative is lost without a shadow.
+    @testset "$f may write" for f in (
+            unknown_fills, unknown_returns, unknown_fills_state, unknown_fills_saved, unknown_fills_by_type,
+            unknown_fills_uninferred, unknown_fills_caught, unknown_fills_address,
+        )
+        g = (q, d) -> unknown_after(f, (d, q))
+        q, dq = [1.5, 0.5, -1.0], zeros(3)
+        empty!(UNKNOWN_SEEN)
+        autodiff(Reverse, Const(g), Active, Duplicated(q, dq), Const(copy(data)))
+        @test dq ≈ [1.5, 1.0 + 3 * 1.5, 0.0]
+        @test all(==(Duplicated{Vector{Float64}}) ∘ last, UNKNOWN_SEEN)
+    end
+    # Enzyme refuses some functions that write through the array in a tuple.
+    @testset "$f is right or refused" for f in (unknown_fills_kept, unknown_copies_kept)
+        g = (q, d) -> unknown_after(f, (d, q))
+        q, dq = [1.5, 0.5, -1.0], zeros(3)
+        empty!(UNKNOWN_SEEN)
+        refused = try
+            autodiff(Reverse, Const(g), Active, Duplicated(q, dq), Const(copy(data)))
+            false
+        catch err
+            err isa Enzyme.Compiler.EnzymeRuntimeActivityError || rethrow()
+            true
+        end
+        if refused
+            @test isempty(UNKNOWN_SEEN)
+        else
+            @test dq ≈ [1.5, 1.0 + 3 * 1.5, 0.0]
+            @test all(==(Duplicated{Vector{Float64}}) ∘ last, UNKNOWN_SEEN)
+        end
+    end
+    @testset "A function shared with differentiated code" begin
+        g = (q, d) -> unknown_after(unknown_helper, (d, q)) * (unknown_length(d) / 3)
+        dq = zeros(3)
+        autodiff(Reverse, Const(g), Active, Duplicated([1.5, 0.5, -1.0], dq), Const(copy(data)))
+        @test dq ≈ [60.0, 60.0, 0.0]
+    end
+    @testset "$f after $replaced writes" for (f, replaced) in (
+            unknown_later => :unknown_replaced!, unknown_later_inner => :unknown_inner!,
+        )
+        g = (q, d) -> unknown_after(f, (d, q))
+        for (seen, want) in (Const => [60.0, 1.0, 0.0], Duplicated => [1.5, 1.0 + 3 * 1.5, 0.0])
+            dq = zeros(3)
+            empty!(UNKNOWN_SEEN)
+            Base.invokelatest(
+                autodiff, Reverse, Const(g), Active, Duplicated([1.5, 0.5, -1.0], dq), Const(copy(data))
+            )
+            @test dq ≈ want
+            @test all(==(seen{Vector{Float64}}) ∘ last, UNKNOWN_SEEN)
+            @eval $replaced(x) = unknown_fill_state!(x)
+        end
+    end
+end

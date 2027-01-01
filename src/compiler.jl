@@ -11472,6 +11472,7 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
 
     edges = Any[]
     add_edge!(edges, mi)
+    Interpreter.add_scale_slope_edge!(edges, mi, ft, primal_tt, world, min_world, max_world)
     activity_deps = Base.IdSet{Any}()
 
     # Whether the code returned holds the compiled derivative by its address.
@@ -11721,6 +11722,7 @@ function deferred_id_generator(world::UInt, source::Union{Method, LineNumberNode
     # runs in the world of the one it is linked into, and hands that one their dependencies
     # (`compile_unhooked`).
     edges = Any[mi]
+    Interpreter.add_scale_slope_edge!(edges, mi, ft, primal_tt, world, min_world, max_world)
     add_compilation_edges!(edges, Mode, world, min_world, max_world)
     add_activity_edges!(edges, activity_deps, world, min_world, max_world)
     ci.edges = edges

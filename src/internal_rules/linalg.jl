@@ -1508,18 +1508,18 @@ function _muladdproject!(::Type{<:Complex}, dB::AbstractArray{<:Real}, A::Abstra
     return dB .+= real.(α .* tmp)
 end
 
-@inline function _sparse_scale_lane(args, i)
+@inline function _scale_slope_lane(args, i)
     config, C, scale, value = args
     dC = _active_shadow(config, C, i)
     dC === nothing && return zero(scale)
     return _project(typeof(scale), conj(LinearAlgebra.dot(dC, value)))
 end
 
-@inline function _sparse_scale_derivative(config, C, scale, value)
+@inline function _scale_slope(config, C, scale, value)
     scale isa Const && return nothing
     args = (config, C, scale.val, value)
     N = EnzymeRules.width(config)
-    return N == 1 ? _sparse_scale_lane(args, 1) : ntuple(Base.Fix1(_sparse_scale_lane, args), Val(N))
+    return N == 1 ? _scale_slope_lane(args, 1) : ntuple(Base.Fix1(_scale_slope_lane, args), Val(N))
 end
 
 function EnzymeRules.reverse(
@@ -1539,8 +1539,8 @@ function EnzymeRules.reverse(
     Bval = !isnothing(cache_B) ? cache_B : B.val
 
     # Both dot products need the incoming dC, before multiplying it by conj(β).
-    dα = _sparse_scale_derivative(config, C, α, cache_α)
-    dβ = _sparse_scale_derivative(config, C, β, Cval)
+    dα = _scale_slope(config, C, α, cache_α)
+    dβ = _scale_slope(config, C, β, Cval)
     for i in 1:EnzymeRules.width(config)
         dC = _active_shadow(config, C, i)
         dC === nothing && continue
@@ -1557,6 +1557,71 @@ function EnzymeRules.reverse(
         dC .*= _project(eltype(dC), conj(β.val))
     end
     return (nothing, nothing, nothing, dα, dβ)
+end
+
+# The slope of a scale that is exactly 0, 1 or -1, where LinearAlgebra leaves the scale out of the
+# computation (src/compiler/scale_slopes.jl).
+import .Compiler.Interpreter:
+    add_slope!, constant_scale, has_no_slope, is_left_out, is_sum_left_out, product_direction, saved_direction
+
+EnzymeRules.inactive(::typeof(is_left_out), args...) = nothing
+EnzymeRules.inactive(::typeof(is_sum_left_out), args...) = nothing
+EnzymeRules.inactive(::typeof(constant_scale), args...) = nothing
+EnzymeRules.inactive(::typeof(product_direction), args...) = nothing
+EnzymeRules.inactive(::typeof(saved_direction), args...) = nothing
+
+# Enzyme calls these only for a scale with a derivative. The answer itself has none.
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(has_no_slope)}, ::Type{<:Const}, s::Annotation,
+    )
+    return EnzymeRules.needs_primal(config) ? s isa Const && has_no_slope(s.val) : nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(has_no_slope)}, ::Type{<:Const}, s::Annotation,
+    )
+    primal = EnzymeRules.needs_primal(config) ? s isa Const && has_no_slope(s.val) : nothing
+    return EnzymeRules.AugmentedReturn(primal, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(has_no_slope)}, ::Type{<:Const}, ::Nothing, s::Annotation,
+    )
+    s isa Active || return (nothing,)
+    none = zero(s.val)
+    return (EnzymeRules.width(config) == 1 ? none : ntuple(Returns(none), Val(EnzymeRules.width(config))),)
+end
+
+# `C` changes by `direction` per unit of `s`, which its value does not show. The call writes nothing
+# but the shadow of `C`.
+Compiler.rule_primal_writes(::Type{<:Tuple{typeof(add_slope!), Array, Any, Any}}) = (2,)
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(add_slope!)}, ::Type{<:Const},
+        C::Annotation, s::Annotation, direction::Annotation,
+    )
+    s isa Const && return nothing
+    for i in 1:EnzymeRules.width(config)
+        dC = _active_shadow(config, C, i)
+        dC === nothing && continue
+        ds = EnzymeRules.width(config) == 1 ? s.dval : s.dval[i]
+        LinearAlgebra.axpy!(ds, direction.val, dC)
+    end
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfig, ::Const{typeof(add_slope!)}, ::Type{<:Const},
+        C::Annotation, s::Annotation, direction::Annotation,
+    )
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::Const{typeof(add_slope!)}, ::Type{<:Const}, ::Nothing,
+        C::Annotation, s::Annotation, direction::Annotation,
+    )
+    return (nothing, _scale_slope(config, C, s, direction.val), nothing)
 end
 
 function EnzymeRules.augmented_primal(
