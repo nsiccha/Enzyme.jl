@@ -301,6 +301,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
+- Forward now gives right derivatives after a copy from a constant array of plain structs whose numbers follow an
+  integer or have several types, for example `copyto!(a, b)` with a `Const` array `b` of
+  `struct S; n::Int; x::Float64; end`. If the count was known only at run time, it took the numbers in `b` for derivatives
+  without an error. With runtime activity, `copyto!` inside one array of such structs no longer stops with an
+  `EnzymeNoTypeError`. Reverse was right. `copyto!` and slices now copy these arrays field by field in Forward too.
+  Check for `mixed_number_forward_copies` with `Enzyme.has_dogfood_repair`.
+  - Structs with a raw pointer (`Ptr`) beside a number are copied as before: Forward still gives a wrong derivative
+    without an error if they come from a constant array and the count is known only at run time.
+- Several C and C++ derivatives need the new libEnzyme build. Use `Enzyme.has_dogfood_repair` to check for each repair.
+  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of the numbers in a struct that also has an
+    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time.
+    Forward could take the numbers of a constant `b` for derivatives (`indexed_record_copies`). A struct that also has
+    an array of pointers or integers, a union or plain bytes can still give a wrong derivative without a warning.
+    So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of whatever
+    the first field is.
+  - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
+    it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
+    constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
+    They still do, without a warning, if only the caller fills the buffer, if a nested loop fills a matrix, or if a
+    loop fills one field of an array of structs.
+  - On LLVM 15, optimization could turn several derivatives computed together into zeros if the original
+    function accessed memory only through its arguments (`batch_argument_memory`).
+  - Split Forward reports an unsupported indirect call when a callback passes its own address to another
+    function. The compiler could abort while building the callback table (`split_callback_diagnostic`).
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them

@@ -832,9 +832,6 @@ function ces_check(f, reverse, forward)
     want = ces_differences(f, x)
     for mode in reverse
         @test ces_gradient(mode, f, x) ≈ want rtol = 1.0e-6 atol = 1.0e-9
-        # On 1.13 Julia clears the slot of a variable after the `catch` block read it, and libEnzyme reads it again
-        # with several gradients at once: a program that is right crashes there, with or without this check.
-        VERSION < v"1.13-" || continue
         dx = ces_gradients(mode, f, x)
         @test dx[1] ≈ want rtol = 1.0e-6 atol = 1.0e-9
         @test dx[2] ≈ 3 .* want rtol = 1.0e-6 atol = 1.0e-9
