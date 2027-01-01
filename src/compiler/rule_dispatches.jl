@@ -22,18 +22,24 @@ into it. `Invoked` is the signature given to `invoke`, or `Nothing` for an ordin
 """
 struct RuleCall{Sig <: Tuple, Invoked} end
 
-@noinline function (::RuleCall{Sig, Invoked})(args::Vararg{Any, N}) where {Sig, Invoked, N}
-    given = rule_arguments(Sig, args...)
-    # The caller expects an object, also for a number.
-    return Base.compilerbarrier(:type, call_in_rule(Invoked, first(given), Base.tail(given)...))
+# The most operands that a `RuleCall` takes.
+const MAX_RULE_CALL_OPERANDS = 32
+
+# Each number of operands has a method of its own. In one for all, Julia puts the operands into a tuple that it reads
+# through its runtime, where the checks do not follow them.
+for n in 1:MAX_RULE_CALL_OPERANDS
+    given = [Symbol(:x, i) for i in 1:n]
+    known = [:(rule_argument(fieldtype(Sig, $i), $(given[i]))) for i in 1:n]
+    @eval @noinline function (::RuleCall{Sig, Invoked})($([:(@nospecialize($x)) for x in given]...)) where {Sig, Invoked}
+        result = if Invoked === Nothing
+            @inline $(known[1])($(known[2:end]...))
+        else
+            @inline invoke($(known[1]), Invoked, $(known[2:end]...))
+        end
+        # The caller expects an object, also for a number.
+        return Base.compilerbarrier(:type, result)
+    end
 end
-
-@inline call_in_rule(::Type{Nothing}, f::F, args::Vararg{Any, N}) where {F, N} = @inline f(args...)
-@inline call_in_rule(::Type{Invoked}, f::F, args::Vararg{Any, N}) where {Invoked, F, N} = @inline invoke(f, Invoked, args...)
-
-@inline rule_arguments(::Type{Tuple{}}) = ()
-@inline rule_arguments(::Type{Sig}, @nospecialize(x), rest::Vararg{Any, N}) where {Sig <: Tuple, N} =
-    (rule_argument(Base.tuple_type_head(Sig), x), rule_arguments(Base.tuple_type_tail(Sig), rest...)...)
 
 @inline rule_argument(::Type{KnownArgument{v}}, @nospecialize(x)) where {v} = v
 @inline rule_argument(::Type{Any}, @nospecialize(x)) = x
