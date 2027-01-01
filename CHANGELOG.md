@@ -13,6 +13,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   values stay the ones that Julia computes, also beside `Inf` and `NaN`, and a constant scale still takes the short way.
   This needs a real or complex floating-point scale and an output `C` or `y` that is not sparse. Check for `scale_slopes`
   with `Enzyme.has_dogfood_repair`.
+- Reverse can now differentiate the weights in a vectorized product when the loop
+  carries the address of a constant input as an integer and uses masked loads.
+  Enzyme could stop at the pointer increment with `Could not keep minus one`
+  while testing a possible type for the address (`phi_address_increment`).
+- The derivative of `rem(x, y)`, `mod(x, y)` and `divrem(x, y)[2]` in `y` was off by one where `x` is just below a multiple of
+  `y`, as at `x = 1.0` and `y = 0.1`: Forward and Reverse gave -10 instead of -9. `rem(x, y, RoundNearest)` could be off by
+  two. `rem(x, y)` is `x - n * y`, and Enzyme took the whole number `n` from the rounded quotient `x / y`, which is `10.0`
+  here, while `rem` itself uses 9. It now computes `n` from the remainder. The same holds for `fmod` and `remainder` in C and
+  C++ and for Fortran's `MOD` and `MODULO`. At an exact multiple, where the function jumps, the derivative is still that of one
+  side. Check for `remainder_quotient` with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
@@ -168,6 +178,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Const` array together with a reshape of that copy. If the function was not inlined,
   even reading only the copy could raise `EnzymeNoDerivativeError` at `ijl_reshape_array`.
   Check with `Enzyme.has_dogfood_repair(:constant_copy_reshape)`.
+- On Julia 1.10, Reverse can differentiate a function that uses an array address as a
+  dictionary key and compares the address, or the number stored for it, with a constant.
+  The possible `KeyError` of the lookup caused an `IllegalTypeAnalysisException` at
+  `UInt(pointer(x))`, also with the lookup in a function that is not inlined. Check for
+  `integer_address_keys` with `Enzyme.has_dogfood_repair`. This repair requires the
+  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails, because it
+  compares the address with a stored key.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the

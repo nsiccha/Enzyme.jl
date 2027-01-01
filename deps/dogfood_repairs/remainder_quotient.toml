@@ -1,0 +1,3 @@
+summary = "The derivative of rem, mod, divrem and fmod in the divisor is right where the quotient rounds up to a whole number"
+libenzyme_build = "d6b7c9a7aab1edd7e5ec4a4620c61fcd234c8efc"
+tests = ["test/remainder_quotient.jl"]
