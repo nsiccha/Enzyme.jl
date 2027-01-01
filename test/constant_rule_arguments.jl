@@ -837,7 +837,7 @@ end
     # The array holds `q[2]` where it is read again, so the derivative is lost without a shadow.
     @testset "$f may write" for f in (
             unknown_fills, unknown_returns, unknown_fills_state, unknown_fills_saved, unknown_fills_by_type,
-            unknown_fills_uninferred, unknown_fills_address,
+            unknown_fills_uninferred, unknown_fills_caught, unknown_fills_address,
         )
         g = (q, d) -> unknown_after(f, (d, q))
         q, dq = [1.5, 0.5, -1.0], zeros(3)
@@ -847,7 +847,7 @@ end
         @test all(==(Duplicated{Vector{Float64}}) ∘ last, UNKNOWN_SEEN)
     end
     # Enzyme refuses some functions that write through the array in a tuple.
-    @testset "$f is right or refused" for f in (unknown_fills_kept, unknown_copies_kept, unknown_fills_caught)
+    @testset "$f is right or refused" for f in (unknown_fills_kept, unknown_copies_kept)
         g = (q, d) -> unknown_after(f, (d, q))
         q, dq = [1.5, 0.5, -1.0], zeros(3)
         empty!(UNKNOWN_SEEN)
