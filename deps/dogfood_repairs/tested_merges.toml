@@ -1,0 +1,2 @@
+summary = "An object that can have one of several types, such as a Diagonal or a Matrix, and is passed to a function for one of them after a test of its type, no longer gets the layout of that type where it has another one, which stopped Reverse and Forward with IllegalTypeAnalysisException"
+tests = ["test/tested_merges.jl", "test/type_test_folding.jl"]

@@ -7,6 +7,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse and Forward no longer stop on Julia 1.12 where a value is a `Diagonal` or a `Matrix` and the code reads the size
+  of the `Diagonal`, as in `E = c .* Diagonal(u); E[end, end]` in a loop, or `E = Diagonal(u) .+ c` where `E` is used
+  again. They stopped with `EnzymeNoDerivativeError: cannot handle unknown binary operator` and the warning "Cannot deduce
+  type of load". Julia tests for the `Matrix` only, and takes the value for a `Diagonal` if the test fails. Enzyme took the
+  type of such a value from a test that succeeded only. It now also takes it from tests that failed, if they leave one
+  type. Check for `remaining_object_types` with `Enzyme.has_dogfood_repair`.
+- Reverse and Forward no longer stop with `IllegalTypeAnalysisException` where a value is a `Diagonal` or a `Matrix`, say,
+  and the code passes it to a function for a `Matrix` after it has tested that it is one. Enzyme took the layout of the
+  `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
+  `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
+  types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
+  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
+  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
 - `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
   share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer

@@ -4179,6 +4179,9 @@ function enzyme!(
     end
     # A variable that holds an array or a number has the layout of both (repair `shared_union_boxes`).
     separate_union_boxes!(mod)
+    # An object that is passed on after a test of its type, which may be known by now (repair `tested_merges`).
+    fold_type_tests!(mod, enzyme_ctx)
+    narrow_tested_merges!(mod, enzyme_ctx)
     simplify_conditioned_selects!(mod, enzyme_ctx)
     # Copies that a `try` leaves in stack slots and nothing reads (repair `unread_try_slots`).
     reverse_mode = mode in (API.DEM_ReverseModeCombined, API.DEM_ReverseModeGradient, API.DEM_ReverseModePrimal)
