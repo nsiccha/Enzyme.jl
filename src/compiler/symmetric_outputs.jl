@@ -61,7 +61,8 @@ Base.@constprop :aggressive @inline function (product::SymmetricProduct{Hermitia
     return C
 end
 
-# What stands for a call of `f` in the code of the two functions above, for a `C` of floating-point numbers.
+# What stands for a call of `f` in the code of the two functions above, for a `C` of floating-point numbers. A
+# new matrix of other numbers, like `BigFloat`, can have entries that are not set yet and must not be read.
 function symmetric_output_rewrite(interp, @nospecialize(f), argtypes::Vector{Any}, sv::AbsIntState)
     test = f === issymmetric || f === ishermitian
     test || f === LinearAlgebra.gemm_wrapper! || f === LinearAlgebra._generic_matmatmul! || return nothing
@@ -70,7 +71,7 @@ function symmetric_output_rewrite(interp, @nospecialize(f), argtypes::Vector{Any
     sig = Core.Compiler.argtypes_to_type(argtypes)
     Base.isdispatchtuple(sig) || return nothing
     C = sig.parameters[2]
-    C <: AbstractMatrix && eltype(C) <: Union{AbstractFloat, Complex{<:AbstractFloat}} || return nothing
+    C <: AbstractMatrix && eltype(C) <: FloatScale && isbitstype(eltype(C)) || return nothing
     enzyme_call_kind(interp, sig) === nothing || return nothing
     test && return f === issymmetric ? is_constant_symmetric : is_constant_hermitian
     return SymmetricProduct{method.name === :herk_wrapper!}(f)

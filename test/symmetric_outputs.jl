@@ -157,7 +157,7 @@ end
     autodiff(Reverse, so_even, Active, Duplicated(zeros(4, 4), dC), Const(SO_F), Const(1.5))
     @test dC ≈ 0.5 * so_weights(4)
     T = [Float64(i - 2j) for i in 1:4, j in 1:4]
-    @test autodiff(Forward, so_even, Duplicated(zeros(4, 4), T), Const(SO_F), Const(1.5))[1] ≈ 0.5 * sum(so_weights(4) .* T)
+    @test autodiff(Forward, so_even, Duplicated(zeros(4, 4), copy(T)), Const(SO_F), Const(1.5))[1] ≈ 0.5 * sum(so_weights(4) .* T)
 end
 
 # One entry of `C` at a time, which makes Julia compute both triangles.
