@@ -275,6 +275,7 @@ function mark_caught_error_stores!(
     checked = Set{LLVM.Function}()
     # The walk can copy a helper that catches exceptions of its own.
     check_caught_reads!(caught_exception_reads(mod), checked)
+    check_fetched_reads!(mod, checked)
     if !isempty(walk.stores) || !isempty(walk.operands)
         check, fty = constant_storage_check!(mod)
         i32 = LLVM.Int32Type()

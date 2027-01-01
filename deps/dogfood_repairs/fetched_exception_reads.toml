@@ -1,0 +1,2 @@
+summary = "Forward and Reverse no longer lose the derivative of a number that a helper takes from a caught error which it fetches itself with current_exceptions(): Enzyme raises EnzymeExceptionPayloadError"
+tests = ["test/fetched_exception_reads.jl"]
