@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
+  `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
+  bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
+  undefined. Check for `emptied_union_slots` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now give the right derivative with respect to `C` in `mul!(C, A', A, α, β)` and `mul!(C, A, A', α, β)`,
   also with `transpose`, when `C` happens to be symmetric and `β` is not 0, as in `C = Matrix(1.0I, n, n)`. In this case
   LinearAlgebra computes one triangle of `C` and copies it over the other, so it reads only half of the old `C`. Reverse gave
