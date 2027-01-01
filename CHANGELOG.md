@@ -7,6 +7,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
+  `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
+  bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
+  undefined. Check for `emptied_union_slots` with `Enzyme.has_dogfood_repair`.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
