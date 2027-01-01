@@ -1,0 +1,3 @@
+summary = "Reverse can differentiate weights in a loop that reads a constant input with masked vector loads and carries its address as an integer"
+libenzyme_build = "76030a0e22f5a556768b5a70774a82f0e20b7c35"
+tests = ["test/phi_address_increment.jl"]

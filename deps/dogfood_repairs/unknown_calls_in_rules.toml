@@ -1,0 +1,2 @@
+summary = "A custom rule receives a Const array from a tuple or an object as Const also where its function passes the array to a method that is only known at run time and changes nothing, or keeps it in a tuple or broadcast that a function which is not inlined reads"
+tests = ["test/constant_rule_arguments.jl"]

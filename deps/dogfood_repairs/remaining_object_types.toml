@@ -1,0 +1,2 @@
+summary = "Where Julia tests a Matrix or a Diagonal for one of the two types only, as for c .* Diagonal(u), Enzyme takes the value for the other if the test fails, so that reading its size there no longer fails on Julia 1.12"
+tests = ["test/remaining_object_types.jl"]

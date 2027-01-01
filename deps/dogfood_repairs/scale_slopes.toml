@@ -1,0 +1,2 @@
+summary = "Forward and Reverse keep the derivative with respect to a scale that is exactly 0, 1 or -1 in mul!(C, A, B, α, β), and in axpy! and axpby! where they do not reach BLAS; LinearAlgebra leaves such a scale out of the computation, and the derivative was silently 0"
+tests = ["test/scale_slopes.jl"]

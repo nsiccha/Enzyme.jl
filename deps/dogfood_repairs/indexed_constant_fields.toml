@@ -1,0 +1,2 @@
+summary = "Reverse makes no zero-filled copies of the Const arrays in a struct or closure that also holds a tuple of numbers, read at a run-time index or copied into it as a whole"
+tests = ["test/indexed_constant_fields.jl"]

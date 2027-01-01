@@ -1,0 +1,2 @@
+summary = "mul!(C, A, B, α, β) has a derivative with respect to α and β where A and B share memory, as in A' * A, or where one of them is a number; on Julia 1.10 both stopped with an EnzymeRuntimeActivityError or a MethodError"
+tests = ["test/product_operands.jl"]

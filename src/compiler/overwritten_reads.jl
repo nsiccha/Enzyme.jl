@@ -1872,10 +1872,21 @@ function call_accesses(
     return taken && !(writes && is_nonwriting_runtime_call(call)) ? DURING_CALL : NOT_ACCESSED
 end
 
+# The functions in which LinearAlgebra computes `mul!(C, A, B, α, β)`. Where the type of the scales depends on their
+# values (`MulAddMul`), as on Julia 1.10, it looks up their methods at run time.
+const PRODUCT_FUNCTIONS = Tuple(
+    Any[
+        getfield(LinearAlgebra, name) for name in (
+                :_mul!, :generic_mul!, :generic_matvecmul!, :generic_matmatmul!, :_generic_matvecmul!,
+                :_generic_matmatmul!, :_triscale!,
+            ) if isdefined(LinearAlgebra, name)
+    ]
+)
+
 # Functions of Julia that store in their first argument and only read the others.
 const STORE_IN_FIRST = (
     setindex!, copyto!, copy!, fill!, push!, pushfirst!, append!, prepend!, insert!, Base.materialize!,
-    Base.unsafe_copyto!, Base.unsafe_setindex!,
+    Base.unsafe_copyto!, Base.unsafe_setindex!, PRODUCT_FUNCTIONS...,
 )
 
 # Functions of Julia that only read an array of numbers, and never return the array itself.

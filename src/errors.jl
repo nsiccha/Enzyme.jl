@@ -946,6 +946,24 @@ function Base.showerror(io::IO, ece::EnzymeAtomicAddError)
     )
 end
 
+# `Timer(f, seconds)` with an `f` that has data with a derivative
+struct EnzymeTimerCallbackError <: EnzymeError end
+
+function Base.showerror(io::IO, ece::EnzymeTimerCallbackError)
+    if isdefined(Base.Experimental, :show_error_hints)
+        Base.Experimental.show_error_hints(io, ece)
+    end
+    print(
+        io, "EnzymeTimerCallbackError: Enzyme cannot differentiate `Timer(f, seconds)` if `f` uses data with a",
+        " derivative. Julia calls `f` later in a task of its own, and Enzyme cannot tell which code runs after it.\n"
+    )
+    printstyled(io, "Hint"; bold = true, color = :cyan)
+    return printstyled(
+        io, ": start the task yourself and wait for it, as in `t = Threads.@spawn (sleep(seconds); f())` and",
+        " `wait(t)`.\n"; color = :cyan,
+    )
+end
+
 # `Base.invoke_in_world(world, f, args...)` with a world from before Enzyme was loaded
 struct EnzymeWorldAgeError <: EnzymeError
     world::UInt
@@ -3008,6 +3026,13 @@ function julia_error(
                 end
             end
 
+            # An inactive number holds no memory that could be active, so its shadow is zero.
+            # That includes an argument, and an unused scalar result of a nested derivative,
+            # whose type tree can be unknown.
+            if isa(cur.value_type, LLVM.FloatingPointType) && is_constant_value(gutils, cur)
+                return make_batched(LLVM.null(cur.value_type), prevbb)
+            end
+
             # The run-time `make_zero` needs no static type, which the walk's loads
             # (for instance a field of a struct stored inline in an array) may lack.
             constant_element = constant_argument_data(gutils, cur, enzyme_ctx)
@@ -3017,15 +3042,6 @@ function julia_error(
             if legal
                 if guaranteed_const_nongen(TT, world)
                     return make_batched(ncur, prevbb)
-                end
-
-                # Nested differentiation can leave an unused scalar result's type
-                # tree unknown. An inactive, unboxed float still has a zero tangent,
-                # including when it is an argument rather than an LLVM constant.
-                if mode == API.DEM_ForwardMode && byref == GPUCompiler.BITS_VALUE &&
-                        TT <: AbstractFloat && cur.value_type isa LLVM.FloatingPointType &&
-                        is_constant_value(gutils, cur)
-                    return make_batched(LLVM.null(cur.value_type), prevbb)
                 end
 
                 if byref == GPUCompiler.BITS_VALUE && TT isa DataType && isconcretetype(TT) &&
@@ -3307,7 +3323,7 @@ function julia_error(
                         lhs,
                         rhs,
                     )
-                    push!(created, nv)
+                    isa(nv, LLVM.Instruction) && push!(created, nv)
                     seen[cur] = nv
                     return nv
                 else
@@ -3350,7 +3366,7 @@ function julia_error(
                 jinds = collect(Cuint, cur.indices)
                 if width == 1
                     nv = API.EnzymeInsertValue(B2, lhs, rhs, jinds)
-                    push!(created, nv)
+                    isa(nv, LLVM.Instruction) && push!(created, nv)
                     seen[cur] = nv
                     return nv
                 else

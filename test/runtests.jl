@@ -62,6 +62,10 @@ function test_worker(name)
         # also hide the stale load on Julia 1.12.
         return addworker(; exeflags = ["--threads=1", "--check-bounds=auto"])
     end
+    if name == "cleared_reference_slots"
+        # Forced bounds checks inline the broadcast whose stack slot this file is about.
+        return addworker(; exeflags = ["--check-bounds=auto"])
+    end
     if name in ("vector_growth", "vector_resize", "vector_workspace")
         return addworker(; exeflags = ["--threads=2", "--check-bounds=auto"])
     end
