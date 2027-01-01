@@ -131,6 +131,16 @@ mutable struct RRWChanging
     x::Vector{Float64}
     n::Int
 end
+# A number beside the array in the object: Julia 1.12 passes the pointers of such a tuple in an array of their own.
+@noinline rrw_after_struct(f, t) = (r = f(t[1].x, t[2][2]); r + rrw_total(t[1].x, t[2][1]))
+rrw_struct(f, q, d) = rrw_after_struct(f, (RRWFixed(d, 1), q))
+@noinline rrw_from_structs(f, t, u) = (r = f(t[1].x, t[2][2]); r + rrw_total(u[1].x, u[2][1]))
+rrw_two_structs(f, q, d) = rrw_from_structs(f, (RRWFixed(d, 1), q), (RRWFixed(d, 2), q))
+@noinline rrw_from_struct_and_tuple(f, t, u) = (r = f(t[1].x, t[2][2]); r + rrw_total(u[1], u[2][1]))
+rrw_struct_and_tuple(f, q, d) = rrw_from_struct_and_tuple(f, (RRWFixed(d, 1), q), (d, q))
+# LLVM leaves only the pointers of `u`, so that they come right after `t`, which has the array, too.
+@noinline rrw_from_tuple_and_struct(f, t, u) = (r = f(t[1], t[2][2]); r + rrw_total(u.x, t[2][1]))
+rrw_tuple_and_struct(f, q, d) = rrw_from_tuple_and_struct(f, (d, q), RRWFixed(d, 1))
 rrw_from_constant_tuple(f, q, d) = (r = f(d[1], q[2]); r + rrw_total(d[1], q[1]))
 rrw_from_constant_object(f, q, d) = (r = f(d.x, q[2]); r + rrw_total(d.x, q[1]))
 
@@ -191,14 +201,15 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
     end
 end
 
-@testset "The rule and the later read share a shadow ($how)" for how in (rrw_wrapped, rrw_calls_inside, rrw_ref_to_tuple)
+@testset "The rule and the later read share a shadow ($how)" for how in (rrw_wrapped, rrw_calls_inside, rrw_ref_to_tuple, rrw_struct)
     for f in (rrw_hidden, rrw_elements, rrw_together)
         @test rrw_run(how, f)[1] == [1.5, 5.5, 0.0]
     end
     @test rrw_run(how, rrw_sums)[1] == [60.0, 1.0, 0.0]
 end
 @testset "The later read takes the array from somewhere else ($how)" for how in (
-        rrw_two_calls, rrw_two_tuples, rrw_two_in_one, rrw_through_helper, rrw_tuple_then_sum,
+        rrw_two_calls, rrw_two_tuples, rrw_two_in_one, rrw_through_helper, rrw_tuple_then_sum, rrw_two_structs,
+        rrw_struct_and_tuple, rrw_tuple_and_struct,
     )
     for f in (rrw_hidden, rrw_elements, rrw_together)
         @test rrw_run(how, f)[1] === RRWStorageError

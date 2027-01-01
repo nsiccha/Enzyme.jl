@@ -6368,11 +6368,7 @@ function body_call_use!(
         active = has_other_active_operand(gutils, call, positions, summaries)
     end
     if !summary
-        entries = 0
-        for (i, _, _) in held
-            gets_roots(called, i) || (entries += 1)
-        end
-        (isempty(direct) && entries == 1) ? push!(summaries.one_slot, call) : delete!(summaries.one_slot, call)
+        (isempty(direct) && count_held(called, held) == 1) ? push!(summaries.one_slot, call) : delete!(summaries.one_slot, call)
     end
     changed = false
     if isempty(held)
@@ -6552,6 +6548,28 @@ only_results(use::StorageUse)::StorageUse = StorageUse(
 # Whether parameter `i` of `fn` is the second array that Julia passes from 1.12 on, with the
 # objects that the argument before it refers to.
 gets_roots(fn::LLVM.Function, i::Int)::Bool = haskey(fn.parameter_attributes[i], "enzymejl_rooted_typ")
+
+# Whether parameter `i` of `fn` is such an array and the one before it is the rest of the same argument, which has the
+# pointers, too. LLVM can remove that from `fn`.
+function repeats_pointers(fn::LLVM.Function, i::Int)::Bool
+    i > 1 && gets_roots(fn, i) || return false
+    T, _ = enzyme_extract_parm_type(fn, i - 1, false)
+    return T !== nothing && custom_rule_rooted_type(fn, i) === T
+end
+
+# How often the object is in the memory that a call of `fn` gets, where `held` says at which parameter. A pointer that the
+# call gets twice for one argument counts once. The caller may have left it out of the first of the two.
+function count_held(fn::LLVM.Function, held::Vector{Tuple{Int, Int, StoragePath}})::Int
+    at = zeros(Int, length(fn.parameters))
+    for (i, _, _) in held
+        at[i] += 1
+    end
+    count = 0
+    for (i, n) in enumerate(at)
+        count += n > 0 && repeats_pointers(fn, i) ? max(n - at[i - 1], 0) : n
+    end
+    return count
+end
 
 # Whether the stack slot `slot` is such an array. It has the pointers of a tuple or an object one
 # after the other, not at their places in it.
