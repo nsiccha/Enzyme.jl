@@ -119,10 +119,89 @@ function constant_type_comparison(
     return T === nothing ? nothing : S === T
 end
 
+# Whether the case `value` of a `switch` over the type `tag` is the one that is taken, or `nothing` if that is not known.
+# LLVM may know the type from where it sees the object made, see `constant_type_comparison`.
+function constant_type_case(@nospecialize(tag::LLVM.Value), value::UInt, enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, Bool}
+    if tag isa LLVM.CallInst && called_function_name(tag) == "julia.typeof"
+        return constant_type_test(first(tag.arguments), value, enzyme_ctx)
+    end
+    T = tested_with(tag, enzyme_ctx)
+    return T === nothing ? nothing : value == UInt(unsafe_to_pointer(T)) || value == type_test_tag(T)
+end
+
+# LLVM makes one `switch` of several tests of the type of an object. Take the cases out that are never taken, or go to the
+# one that always is. Returns whether it changed anything.
+function fold_type_switch!(inst::LLVM.SwitchInst, enzyme_ctx::Union{EnzymeContext, Nothing})::Bool
+    condition = inst.operands[1]
+    condition isa LLVM.ConstantInt && return false
+    condition.value_type == LLVM.IntType(Sys.WORD_SIZE) || return false
+    tag = type_test_operand(condition)
+    tag isa LLVM.Value || return false
+    impossible = Int[]
+    for (i, value) in enumerate(inst.case_values)
+        answer = constant_type_case(tag, convert(UInt, value), enzyme_ctx)
+        if answer === true
+            inst.operands[1] = value
+            return true
+        end
+        answer === false && push!(impossible, i)
+    end
+    isempty(impossible) && return false
+    remove_cases!(inst, impossible)
+    return true
+end
+
+# Replace `inst` by a `switch` without the cases `impossible`.
+function remove_cases!(inst::LLVM.SwitchInst, impossible::Vector{Int})::Nothing
+    from = inst.parent
+    cases = collect(inst.cases)
+    @dispose builder = IRBuilder() begin
+        position!(builder, LLVM.before(inst))
+        kept = switch!(builder, inst.operands[1], inst.default_dest, length(cases) - length(impossible))
+        for (i, case) in enumerate(cases)
+            i in impossible || push!(kept.cases, case)
+        end
+    end
+    LLVM.erase!(inst)
+    for i in impossible
+        remove_incoming!(cases[i][2], from)
+    end
+    return nothing
+end
+
+# Take one branch from `from` out of the PHIs of `block`. They have one input per branch, also if several come from `from`.
+function remove_incoming!(block::LLVM.BasicBlock, from::LLVM.BasicBlock)::Nothing
+    for phi in leading_phis(block)
+        incoming = collect(phi.incoming)
+        for (i, (_, source)) in enumerate(incoming)
+            source == from || continue
+            deleteat!(incoming, i)
+            break
+        end
+        if isempty(incoming)
+            # Nothing branches to `block` any more.
+            replace_uses!(phi, LLVM.UndefValue(phi.value_type))
+        else
+            @dispose builder = IRBuilder() begin
+                position!(builder, LLVM.before(phi))
+                left = phi!(builder, phi.value_type, phi.name)
+                append!(left.incoming, incoming)
+                replace_uses!(phi, left)
+            end
+        end
+        LLVM.erase!(phi)
+    end
+    return nothing
+end
+
 # Remove impossible type arms before Enzyme's path-insensitive type analysis
 # combines their incompatible object layouts with the reachable ones.
 function fold_type_tests!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Nothing})
     changed = 0
+    for f in mod.functions, bb in f.blocks
+        term = bb.terminator
+        term isa LLVM.SwitchInst && fold_type_switch!(term, enzyme_ctx) && (changed += 1)
+    end
     for f in mod.functions, bb in f.blocks, inst in bb.instructions
         inst isa LLVM.ICmpInst || continue
         pred = LLVM.API.LLVMGetICmpPredicate(inst)
@@ -154,26 +233,70 @@ function fold_type_tests!(mod::LLVM.Module, enzyme_ctx::Union{EnzymeContext, Not
     return changed
 end
 
-# The concrete type that a tag is compared with, if it comes from a global of the module.
+# The object that has the address `v` in the code, or the type that has the small tag `v`. Nothing is read from an address
+# of which the compilation does not know that an object is there.
+function object_of_address(v::LLVM.ConstantInt, enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Some{Any}, Nothing}
+    v.value_type == LLVM.IntType(Sys.WORD_SIZE) || return nothing
+    address = convert(UInt, v)
+    address < FIRST_OBJECT_ADDRESS && return small_typeof(address)
+    is_known_address(v, enzyme_ctx) || return nothing
+    return Some{Any}(Base.unsafe_pointer_to_objref(reinterpret(Ptr{Cvoid}, address)))
+end
+
+# The concrete type that a tag is compared with, if it comes from a global of the module, or if the code holds its address, as
+# on Julia 1.10.
 function tested_with(@nospecialize(v::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Union{Nothing, DataType}
-    while v isa LLVM.ConstantExpr && v.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.PtrToInt)
+    while v isa LLVM.ConstantExpr &&
+            v.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.PtrToInt, LLVM.Opcode.IntToPtr)
         v = v.operands[1]
     end
     found = v isa LLVM.GlobalVariable ? named_global(v, inserted_values(enzyme_ctx)) :
-        v isa LLVM.LoadInst && v.operands[1] isa LLVM.GlobalVariable ? julia_value_of_slot(v.operands[1], enzyme_ctx) : nothing
+        v isa LLVM.LoadInst && v.operands[1] isa LLVM.GlobalVariable ? julia_value_of_slot(v.operands[1], enzyme_ctx) :
+        v isa LLVM.ConstantInt ? object_of_address(v, enzyme_ctx) : nothing
     found === nothing && return nothing
     T = something(found)
     return T isa DataType && isconcretetype(T) ? T : nothing
 end
 
-# A comparison of the type of an object with `type`, and what it gives if they are the same.
+# What a branch on the type of an object tells where `block` has run: the object has one of the concrete types `types` if
+# `passed`, and none of them if not.
 struct TypeTest
-    compare::LLVM.ICmpInst
-    equal::Bool
-    type::DataType
+    block::LLVM.BasicBlock
+    passed::Bool
+    types::Vector{DataType}
 end
 
-# The tests of the type of `object` (`julia.typeof`) against a concrete type.
+# Add what the branch `term` tells. It goes to `cases[i]` if the object has the type `types[i]`, which is `nothing` if that
+# type is not known, and to `default` if it has none of them.
+function add_type_tests!(
+        tests::Vector{TypeTest}, term::LLVM.Instruction, types::Vector{Union{Nothing, DataType}},
+        cases::Vector{LLVM.BasicBlock}, default::LLVM.BasicBlock,
+    )::Nothing
+    for block in unique!(collect(LLVM.BasicBlock, term.successors))
+        # Otherwise one can also reach that block without the test.
+        only_after(block, term.parent) || continue
+        passed = block != default
+        # Several cases can go to one block, and some to `default`, which only the types of the others are excluded in then.
+        told = DataType[]
+        known = true
+        for (T, case) in zip(types, cases)
+            (case == block) == passed || continue
+            T === nothing ? (known = false) : push!(told, T)
+        end
+        isempty(told) || passed && !known || push!(tests, TypeTest(block, passed, told))
+    end
+    return nothing
+end
+
+# Whether all branches to `block` come from `from`.
+function only_after(block::LLVM.BasicBlock, from::LLVM.BasicBlock)::Bool
+    for source in block.predecessors
+        source == from || return false
+    end
+    return true
+end
+
+# What the tests of the type of `object` (`julia.typeof`) against concrete types tell. LLVM can make one `switch` of several.
 function type_tests(@nospecialize(object::LLVM.Value), enzyme_ctx::Union{EnzymeContext, Nothing})::Vector{TypeTest}
     tests = TypeTest[]
     todo = LLVM.Value[]
@@ -190,7 +313,17 @@ function type_tests(@nospecialize(object::LLVM.Value), enzyme_ctx::Union{EnzymeC
                 pred in (LLVM.IntPredicate.EQ, LLVM.IntPredicate.NE) || continue
                 lhs, rhs = user.operands
                 T = tested_with(lhs == tag ? rhs : lhs, enzyme_ctx)
-                T === nothing || push!(tests, TypeTest(user, pred == LLVM.IntPredicate.EQ, T))
+                T === nothing && continue
+                for v in user.uses
+                    branch = v.user
+                    branch isa LLVM.BrInst && LLVM.isconditional(branch) || continue
+                    same, other = branch.successors
+                    pred == LLVM.IntPredicate.EQ || ((same, other) = (other, same))
+                    add_type_tests!(tests, branch, Union{Nothing, DataType}[T], LLVM.BasicBlock[same], other)
+                end
+            elseif user isa LLVM.SwitchInst
+                types = Union{Nothing, DataType}[tested_with(value, enzyme_ctx) for value in user.case_values]
+                add_type_tests!(tests, user, types, LLVM.BasicBlock[block for (_, block) in user.cases], user.default_dest)
             elseif type_test_operand(user) == type_test_operand(tag)
                 push!(todo, user)
             end
@@ -214,8 +347,10 @@ function tested_type(
     )::Union{Nothing, DataType}
     excluded = DataType[]
     for test in type_tests(object, enzyme_ctx)
-        runs_after_test(test.compare, test.equal, inst.parent) && return test.type
-        runs_after_test(test.compare, !test.equal, inst.parent) && push!(excluded, test.type)
+        runs_after_test(test, inst.parent) || continue
+        test.passed || append!(excluded, test.types)
+        # A `switch` can go to one place for several types, which names none.
+        test.passed && length(test.types) == 1 && return only(test.types)
     end
     return isempty(excluded) ? nothing : remaining_type(object, excluded, enzyme_ctx, seen)
 end
@@ -281,28 +416,14 @@ function remaining_type(
     return found
 end
 
-# Whether `block` only runs after a branch in which the condition `test` was `answer`. `tree` is the dominator tree of
-# the function, if there is one already.
-function runs_after_test(
-        test::LLVM.ICmpInst, answer::Bool, block::LLVM.BasicBlock, tree::Union{Nothing, LLVM.DomTree} = nothing,
-    )::Bool
-    for u in test.uses
-        branch = u.user
-        branch isa LLVM.BrInst && LLVM.isconditional(branch) || continue
-        taken, other = answer ? branch.successors : reverse(collect(branch.successors))
-        # Otherwise one can also reach that block without the test.
-        taken != other && count(Returns(true), Iterators.take(taken.predecessors, 2)) == 1 || continue
-        taken == block && return true
-        after = if tree === nothing
-            @dispose own = LLVM.DomTree(block.parent) begin
-                LLVM.dominates(own, taken, block)
-            end
-        else
-            LLVM.dominates(tree, taken, block)
-        end
-        after && return true
+# Whether `block` only runs after the branch that `test` tells of. `tree` is the dominator tree of the function, if there is
+# one already.
+function runs_after_test(test::TypeTest, block::LLVM.BasicBlock, tree::Union{Nothing, LLVM.DomTree} = nothing)::Bool
+    test.block == block && return true
+    tree === nothing || return LLVM.dominates(tree, test.block, block)
+    @dispose own = LLVM.DomTree(block.parent) begin
+        return LLVM.dominates(own, test.block, block)
     end
-    return false
 end
 
 # What names the type of a new object in libEnzyme (`juliaAllocationType`): the type of an allocation if that is a constant,
@@ -349,6 +470,13 @@ function may_have_type(@nospecialize(T::Type), tested::DataType)::Bool
     return tested <: T || tested <: Type && typeintersect(T, Type) !== Union{}
 end
 
+function may_have_type(@nospecialize(T::Type), tested::Vector{DataType})::Bool
+    for S in tested
+        may_have_type(T, S) && return true
+    end
+    return false
+end
+
 # Which objects that a PHI merges can be there where `block` runs, as far as `tests` of the type of the PHI tell. `types`
 # are those of the objects (`possible_types`).
 function possible_inputs(
@@ -356,14 +484,9 @@ function possible_inputs(
     )::Vector{Bool}
     possible = fill(true, length(types))
     for test in tests
-        if runs_after_test(test.compare, test.equal, block, tree)
-            for (i, T) in enumerate(types)
-                possible[i] &= may_have_type(T, test.type)
-            end
-        elseif runs_after_test(test.compare, !test.equal, block, tree)
-            for (i, T) in enumerate(types)
-                possible[i] &= test.type !== T
-            end
+        runs_after_test(test, block, tree) || continue
+        for (i, T) in enumerate(types)
+            possible[i] &= test.passed ? may_have_type(T, test.types) : !(T in test.types)
         end
     end
     return possible
