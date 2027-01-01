@@ -41,6 +41,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - If Forward reaches a compiler function for which Enzyme has no derivative, such as LLVM's `fshl` or `canonicalize`, it raises
   `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
   Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now give the right derivative with respect to `C` in `mul!(C, A', A, α, β)` and `mul!(C, A, A', α, β)`,
+  also with `transpose`, when `C` happens to be symmetric and `β` is not 0, as in `C = Matrix(1.0I, n, n)`. In this case
+  LinearAlgebra computes one triangle of `C` and copies it over the other, so it reads only half of the old `C`. Reverse gave
+  twice the derivative for the entries in one triangle and 0 for the other, without an error. The sum of the two was right, so a
+  `C` that stays symmetric whatever the inputs are was not affected. If `C` has a derivative, Enzyme now computes the full
+  product, and the result is still exactly symmetric, as `cholesky` needs it. Check for `symmetric_output_slopes` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
@@ -80,6 +87,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
   stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through an
+  error that it caught, such as the array in a `BoundsError`. The rule gets that array as `Duplicated` if it came in a mutable
+  object, and in some cases if it came in a tuple. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a
+  function that writes into the array directly. A rule still gets `Const` if its function only checks bounds, or only reads,
+  prints or logs the error that it caught. If the function hands the error to other code that Enzyme cannot see through, the
+  rule may get `Duplicated` although nothing is written. A write behind a call that Julia only resolves at run time can still
+  be lost without an error, with or without a `catch`. Check for `rule_caught_errors` with `Enzyme.has_dogfood_repair`.
+- Reverse raises `EnzymeRuntimeActivityError` where a function stores a number in `Const` data that it computed before a `try`
+  and uses after it, or in its `catch`, and then reads the data. Julia keeps such a number in a stack slot as an integer, and
+  its derivative was lost without an error. Julia 1.12 does so with complex numbers and tuples, too. A constant that is stored
+  in this way is also refused if Julia kept it in one tuple with a differentiated number. On Julia 1.10, Enzyme now also
+  raises this error if the function begins with a `try`. It crashed Julia or never returned there. Check for
+  `const_storage_after_try` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
@@ -161,6 +181,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   assigned inside the `try`, or if the function also reads it from a `Vector{Any}`, or
   from a list or an object that it made itself. On Julia 1.10, this also happens if the
   array comes in a struct that another function returned.
+- Reverse no longer copies a `Const` array on every call because another call of the same function passes active data in its
+  place, also if that function calls itself, as `Base.mapreduce_impl` does. A loop that sums `abs2(X[i, j] - m[i, j])` for
+  each column with `mapreduce_impl`, called once with `X` and `m` and elsewhere with the two exchanged, made a zero-filled
+  copy of the whole constant matrix for each column, even where the second call never ran. The gradient was right. The calls
+  that pass constant data are now differentiated through a copy of the function that calls itself. Check for
+  `recursive_constant_callers` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
@@ -308,6 +334,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
+- Forward now gives right derivatives after a copy from a constant array of plain structs whose numbers follow an
+  integer or have several types, for example `copyto!(a, b)` with a `Const` array `b` of
+  `struct S; n::Int; x::Float64; end`. If the count was known only at run time, it took the numbers in `b` for derivatives
+  without an error. With runtime activity, `copyto!` inside one array of such structs no longer stops with an
+  `EnzymeNoTypeError`. Reverse was right. `copyto!` and slices now copy these arrays field by field in Forward too.
+  Check for `mixed_number_forward_copies` with `Enzyme.has_dogfood_repair`.
+  - Structs with a raw pointer (`Ptr`) beside a number are copied as before: Forward still gives a wrong derivative
+    without an error if they come from a constant array and the count is known only at run time.
+- Several C and C++ derivatives need the new libEnzyme build. Use `Enzyme.has_dogfood_repair` to check for each repair.
+  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of the numbers in a struct that also has an
+    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time.
+    Forward could take the numbers of a constant `b` for derivatives (`indexed_record_copies`). A struct that also has
+    an array of pointers or integers, a union or plain bytes can still give a wrong derivative without a warning.
+    So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of whatever
+    the first field is.
+  - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
+    it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
+    constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
+    They still do, without a warning, if only the caller fills the buffer, if a nested loop fills a matrix, or if a
+    loop fills one field of an array of structs.
+  - On LLVM 15, optimization could turn several derivatives computed together into zeros if the original
+    function accessed memory only through its arguments (`batch_argument_memory`).
+  - Split Forward reports an unsupported indirect call when a callback passes its own address to another
+    function. The compiler could abort while building the callback table (`split_callback_diagnostic`).
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them

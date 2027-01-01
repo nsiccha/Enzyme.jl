@@ -391,3 +391,34 @@ end
         @test autodiff(Forward, mnc_total, Const(f), Duplicated(v, d))[1] == expected
     end
 end
+
+# The copy overwrites the numbers of the first elements with constants.
+function mnc_over_constant(v, c, n)
+    s = mnc_total(identity, v)
+    copyto!(v, 1, c, 1, n)
+    return s + mnc_total(identity, v)
+end
+mnc_over_two(v, c) = mnc_over_constant(v, c, 2)
+@testset "copies from constant memory in Forward" begin
+    # Forward took the constants for derivatives. The numbers of the element `i` count `5 + i` times in `mnc_total`.
+    left(v, n) = sum(2 * (5 + i) * mnc_value(v[i]) * (i > n ? 2 : 1) for i in eachindex(v))
+    for T in MNC_TYPES, mode in (Forward, set_runtime_activity(Forward))
+        # A run-time count of elements with a raw pointer is still wrong.
+        T === MNCPointer && continue
+        for n in (0, 3, 4)
+            v, d, c = mnc_array(T, 4), mnc_array(T, 4), mnc_array(T, 4)
+            @test autodiff(mode, mnc_over_constant, Duplicated(v, d), Const(c), Const(n))[1] ≈ left(mnc_array(T, 4), n)
+        end
+    end
+    for T in (MNCPointer, MNCInteger), mode in (Forward, set_runtime_activity(Forward))
+        v, d, c = mnc_array(T, 4), mnc_array(T, 4), mnc_array(T, 4)
+        @test autodiff(mode, mnc_over_two, Duplicated(v, d), Const(c))[1] ≈ left(mnc_array(T, 4), 2)
+    end
+end
+@testset "copies inside one array in Forward with runtime activity" begin
+    for f in (mnc_up!, mnc_down!), T in (MNCInteger, MNCSmall)
+        v, d = mnc_array(T, 6), mnc_array(T, 6)
+        expected = sum(i * x for (i, x) in zip(1:6, sum(mnc_expected(T, mnc_counts(f, 6)); dims = 1)))
+        @test autodiff(set_runtime_activity(Forward), mnc_total, Const(f), Duplicated(v, d))[1] ≈ expected
+    end
+end

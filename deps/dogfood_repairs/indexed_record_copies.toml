@@ -1,0 +1,2 @@
+summary = "In C and C++, a[i] = b[j] with both indices known only at run time keeps the derivatives of the numbers in a struct that also has an integer or a pointer, unless the struct also has an array of pointers or integers, a union or plain bytes"
+libenzyme_build = "708dd9ab5752e8d76428721aaa7dc4e4704374ac"

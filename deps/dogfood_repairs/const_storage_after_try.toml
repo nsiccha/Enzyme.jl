@@ -1,0 +1,2 @@
+summary = "Reverse raises EnzymeRuntimeActivityError where a function stores a differentiated number in Const data that Julia kept in a stack slot across a try; its derivative was lost without an error. On Julia 1.10 the error no longer repeats without end in a function that begins with a try"
+tests = ["test/const_storage_after_try.jl"]
