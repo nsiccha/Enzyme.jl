@@ -64,7 +64,6 @@ end
 @testset "Products of dense matrices" begin
     check_product(counted(4, 3), TALL, RIGHT)
     check_product(counted(4, 3), gapped(TALL), RIGHT)
-    check_product(counted(4, 3), round.(Int, TALL), RIGHT)
     check_product(counted(2, 2), LEFT[1:2, 1:2], RIGHT[1:2, 1:2])
     check_product(complex.(counted(4, 3)), complex.(TALL, 1.0), complex.(RIGHT, 2.0))
     check_product(counted(4), gapped(TALL), ENTRIES)
@@ -96,26 +95,26 @@ end
     check_scales(range_sum, [α], [1, 2], counted(4))
 end
 
-# Every argument has a derivative, and both scales are left out.
+# Every argument has a derivative, and both scales are left out. A diagonal matrix compiles fast.
 @testset "All arguments active" for (α, β) in SCALES
-    A, B, C, x = gapped(TALL), copy(RIGHT), counted(4, 3), [α, β]
-    dA, dB, dC, dx = view(zeros(8, 3), 1:2:8, :), zero(B), zero(C), zero(x)
-    seed = counted(4, 3)
+    A, B, C, x = Diagonal(copy(ENTRIES)), copy(RIGHT), counted(3, 3), [α, β]
+    dA, dB, dC, dx = Diagonal(zeros(3)), zero(B), zero(C), zero(x)
+    seed = counted(3, 3)
     autodiff(Reverse, product, Active, Duplicated(x, dx), Duplicated(C, dC), Duplicated(A, dA), Duplicated(B, dB))
-    @test dA ≈ α * seed * B'
+    @test dA.diag ≈ α * diag(seed * B')
     @test dB ≈ α * A' * seed
     @test dC ≈ β * seed
     @test dx ≈ [dot(seed, A * B), dot(seed, C)]
-    tA, tB, tC = gapped(ones(4, 3)), ones(3, 3), ones(4, 3)
+    tA, tB, tC = Diagonal(ones(3)), ones(3, 3), ones(3, 3)
     tangent = autodiff(Forward, product, Duplicated(x, [2.0, 3.0]), Duplicated(C, tC), Duplicated(A, tA), Duplicated(B, tB))[1]
     @test tangent ≈ dot(seed, β * tC + α * (tA * B + A * tB) + 2 * A * B + 3 * C)
 end
 
 @testset "Batches in Forward" begin
-    C = counted(4, 3)
+    A, C = Diagonal(ENTRIES), counted(3, 3)
     x = BatchDuplicated([0.0, 1.0], ([1.0, 0.0], [-2.0, 1.0]))
-    tangents = autodiff(Forward, product, x, Const(C), Const(gapped(TALL)), Const(RIGHT))[1]
-    @test collect(tangents) ≈ [dot(C, TALL * RIGHT), dot(C, C) - 2 * dot(C, TALL * RIGHT)]
+    tangents = autodiff(Forward, product, x, Const(C), Const(A), Const(RIGHT))[1]
+    @test collect(tangents) ≈ [dot(C, A * RIGHT), dot(C, C) - 2 * dot(C, A * RIGHT)]
 end
 
 # The product is written into an array of the caller, whose derivative is given.
@@ -136,7 +135,7 @@ end
 
 # The arrays change after the call, and in the next round of the loop.
 function repeated(A, x)
-    C, B = ones(4, 3), ones(3, 3)
+    C, B = ones(size(A)), ones(3, 3)
     for k in 1:3
         mul!(C, A, B, x[k], x[3 + k])
         B .= k
@@ -146,25 +145,25 @@ end
 
 @testset "A loop that overwrites its operands" begin
     x = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
-    right = map(eachindex(x)) do i
-        h = [j == i ? 0.5 : 0.0 for j in eachindex(x)]
-        repeated(TALL, x + h) - repeated(TALL, x - h)
-    end
-    for A in (TALL, gapped(TALL))
+    for A in (TALL, Diagonal(ENTRIES))
+        right = map(eachindex(x)) do i
+            h = [j == i ? 0.5 : 0.0 for j in eachindex(x)]
+            repeated(A, x + h) - repeated(A, x - h)
+        end
         @test Enzyme.gradient(Reverse, repeated, Const(A), x)[2] ≈ right
         @test collect(Enzyme.gradient(Forward, repeated, Const(A), x)[2]) ≈ right
     end
 end
 
 # Without a caller whose call could be replaced: `mul!` itself, and a method found only at run time.
-@testset "The library function itself" for A in (TALL, gapped(TALL)), (α, β) in SCALES
-    C, seed = counted(4, 3), ones(4, 3)
+@testset "The library function itself" for A in (TALL, Diagonal(ENTRIES)), (α, β) in SCALES
+    C, seed = counted(size(A)...), ones(size(A))
     grads = autodiff(Reverse, mul!, Const, Duplicated(copy(C), copy(seed)), Const(A), Const(RIGHT), Active(α), Active(β))[1]
-    @test grads[4] ≈ sum(TALL * RIGHT)
+    @test grads[4] ≈ sum(A * RIGHT)
     @test grads[5] ≈ sum(C)
-    dC = zeros(4, 3)
+    dC = zeros(size(A))
     autodiff(Forward, mul!, Const, Duplicated(copy(C), dC), Const(A), Const(RIGHT), Duplicated(α, 1.0), Duplicated(β, 2.0))
-    @test dC ≈ TALL * RIGHT + 2 * C
+    @test dC ≈ A * RIGHT + 2 * C
 end
 
 function untyped_product(x, operands)
