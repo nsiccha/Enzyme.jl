@@ -656,6 +656,8 @@ const known_ops = Dict{DataType, Tuple{Symbol, Int, Union{Nothing, Tuple{Symbol,
     typeof(Base.cospi) => (:cospi, 1, nothing),
     typeof(Base.:^) => (:pow, 2, nothing),
     typeof(Base.rem) => (:fmod, 2, nothing),
+    # calls `Base.rem_internal`, which works on the bits of the number
+    typeof(Base.FastMath.rem_fast) => (:fmod, 2, nothing),
     typeof(Base.cos) => (:cos, 1, nothing),
     typeof(Base.tan) => (:tan, 1, nothing),
     typeof(Base.exp) => (:exp, 1, nothing),

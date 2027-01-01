@@ -1,0 +1,2 @@
+summary = "On Julia 1.10, Forward and Reverse differentiate a direct call of a C math function, such as ccall(:log, Float64, (Float64,), x), for which the C library on Linux has several names or none"
+tests = ["test/c_math_functions.jl", "test/remainder_quotient.jl"]

@@ -175,6 +175,22 @@ end
 #   :mismatch — the name resolves to a different pointer, so it is the wrong name for `ptr`
 #   :unknown  — the name could not be resolved
 function resolve_symbol_name(fn::String, file::String, ptr::Ptr{Cvoid})::Symbol
+    hnd, needsclose = open_containing_library(file, ptr)
+    if hnd == C_NULL
+        return :unknown
+    end
+    resolved = Libdl.dlsym(hnd, fn; throw_error = false)
+    if needsclose
+        Libdl.dlclose(hnd)
+    end
+    if resolved === nothing
+        return :unknown
+    end
+    return resolved == ptr ? (:match) : (:mismatch)
+end
+
+# A handle of the library that contains `ptr`, or `C_NULL`, and whether the caller closes it.
+function open_containing_library(file::String, ptr::Ptr{Cvoid})::Tuple{Ptr{Cvoid}, Bool}
     hnd = C_NULL
     needsclose = false
     @static if Sys.iswindows()
@@ -215,17 +231,34 @@ function resolve_symbol_name(fn::String, file::String, ptr::Ptr{Cvoid})::Symbol
             needsclose = true
         end
     end
-    if hnd == C_NULL
-        return :unknown
+    return hnd, needsclose
+end
+
+# C math functions of floating-point arguments that libEnzyme differentiates by their names.
+# The names with the suffix `f` are those for `Float32`.
+const C_MATH_FUNCTIONS = (
+    "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "copysign",
+    "cos", "cosh", "erf", "erfc", "exp", "exp10", "exp2", "expm1", "fabs", "fdim", "floor",
+    "fmax", "fmin", "fmod", "hypot", "j0", "j1", "log", "log10", "log1p", "log2", "nearbyint",
+    "pow", "remainder", "rint", "round", "sin", "sinh", "sqrt", "tan", "tanh", "trunc", "y0", "y1",
+)
+const C_MATH_NAMES = (C_MATH_FUNCTIONS..., map(Base.Fix2(*, "f"), C_MATH_FUNCTIONS)...)
+
+# The name in `C_MATH_NAMES` of the function at `ptr`, or `fn` if it has none. glibc gives one
+# function several names, such as `fmodf`, `fmodf32` and `__fmodf_finite`, of which `fn` can be
+# any, and none at all to the implementation of `sin` that it selects for the processor.
+function c_math_name(fn::String, file::String, ptr::Ptr{Cvoid})::String
+    fn in C_MATH_NAMES && return fn
+    hnd, needsclose = open_containing_library(file, ptr)
+    hnd == C_NULL && return fn
+    for name in C_MATH_NAMES
+        if Libdl.dlsym(hnd, name; throw_error = false) == ptr
+            fn = name
+            break
+        end
     end
-    resolved = Libdl.dlsym(hnd, fn; throw_error = false)
-    if needsclose
-        Libdl.dlclose(hnd)
-    end
-    if resolved === nothing
-        return :unknown
-    end
-    return resolved == ptr ? (:match) : (:mismatch)
+    needsclose && Libdl.dlclose(hnd)
+    return fn
 end
 
 """
@@ -2147,6 +2180,9 @@ function check_ir!(interp, @nospecialize(job::CompilerJob), errors::Vector{IRErr
                         lfn = replaceWith
                     else
                         fn = FFI.memoize!(ptr, fn)
+                        if !haskey(FFI.ptr_map, ptr)
+                            fn = c_math_name(fn, file, ptr)
+                        end
 
                         # Names from `jl_lookup_code_address` are nearest-symbol guesses;
                         # a wrong guess maps two distinct pointers to one name (seen on

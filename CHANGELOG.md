@@ -26,6 +26,21 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   its memory could double with each branch that splits and rejoins, and 28 `if`/`else` branches needed 2 GiB. Enzyme now leaves the search out,
   because every exit of a loop has such a way. The derivative is unchanged. Check for `loop_limit_memory` with
   `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- Forward and Reverse differentiate `@fastmath rem(x, y)`. Reverse had no derivative for it, and Forward could crash Julia 1.10.
+  Its derivatives are those of `rem(x, y)`. Check for `fast_remainder` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Forward and Reverse differentiate a direct call of a C math function that names no library, such as
+  `ccall(:fmod, Float64, (Float64, Float64), x, y)` or `ccall(:log, Float64, (Float64,), x)`. Most such calls stopped with an
+  `EnzymeNoDerivativeError` like "No reverse pass found for `__fmod_finite`" or "`logf64`": Julia 1.10 calls an address, and the
+  C library on Linux has several names, or none, for the function there. Check for `c_math_names` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse differentiates a function that compares an array address with an integer from memory, as in
+  `haskey(ids, UInt(pointer(x)))` on Julia 1.12 and 1.13 or the bounds check `(uintptr_t)p < bounds->begin` in C and C++. It
+  stopped with an `IllegalTypeAnalysisException`. On Julia 1.12 and 1.13, reading the stored value with that key, as in
+  `ids[key]` or `get(ids, key, 0)`, still does. Check for `compared_integer_addresses` with `Enzyme.has_dogfood_repair`. It needs
+  the libEnzyme build that this version declares.
+- If Forward reaches a compiler function for which Enzyme has no derivative, such as LLVM's `fshl` or `canonicalize`, it raises
+  `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
+  Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
@@ -280,8 +295,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   The possible `KeyError` of the lookup caused an `IllegalTypeAnalysisException` at
   `UInt(pointer(x))`, also with the lookup in a function that is not inlined. Check for
   `integer_address_keys` with `Enzyme.has_dogfood_repair`. This repair requires the
-  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails, because it
-  compares the address with a stored key.
+  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the

@@ -1,0 +1,2 @@
+summary = "Forward and Reverse differentiate @fastmath rem(x, y) with the derivatives of rem(x, y)"
+tests = ["test/remainder_quotient.jl"]
