@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
+  share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
+  time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
+  stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
+  `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
