@@ -7546,6 +7546,34 @@ function memtransfer_truetype(world::UInt, @nospecialize(ptr::LLVM.Value), @nosp
     return fullmd_entries_to_md(entries)
 end
 
+# The `enzyme_truetype` metadata for a `memset` of `sz` bytes at `ptr`. Julia passes the references of an argument in a
+# stack slot of their own, which it clears first and which has no Julia type. Say that the `memset` clears pointers.
+# libEnzyme otherwise learns that from the stores into the slot. With `strictAliasing!(false)`, one in a branch says
+# nothing about a `memset` before that branch. An untyped `memset` then stops Reverse if anything between it and the
+# `alloca` may write memory, as the call that `mark_overwritten_reads!` adds for `Const` arrays does for libEnzyme.
+function memset_truetype(
+        world::UInt, @nospecialize(ptr::LLVM.Value), @nospecialize(sz::LLVM.Value), dl::LLVM.DataLayout,
+        enzyme_ctx::EnzymeContext,
+    )
+    types = memtransfer_truetype(world, ptr, sz, enzyme_ctx)
+    types === nothing || return types
+    sz isa LLVM.ConstantInt && covers_only_references(ptr, convert(Int, sz), dl) || return nothing
+    return fullmd_entries_to_md([(API.DT_Pointer, 0)])
+end
+
+# Whether the `nbytes` bytes at `ptr` start at a reference in a stack slot declared to hold nothing but references to
+# Julia objects, and end inside that slot.
+function covers_only_references(@nospecialize(ptr::LLVM.Value), nbytes::Int, dl::LLVM.DataLayout)::Bool
+    slot, offset = get_base_and_offset(ptr)
+    slot isa LLVM.AllocaInst && offset >= 0 && nbytes > 0 || return false
+    ty = slot.allocated_type
+    offset + nbytes <= Int(LLVM.abi_size(dl, ty)) || return false
+    while ty isa LLVM.ArrayType
+        ty = ty.element_type
+    end
+    return is_tracked_pointer(ty) && offset % Int(LLVM.abi_size(dl, ty)) == 0
+end
+
 # The `enzyme_truetype` metadata for `copy`, a `memcpy` or `memmove`: by the type of where that goes, or else of where it
 # is from. The destination is often a fresh stack slot with no Julia type of its own, being filled piecewise from an
 # object that does have one.
@@ -8941,7 +8969,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
                     intr == LLVM.Intrinsic("llvm.memmove") ||
                     intr == LLVM.Intrinsic("llvm.memset")
                 md = if intr == LLVM.Intrinsic("llvm.memset")
-                    memtransfer_truetype(job.world, inst.operands[1], inst.operands[3], enzyme_ctx)
+                    memset_truetype(job.world, inst.operands[1], inst.operands[3], DL, enzyme_ctx)
                 else
                     copy_truetype(job.world, inst, enzyme_ctx)
                 end

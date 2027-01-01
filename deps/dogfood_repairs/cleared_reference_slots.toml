@@ -1,0 +1,2 @@
+summary = "Reverse with strictAliasing!(false) knows that a memset of a stack slot of Julia references clears pointers, as in a broadcast on Julia 1.12"
+tests = ["test/cleared_reference_slots.jl"]
