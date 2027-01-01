@@ -1,0 +1,2 @@
+summary = "Compiling a Reverse derivative of a loop with many branches after one of its exits no longer needs memory that can double with each branch"
+tests = ["test/loop_limit_memory.jl"]
