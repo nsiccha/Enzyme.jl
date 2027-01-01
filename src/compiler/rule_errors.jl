@@ -86,7 +86,8 @@ function error_readers(mod::LLVM.Module)::Set{LLVM.Function}
     return readers
 end
 
-# Whether `read` is in a `catch` of `fn`, and so reads an error that `fn` caught itself.
+# Whether `read` is in a `catch` of `fn`, and so reads an error that `fn` caught itself. `current_exceptions()` also gives
+# those that its callers caught, which does not count here.
 function in_catch(fn::LLVM.Function, read::LLVM.CallInst)::Bool
     found = false
     @dispose tree = LLVM.DomTree(fn) begin
@@ -137,7 +138,7 @@ function returns_error_into(errors::Vector{RuleError}, call::LLVM.CallInst, @nos
 end
 
 # Whether `read` calls a function that reads the error itself, and gives it something that may hold a number with a
-# derivative. `current_exceptions()` only gets the task.
+# derivative. `current_exceptions()` only gets the task. The stack slot for the result counts, too, although it is empty.
 function gives_number(read::LLVM.CallInst)::Bool
     callee = read.called_operand
     isa(callee, LLVM.Function) && !isempty(callee.blocks) || return false
@@ -393,7 +394,8 @@ end
 reads_element(call::LLVM.CallInst)::Bool = public_runtime_name(called_function_name(call)) in ELEMENT_CALLS
 
 # The blocks among `dead`, those of `fn` that never return, in which the code of a custom rule may write something before an
-# error that it catches, and those that lead there.
+# error that it catches, and those that lead there. What it writes into memory that `fn` made does not count
+# (`writes_before_throw`).
 function blocks_before_caught_throws(fn::LLVM.Function, dead::Set{LLVM.BasicBlock})::Set{LLVM.BasicBlock}
     caught = Set{LLVM.BasicBlock}()
     (isempty(dead) || isempty(handler_entries(fn.parent)) || !may_run_in_rule(fn)) && return caught
