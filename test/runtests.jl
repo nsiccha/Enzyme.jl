@@ -13,6 +13,8 @@ testsuite["plain_add_tasks/2"] = :(include($(joinpath(@__DIR__, "plain_add_tasks
 testsuite["tracked_tape_pool/2"] = :(include($(joinpath(@__DIR__, "tracked_tape_pool.jl"))))
 testsuite["packed_cache_size_hints/2"] = :(include($(joinpath(@__DIR__, "packed_cache_size_hints.jl"))))
 testsuite["tape_pool/2"] = :(include($(joinpath(@__DIR__, "tape_pool.jl"))))
+# Also with the bounds checks of the other files (see `test_worker`).
+testsuite["cleared_reference_slots/checked"] = :(include($(joinpath(@__DIR__, "cleared_reference_slots.jl"))))
 # Exclude integration tests, they're handled differently (they each run in their
 # own environment)
 for (k, _) in testsuite

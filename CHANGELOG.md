@@ -73,6 +73,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the arrays of such a broadcast in a stack slot that it clears first, and Enzyme did not know that the slot holds
   references. Enzyme can still print "Cannot deduce type of store" or "of load" with that option off. Check for
   `cleared_reference_slots` with `Enzyme.has_dogfood_repair`.
+- With `Enzyme.API.strictAliasing!(false)` and `--check-bounds=yes`, which `Pkg.test` uses by default, Reverse could stop on
+  Julia 1.12 with an `EnzymeNoTypeError` ("Cannot deduce type of phi"), or crash while it wrote that message. This happened
+  for a sum over an array that a loop took out of a tuple, such as `for out in (a, b)`. Check for `indexed_tuple_reloads`
+  with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
