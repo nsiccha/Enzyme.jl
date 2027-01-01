@@ -205,8 +205,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   The possible `KeyError` of the lookup caused an `IllegalTypeAnalysisException` at
   `UInt(pointer(x))`, also with the lookup in a function that is not inlined. Check for
   `integer_address_keys` with `Enzyme.has_dogfood_repair`. This repair requires the
-  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails, because it
-  compares the address with a stored key.
+  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
