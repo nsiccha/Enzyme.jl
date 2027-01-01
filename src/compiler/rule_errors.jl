@@ -1,0 +1,325 @@
+# Errors that the function of a custom rule catches (repair `rule_caught_errors`).
+#
+# An error can hold an array of the function that threw it, as a `BoundsError` does. What leads to a throw is not
+# differentiated, so the checks of `Const` data skip it. But a `catch` block in the function gets the array back from
+# the error, and can write to it. No derivative is made of the body of a function with a custom rule, so nothing else
+# looks at such a write there (`mark_caught_error_stores!` checks those of the other functions): the rule got the
+# array as `Const`, and the derivative of what was written was lost without an error.
+
+"""
+    RuleError
+
+The error that a `try` in the code of a custom rule catches, if the program reads it: the blocks of the `try`
+(`handler_depths`), or `nothing` if they are not known, the blocks of the function that never return, and the calls
+that read the error.
+"""
+struct RuleError
+    fn::LLVM.Function
+    blocks::Union{Nothing, Dict{LLVM.BasicBlock, Int}}
+    dead::Set{LLVM.BasicBlock}
+    reads::Vector{LLVM.CallInst}
+end
+
+# The errors that `fn` catches and reads, if it is or may run in a function with a custom rule.
+function rule_errors(fn::LLVM.Function)::Vector{RuleError}
+    errors = RuleError[]
+    enters = LLVM.CallInst[]
+    # Most programs have no handler at all.
+    for enter in handler_entries(fn.parent)
+        enter.parent.parent == fn && push!(enters, enter)
+    end
+    (isempty(enters) || !may_run_in_rule(fn)) && return errors
+    reads = error_reads(fn, error_readers(fn.parent))
+    isempty(reads) && return errors
+    dead = guaranteed_unreachable(fn)
+    regions = map(try_region, enters)
+    handlers = LLVM.BasicBlock[]
+    for region in regions
+        region === nothing || push!(handlers, region.handler)
+    end
+    @dispose tree = LLVM.DomTree(fn) begin
+        for region in regions
+            if region === nothing
+                push!(errors, RuleError(fn, nothing, dead, reads))
+                continue
+            end
+            own = LLVM.CallInst[]
+            for read in reads
+                is_read_of(tree, read, region.handler, handlers) && push!(own, read)
+            end
+            isempty(own) || push!(errors, RuleError(fn, handler_depths(region), dead, own))
+        end
+    end
+    return errors
+end
+
+# Whether `read` may read the error that the `catch` block `handler` gets: it is in that block, or in none of `handlers`.
+function is_read_of(
+        tree::LLVM.DomTree, read::LLVM.CallInst, handler::LLVM.BasicBlock, handlers::Vector{LLVM.BasicBlock},
+    )::Bool
+    LLVM.dominates(tree, handler, read.parent) && return true
+    for other in handlers
+        LLVM.dominates(tree, other, read.parent) && return false
+    end
+    return true
+end
+
+# The functions of `mod` that read an error which their caller caught: they have no `try`, and read an error or call such a
+# function.
+function error_readers(mod::LLVM.Module)::Set{LLVM.Function}
+    readers = Set{LLVM.Function}()
+    todo = LLVM.Function[]
+    for name in CAUGHT_EXCEPTION_READS
+        haskey(mod.functions, name) && push!(todo, mod.functions[name])
+    end
+    while !isempty(todo)
+        read = pop!(todo)
+        for u in read.uses
+            call = u.user
+            isa(call, LLVM.CallInst) && call.called_operand == read || continue
+            caller = call.parent.parent
+            (caller in readers || catches_exceptions(caller)) && continue
+            push!(readers, caller)
+            push!(todo, caller)
+        end
+    end
+    return readers
+end
+
+# The calls in `fn` that read a caught error, or that call one of `readers`.
+function error_reads(fn::LLVM.Function, readers::Set{LLVM.Function})::Vector{LLVM.CallInst}
+    reads = LLVM.CallInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        callee = inst.called_operand
+        isa(callee, LLVM.Function) && (callee.name in CAUGHT_EXCEPTION_READS || callee in readers) && push!(reads, inst)
+    end
+    return reads
+end
+
+# Whether `read` calls a function that reads the error itself, and gives it something that may hold a number with a
+# derivative. `current_exceptions()` only gets the task.
+function gives_number(read::LLVM.CallInst)::Bool
+    callee = read.called_operand
+    isa(callee, LLVM.Function) && !isempty(callee.blocks) || return false
+    for arg in read.arguments
+        isa(arg, LLVM.Constant) && continue
+        ty = arg.value_type
+        holds_float(ty) && return true
+        holds_pointer(ty) || continue
+        base, _ = constant_field_pointer(arg)
+        isa(base, LLVM.CallInst) && called_function_name(base) == "julia.get_pgcstack" || return true
+    end
+    return false
+end
+
+# Whether `fn` is a function with a custom rule, or one that such a function may call.
+function may_run_in_rule(fn::LLVM.Function)::Bool
+    seen = Set{LLVM.Function}()
+    todo = LLVM.Function[fn]
+    while !isempty(todo)
+        cur = pop!(todo)
+        cur in seen && continue
+        push!(seen, cur)
+        custom_rule_callee(cur) && return true
+        push_callers!(todo, cur) || return true
+    end
+    return false
+end
+
+function is_in_try(error::RuleError, inst::LLVM.Instruction)::Bool
+    inst.parent.parent == error.fn || return false
+    return error.blocks === nothing || is_inside(error.blocks, inst)
+end
+
+# Whether `error` may lead to what `ptr` points to: something in the `try` gets the pointer, or memory with it, and
+# may throw.
+function may_lead_to(error::RuleError, @nospecialize(ptr::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}())::Bool
+    ptr in seen && return false
+    push!(seen, ptr)
+    for u in ptr.uses
+        user = u.user
+        if isa(user, LLVM.StoreInst)
+            user.operands[1] == ptr || continue
+            in_thrown_memory(error, user.operands[2], seen) && return true
+        elseif isa(user, LLVM.CallInst) && pointer_into(user) === nothing
+            if is_block_copy(user)
+                user.arguments[2] == ptr && in_thrown_memory(error, user.arguments[1], seen) && return true
+            elseif (user.parent in error.dead || may_throw(user)) && is_in_try(error, user)
+                return true
+            else
+                # What it returns, or puts into memory that it gets, may hold the pointer, as an error does that the
+                # function makes before the `try`.
+                holds_pointer(user.value_type) && may_lead_to(error, user, seen) && return true
+                for arg in user.arguments
+                    (arg != ptr && isa(arg.value_type, LLVM.PointerType)) || continue
+                    holder, _ = constant_field_pointer(arg)
+                    is_stack_slot(holder) && may_lead_to(error, holder, seen) && return true
+                end
+            end
+        elseif holds_pointer(user.value_type)
+            may_lead_to(error, user, seen) && return true
+        end
+    end
+    return false
+end
+
+# The same for a pointer that is stored at `address`.
+function in_thrown_memory(error::RuleError, @nospecialize(address::LLVM.Value), seen::Set{LLVM.Value})::Bool
+    holder, _ = constant_field_pointer(address)
+    # Anything may get other memory.
+    (is_stack_slot(holder) || is_fresh_object(holder)) || return true
+    return may_lead_to(error, holder, seen)
+end
+
+# Functions of the runtime that return a part of an object, where the compiler does not know its type, and the one for
+# a call of unknown code, such as `getproperty`.
+const PART_READERS = (
+    "jl_f_getfield", "jl_f__svec_ref", "jl_f_arrayref", "jl_f_memoryrefget", "jl_get_nth_field", "jl_get_nth_field_checked",
+    "jl_apply_generic", ELEMENT_CALLS...,
+)
+
+# Whether `call` may return a part of an object that it gets, as `err.a` does for a caught `err` of unknown type.
+function reads_part(call::LLVM.CallInst)::Bool
+    holds_pointer(call.value_type) || return false
+    name = runtime_callee_name(call)
+    return (isempty(name) ? public_runtime_name(called_function_name(call)) : name) in PART_READERS
+end
+
+# Whether `val` may be one of `errors`, or a part of one. The function may have loaded it from any stack slot.
+function is_part_of_error(
+        errors::Vector{RuleError}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    base, _ = constant_field_pointer(val)
+    base in seen && return false
+    push!(seen, base)
+    is_stack_slot(base) && return true
+    if isa(base, LLVM.LoadInst) || isa(base, LLVM.ExtractValueInst) || isa(base, LLVM.GetElementPtrInst)
+        return is_part_of_error(errors, base.operands[1], seen)
+    elseif isa(base, LLVM.PHIInst) || isa(base, LLVM.SelectInst)
+        for part in merged_values(base)
+            is_part_of_error(errors, part, seen) && return true
+        end
+    elseif isa(base, LLVM.CallInst)
+        for error in errors
+            base in error.reads && return true
+        end
+        for arg in base.arguments
+            isa(arg.value_type, LLVM.PointerType) && !isa(arg, LLVM.Constant) && is_part_of_error(errors, arg, seen) && return true
+        end
+    end
+    return false
+end
+
+# Whether `call`, which gets `val`, reads a part of an error that way, or a field of an object in the code of a custom
+# rule. Another function may have caught the error that it is.
+reads_part_in_rule(errors::Vector{RuleError}, call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool =
+    !isempty(errors) && is_part_of_error(errors, val) || reads_caught_field(call, val) && may_run_in_rule(call.parent.parent)
+
+# Functions that only write a text about their arguments.
+const MESSAGE_FUNCTIONS = (
+    Base.CoreLogging.logging_error, Base.CoreLogging.handle_message,
+    (isdefined(Base.CoreLogging, :handle_message_nothrow) ? (Base.CoreLogging.handle_message_nothrow,) : ())...,
+    Base.showerror, Base.show, Base.print, Base.println, Base.string, Base.sprint, Base.repr, Base.summary,
+)
+
+function is_message_function(@nospecialize(f))::Bool
+    for message in MESSAGE_FUNCTIONS
+        f === message && return true
+    end
+    return false
+end
+
+# Whether `call` calls Julia code that has no derivative or only writes a text, as a logging macro does.
+function writes_message(call::LLVM.CallInst)::Bool
+    operands = dynamic_call_operands(call)
+    operands === nothing && return calls_message_method(call)
+    is_inactive_call(call) && return true
+    i, splat = operands
+    splat && return false
+    args = call.arguments
+    while i <= length(args)
+        known, f = absint(args[i], enzyme_context())
+        known || return false
+        f = unbind(f)
+        is_message_function(f) && return true
+        if f === Core.kwcall
+            # The function comes after its keyword arguments.
+            i += 2
+        elseif f === Base.invokelatest
+            i += 1
+        else
+            return false
+        end
+    end
+    return false
+end
+
+# The same for a call of a compiled method.
+function calls_message_method(call::LLVM.CallInst)::Bool
+    callee = called_function_name(call) in BUILTIN_CALLS ? call.arguments[1] : call.called_operand
+    isa(callee, LLVM.Function) || return false
+    mi, _ = enzyme_custom_extract_mi(callee, false)
+    isa(mi, Core.MethodInstance) || return false
+    is_inactive_call(call) && return true
+    types = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
+    F = types[1]
+    F === typeof(Core.kwcall) && length(types) >= 3 && (F = types[3])
+    return isa(F, DataType) && isdefined(F, :instance) && is_message_function(F.instance)
+end
+
+"""
+    only_reported(val, holds, dead, seen)::Bool
+
+Whether a `catch` only looks at `val`, which it got from the error, or hands it to functions that write a text about it,
+as `@warn "failed" err` does. With `holds`, `val` is memory that the function made to hold such a value, such as the
+tuple in `exception = (err, catch_backtrace())`. The blocks in `dead` never return.
+"""
+function only_reported(@nospecialize(val::LLVM.Value), holds::Bool, dead::Set{LLVM.BasicBlock}, seen::Set{LLVM.Value})::Bool
+    val in seen && return true
+    push!(seen, val)
+    for u in val.uses
+        user = u.user
+        isa(user, LLVM.Instruction) || return false
+        user.parent in dead && continue
+        if isa(user, LLVM.StoreInst)
+            if user.operands[1] != val
+                holds || return false
+                continue
+            end
+            holder, _ = constant_field_pointer(user.operands[2])
+            (is_stack_slot(holder) || is_fresh_object(holder)) && only_reported(holder, true, dead, seen) || return false
+        elseif isa(user, LLVM.LoadInst)
+            !holds_pointer(user.value_type) || only_reported(user, false, dead, seen) || return false
+        elseif isa(user, LLVM.CallInst)
+            reported_to(user, val, holds, dead, seen) || return false
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.AddrSpaceCastInst) || isa(user, LLVM.GetElementPtrInst) ||
+                isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) || isa(user, LLVM.FreezeInst) ||
+                isa(user, LLVM.ExtractValueInst) || isa(user, LLVM.InsertValueInst)
+            !holds_pointer(user.value_type) || only_reported(user, holds, dead, seen) || return false
+        elseif !isa(user, LLVM.ICmpInst)
+            return false
+        end
+    end
+    return true
+end
+
+function reported_to(call::LLVM.CallInst, @nospecialize(val::LLVM.Value), holds::Bool, dead::Set{LLVM.BasicBlock}, seen::Set{LLVM.Value})::Bool
+    name = called_function_name(call)
+    # `LOST_UPDATE_CHECK` asks about the shadow of the object only.
+    (is_storage_neutral_call(name) || name == LOST_UPDATE_CHECK || writes_message(call)) && return true
+    if is_block_copy(call)
+        call.arguments[2] == val || return holds
+        holder, _ = constant_field_pointer(call.arguments[1])
+        return (is_stack_slot(holder) || is_fresh_object(holder)) && only_reported(holder, true, dead, seen)
+    end
+    # `jl_new_structv` puts the arguments into a new object, such as the keyword arguments of a log message.
+    if name in DATA_ADDRESS_CALLS || name == "julia.pointer_from_objref" || is_nonwriting_runtime_call(call) ||
+            reads_element(call) || runtime_callee_name(call) == "jl_new_structv"
+        return !holds_pointer(call.value_type) || only_reported(call, false, dead, seen)
+    end
+    return false
+end
+
+# Whether `call` is a call of the runtime that returns an element of an array.
+reads_element(call::LLVM.CallInst)::Bool = public_runtime_name(called_function_name(call)) in ELEMENT_CALLS
