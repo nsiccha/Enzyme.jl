@@ -1997,6 +1997,7 @@ end
 
 include("scale_slopes.jl")
 include("zero_factors.jl")
+include("symmetric_outputs.jl")
 
 # A boxed element of an array whose element type is abstract can be an immutable
 # record with active fields, such as a `(Float64, Vector{Float64})` in a
@@ -2769,6 +2770,9 @@ function enzyme_abstract_call_known(
         end
         if replacement === nothing
             replacement = zero_factor_rewrite(interp, f, arginfo, sv)
+        end
+        if replacement === nothing
+            replacement = symmetric_output_rewrite(interp, f, argtypes, sv)
         end
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)

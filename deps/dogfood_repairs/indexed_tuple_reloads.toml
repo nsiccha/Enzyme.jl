@@ -1,0 +1,2 @@
+summary = "Reverse with strictAliasing!(false) knows the type of an array read from a tuple of arrays at a run-time index with a bounds check, as in `for out in (a, b)` on Julia 1.12 with --check-bounds=yes"
+tests = ["test/slot_reload_layouts.jl", "test/cleared_reference_slots.jl"]

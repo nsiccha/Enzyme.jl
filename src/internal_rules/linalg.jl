@@ -1649,6 +1649,57 @@ function EnzymeRules.reverse(
     return (nothing, _scale_slope(config, C, s, direction.val), nothing)
 end
 
+# Whether `mul!(C, A', A, α, β)` may compute one triangle of `C` and copy it over the other, which needs the
+# old `C` to be symmetric (src/compiler/symmetric_outputs.jl). Enzyme calls these only for a `C` with a
+# derivative, whose entries each need their own.
+import .Compiler.Interpreter: copy_upper_triangle!, had_symmetry, is_constant_hermitian, is_constant_symmetric
+
+EnzymeRules.inactive(::typeof(had_symmetry), args...) = nothing
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{<:Union{typeof(is_constant_symmetric), typeof(is_constant_hermitian)}},
+        ::Type{<:Const}, C::Annotation,
+    )
+    return EnzymeRules.needs_primal(config) ? false : nothing
+end
+
+function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{<:Union{typeof(is_constant_symmetric), typeof(is_constant_hermitian)}},
+        ::Type{<:Const}, C::Annotation,
+    )
+    return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? false : nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{<:Union{typeof(is_constant_symmetric), typeof(is_constant_hermitian)}},
+        ::Type{<:Const}, ::Nothing, C::Annotation,
+    )
+    return (nothing,)
+end
+
+# This changes the rounding of `C`, and its shadow stays as it is.
+Compiler.rule_primal_writes(::Type{<:Tuple{typeof(copy_upper_triangle!), Array, Bool}}) = (2,)
+
+function EnzymeRules.forward(
+        ::EnzymeRules.FwdConfig, func::Const{typeof(copy_upper_triangle!)}, ::Type{<:Const}, C::Annotation, hermitian::Const,
+    )
+    func.val(C.val, hermitian.val)
+    return nothing
+end
+
+function EnzymeRules.augmented_primal(
+        ::EnzymeRules.RevConfig, func::Const{typeof(copy_upper_triangle!)}, ::Type{<:Const}, C::Annotation, hermitian::Const,
+    )
+    func.val(C.val, hermitian.val)
+    return EnzymeRules.AugmentedReturn(nothing, nothing, nothing)
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(copy_upper_triangle!)}, ::Type{<:Const}, ::Nothing, C::Annotation, ::Const,
+    )
+    return (nothing, nothing)
+end
+
 function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         func::Const{typeof(det)},
