@@ -133,36 +133,53 @@ const ZERO_SKIPPING_METHODS = zero_skipping_methods()
 # (`wrap(B, tB)`). Their own code does not know the flag, so the type is a union, the loop is called
 # dynamically and a constant `B` arrives there as active. The caller does know the flag, so they are
 # inlined into it, unless BLAS takes the product or a rule stands for the function.
-function product_wrappers()::Vector{DataType}
+function product_wrappers(names::Tuple{Vararg{Symbol}})::Vector{DataType}
     found = DataType[]
     (:Balpha,) in last.(ZERO_SKIPPING_METHODS) || return found
-    for name in (
-            :generic_matmatmul!, :generic_matmatmul_wrapper!, :_syrk_herk_gemm_wrapper!, :gemm_wrapper!,
-            :_symm_hemm_generic!,
-        )
+    for name in names
         isdefined(LinearAlgebra, name) && push!(found, typeof(getglobal(LinearAlgebra, name)))
     end
     return found
 end
 
-const PRODUCT_WRAPPERS = product_wrappers()
+const PRODUCT_WRAPPERS = product_wrappers(
+    (
+        :generic_matmatmul!, :generic_matmatmul_wrapper!, :_syrk_herk_gemm_wrapper!, :gemm_wrapper!,
+        :_symm_hemm_generic!,
+    )
+)
+# Those for a matrix times its own transpose or adjoint. Julia tests `A === B` when the product runs, so
+# the code for any two matrices of one type calls them as well.
+const SELF_PRODUCT_WRAPPERS = product_wrappers((:syrk_wrapper!, :herk_wrapper!))
 
-# The arguments are `(C, tA, tB, A, B, α, β)`, with `MulAddMul(α, β)` for both scalars on Julia 1.11. On
-# Julia 1.12 and later, a flag can follow that says which function of BLAS fits.
+# The arguments are `(C, tA, tB, A, B, α, β)`, and `(C, tA, A, α, β)` for a matrix times its own transpose,
+# with `MulAddMul(α, β)` for both scalars on Julia 1.11. On Julia 1.12 and later, a flag can follow that
+# says which function of BLAS fits.
 function is_product_wrapper(@nospecialize(TT))::Bool
     TT isa DataType || return false
     types = TT.parameters
-    length(types) >= 7 && types[1] in PRODUCT_WRAPPERS || return false
-    Base.isvarargtype(types[end]) && return false
-    return !reaches_blas(types)
+    isempty(types) && return false
+    if types[1] in PRODUCT_WRAPPERS
+        factors = 5:6
+    elseif types[1] in SELF_PRODUCT_WRAPPERS
+        factors = 4:4
+    else
+        return false
+    end
+    length(types) > last(factors) && !Base.isvarargtype(types[end]) || return false
+    return !reaches_blas(types, factors)
 end
 
-function reaches_blas(types::Core.SimpleVector)::Bool
-    C, A, B = types[2], types[5], types[6]
-    C <: DenseArray && A <: DenseArray && B <: DenseArray || return false
+# `factors` says which of the arguments are the matrices that are multiplied.
+function reaches_blas(types::Core.SimpleVector, factors::UnitRange{Int})::Bool
+    C = types[2]
+    C <: DenseArray || return false
     T = eltype(C)
-    isconcretetype(T) && T <: LinearAlgebra.BlasFloat && T === eltype(A) === eltype(B) || return false
-    for i in 7:length(types)
+    isconcretetype(T) && T <: LinearAlgebra.BlasFloat || return false
+    for i in factors
+        types[i] <: DenseArray && eltype(types[i]) === T || return false
+    end
+    for i in (last(factors) + 1):length(types)
         S = types[i]
         if S <: LinearAlgebra.MulAddMul
             S isa DataType && S.parameters[3] <: Union{Bool, T} && S.parameters[4] <: Union{Bool, T} || return false
