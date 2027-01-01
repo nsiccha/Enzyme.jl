@@ -53,6 +53,19 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
   stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through an
+  error that it caught, such as the array in a `BoundsError`. The rule gets that array as `Duplicated` if it came in a mutable
+  object, and in some cases if it came in a tuple. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a
+  function that writes into the array directly. A rule still gets `Const` if its function only checks bounds, or only reads,
+  prints or logs the error that it caught. If the function hands the error to other code that Enzyme cannot see through, the
+  rule may get `Duplicated` although nothing is written. A write behind a call that Julia only resolves at run time can still
+  be lost without an error, with or without a `catch`. Check for `rule_caught_errors` with `Enzyme.has_dogfood_repair`.
+- Reverse raises `EnzymeRuntimeActivityError` where a function stores a number in `Const` data that it computed before a `try`
+  and uses after it, or in its `catch`, and then reads the data. Julia keeps such a number in a stack slot as an integer, and
+  its derivative was lost without an error. Julia 1.12 does so with complex numbers and tuples, too. A constant that is stored
+  in this way is also refused if Julia kept it in one tuple with a differentiated number. On Julia 1.10, Enzyme now also
+  raises this error if the function begins with a `try`. It crashed Julia or never returned there. Check for
+  `const_storage_after_try` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The

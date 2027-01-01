@@ -245,6 +245,8 @@ mutable struct ConstantFields
     copy_parts::Dict{LLVM.Value, LLVM.Value}
     # A reshape returned on every path of an internal helper, and all its callers.
     reshape_results::Dict{LLVM.CallInst, Vector{LLVM.CallInst}}
+    # The errors that a function in the code of a custom rule catches and reads (`rule_errors`).
+    rule_errors::Dict{LLVM.Function, Vector{RuleError}}
     enzyme_ctx::Union{EnzymeContext, Nothing}
 end
 
@@ -262,7 +264,8 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Dict{LLVM.CallInst, Union{Nothing, Type}}(), Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
         Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
         Dict{LLVM.Function, Dict{MixedParameter, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
-        Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), Dict{LLVM.CallInst, Vector{LLVM.CallInst}}(), enzyme_ctx,
+        Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), Dict{LLVM.CallInst, Vector{LLVM.CallInst}}(),
+        Dict{LLVM.Function, Vector{RuleError}}(), enzyme_ctx,
     )
 end
 
@@ -987,7 +990,8 @@ end
 # Where the function `f` leaves a pointer it reads from the data its parameter `i` leads to:
 # in its `:result`, as `reshape` does on Julia 1.11 and later when it builds a second array
 # with the same elements, in a global or memory another parameter points to (`:elsewhere`), or
-# `:nowhere`. The attributes of the parameter do not say so (`custom_rule_only_reads`).
+# `:nowhere`. The attributes of the parameter do not say so (`custom_rule_only_reads`). An error
+# that `f` catches counts as `:elsewhere`, unless what `f` gets from it is only read.
 # A function without a body, and a pointer stored in memory `f` reads from elsewhere, are not
 # followed.
 function hands_on_data(cf::ConstantFields, f::LLVM.Function, i::Int, seen::Set{Tuple{LLVM.Function, Int}})::Symbol
@@ -1005,6 +1009,7 @@ function hands_on_data(cf::ConstantFields, f::LLVM.Function, i::Int, seen::Set{T
         val in found && continue
         push!(found, val)
         val in returned && return :result
+        caught_errors_only_read(cf, f, val, Set{LLVM.Value}()) || return :elsewhere
         for u in val.uses
             user = u.user
             (isa(user, LLVM.Instruction) && user.parent.parent == f) || continue
@@ -1046,6 +1051,23 @@ function hands_on_data(cf::ConstantFields, f::LLVM.Function, i::Int, seen::Set{T
         end
     end
     return :nowhere
+end
+
+# Whether everything that the function `f`, part of the code of a custom rule, reads from the
+# errors that it catches is only read, if such an error may lead to what `val` points to.
+function caught_errors_only_read(cf::ConstantFields, f::LLVM.Function, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
+    errors = get(cf.rule_errors, f, nothing)
+    if errors === nothing
+        errors = cf.rule_errors[f] = rule_errors(f)
+    end
+    for error in errors
+        may_lead_to(error, val) || continue
+        for read in error.reads
+            gives_number(read) && return false
+            only_reported(read, false, error.dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, read, visited, true) || return false
+        end
+    end
+    return true
 end
 
 # Whether the function `f`, which a custom rule stands for, only reads the data its
@@ -2411,9 +2433,16 @@ end
 # there that changes nothing is safe too (`rule_dispatch_only_reads`), and so is a store into a
 # field that holds other data as well, if what is loaded from it is only read
 # (`rule_store_only_read`).
+#
+# A block that never returns can put `val` into an error. With `reads_only`, what a function in
+# the code of a custom rule gets back from such an error counts too (`caught_errors_only_read`).
 function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool = false)::Bool
     val in visited && return true
     push!(visited, val)
+    if reads_only && (isa(val, LLVM.Instruction) || isa(val, LLVM.Argument))
+        f = isa(val, LLVM.Argument) ? LLVM.Function(LLVM.API.LLVMGetParamParent(val)) : val.parent.parent
+        caught_errors_only_read(cf, f, val, visited) || return false
+    end
     for u in val.uses
         user = u.user
         isa(user, LLVM.Instruction) || return false
