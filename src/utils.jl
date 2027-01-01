@@ -651,9 +651,11 @@ function methodinstance_generator(world::UInt, source, self, @nospecialize(mode:
     code = Any[Core.Compiler.ReturnNode(mi)]
 
     ci = create_fresh_codeinfo(prevmethodinstance, source, world, slotnames, code)
+    edges = Any[mi]
+    Compiler.Interpreter.add_scale_slope_edge!(edges, mi, ft, tt, world, min_world, max_world)
     ci.min_world = min_world[]
     ci.max_world = max_world[]
-    ci.edges = Any[mi]
+    ci.edges = edges
 
     # TODO: Missing edge handling
     return ci

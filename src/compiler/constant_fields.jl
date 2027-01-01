@@ -211,6 +211,12 @@ mutable struct ConstantFields
     escaped_fields::Set{ConstantField}
     # class => whether the field is still assumed constant or unobserved.
     constant::Dict{ConstantField, Bool}
+    # class => its loads, for each field whose accesses are all known: it was assumed constant
+    # at first, and no custom rule reads it by reference (`rule_store_only_read`).
+    field_loads::Dict{ConstantField, Vector{LLVM.LoadInst}}
+    # What each dynamic call returns whose method changes nothing, and `nothing` for any other
+    # (`effect_free_dispatch`).
+    dispatched::Dict{LLVM.CallInst, Union{Nothing, Type}}
     # `base => [(call, argument position, offset, length), …]`: a custom-rule call
     # reads `length` bytes `offset` bytes into `base` through that by-reference
     # argument (`custom_rule_reference_reads!`).
@@ -251,8 +257,8 @@ function ConstantFields(primalf::LLVM.Function, const_args::Set{LLVM.Value}, enz
         Dict{LLVM.Value, Vector{Tuple{Int, Int}}}(), reachable_functions(primalf),
         Dict{LLVM.Function, Set{LLVM.BasicBlock}}(), Dict{LLVM.Function, Bool}(),
         Dict{LLVM.Value, Vector{ConstantField}}(), Dict{ConstantField, ConstantField}(),
-        Set{ConstantField}(), Dict{ConstantField, Bool}(),
-        Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
+        Set{ConstantField}(), Dict{ConstantField, Bool}(), Dict{ConstantField, Vector{LLVM.LoadInst}}(),
+        Dict{LLVM.CallInst, Union{Nothing, Type}}(), Dict{LLVM.Value, Vector{Tuple{LLVM.CallInst, Int, Int, Int}}}(),
         Set{ConstantField}(), Dict{Tuple{LLVM.Function, Int}, Symbol}(), repeated,
         Dict{LLVM.Function, Dict{MixedParameter, Set{LLVM.CallInst}}}(), Dict{LLVM.Value, ArrayCopy}(),
         Set{LLVM.Value}(), Dict{LLVM.Value, LLVM.Value}(), Dict{LLVM.CallInst, Vector{LLVM.CallInst}}(), enzyme_ctx,
@@ -976,6 +982,124 @@ end
 function custom_rule_only_reads(cf::ConstantFields, f::LLVM.Function, i::Int, visited::Set{LLVM.Value})::Bool
     isempty(f.blocks) && return false
     return constant_field_uses_safe(cf, f.parameters[i], visited, true)
+end
+
+# Whether `f` only runs as part of a function with a custom rule. No derivative is made of
+# its code then: the rule stands for all of it.
+function runs_only_in_rules(cf::ConstantFields, f::LLVM.Function, seen::Set{LLVM.Function} = Set{LLVM.Function}())::Bool
+    (custom_rule_callee(f) || f in seen) && return true
+    constant_field_callee(cf, f) || return false
+    push!(seen, f)
+    for u in f.uses
+        call = u.user::LLVM.CallInst
+        in_unreachable(cf, call) && continue
+        runs_only_in_rules(cf, call.parent.parent, seen) || return false
+    end
+    return true
+end
+
+# The type of the object `val`, an operand of a dynamic call, if it is known: that of an object
+# the code names, what a dynamic call returns (`effect_free_dispatch`), or that of an argument.
+function dispatched_type(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Union{Nothing, Type}
+    known, object = absint(val, cf.enzyme_ctx)
+    known && return Core.Typeof(unbind(object))
+    T = is_dispatch(val) ? effect_free_dispatch(cf, val) : abs_typeof(val, cf.enzyme_ctx)[2]
+    return T !== nothing && isconcretetype(T) ? T : nothing
+end
+
+# The method that `call`, a dynamic call, reaches, and the signature it is found with, if the
+# types of all that the call gets are known.
+function dispatched_method(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothing, Tuple{Core.MethodInstance, Type}}
+    # `invokelatest` can reach a method that is newer than this code.
+    runtime_callee_name(call) == "jl_apply_generic" || return nothing
+    args = call.arguments
+    known, F = absint(args[2], cf.enzyme_ctx)
+    known || return nothing
+    F = unbind(F)
+    # Julia finds the code of these without a method.
+    (isa(F, Core.Builtin) || isa(F, Core.OpaqueClosure)) && return nothing
+    types = Any[Core.Typeof(F)]
+    for i in 3:length(args)
+        T = dispatched_type(cf, args[i])
+        T === nothing && return nothing
+        push!(types, T)
+    end
+    signature = Tuple{types...}
+    # A type that is only known at run time can reach a method for that type, not the one for any.
+    Base.isdispatchtuple(signature) || return nothing
+    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
+    match = lookup_world(signature, cf.enzyme_ctx.world, nothing, lo, hi)
+    # There may be another one by now.
+    (isa(match, Core.MethodMatch) && hi[] == typemax(UInt)) || return nothing
+    mi = ccall(
+        :jl_specializations_get_linfo, Ref{Core.MethodInstance},
+        (Any, Any, Any), match.method, match.spec_types, match.sparams
+    )
+    return mi, signature
+end
+
+# Whether a `T` is, or has in its fields, an address that Julia code can write through, such as
+# those that `pointer` and `Base.dataids` return.
+function holds_address(@nospecialize(T::Type))::Bool
+    (T === UInt || T <: Ptr) && return true
+    return isbitstype(T) && any(holds_address, fieldtypes(T))
+end
+
+# What the dynamic call `call` returns, if Julia inferred that the method it reaches changes
+# nothing that existed before the call, and `nothing` otherwise. Such a method neither writes to
+# what it gets nor keeps it, whatever else it gets or reads. It can still give it to the code
+# around the call: in what it returns, which the caller follows, but not as an address, or in an
+# error, such as a `BoundsError`, that this code catches. The derivative is compiled again once
+# the call can reach another method, or once that method can change something.
+function effect_free_dispatch(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothing, Type}
+    cf.enzyme_ctx === nothing && return nothing
+    haskey(cf.dispatched, call) && return cf.dispatched[call]
+    cf.dispatched[call] = nothing
+    found = dispatched_method(cf, call)
+    found === nothing && return nothing
+    mi, signature = found
+    world = cf.enzyme_ctx.world
+    ci = inferred_code_instance(mi, world)
+    if ci === nothing
+        # Julia 1.12 would store an entry without effects for a method of a module that turned
+        # inference off, and then take the method for one that changes nothing.
+        ccall(:jl_get_module_infer, Cint, (Any,), (mi.def::Method).module) == 0 && return nothing
+        Core.Compiler.return_type(signature, world)
+        ci = inferred_code_instance(mi, world)
+    end
+    (ci !== nothing && code_instance_max_world(ci) == typemax(UInt) && !holds_address(ci.rettype)) || return nothing
+    effects = Core.Compiler.decode_effects(ci.ipo_purity_bits)
+    Core.Compiler.is_effect_free(effects) || return nothing
+    f = call.parent.parent
+    Core.Compiler.is_nothrow(effects) || !exception_may_be_caught(f, f.parent) || return nothing
+    edges = cf.enzyme_ctx.edges
+    add_method_set_edge!(edges, signature, world, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)))
+    add_edge!(edges, mi)
+    @static if VERSION >= v"1.12-"
+        push!(edges, ci)
+    end
+    return cf.dispatched[call] = ci.rettype
+end
+
+# Whether `call`, a dynamic call in the function of a custom rule, leaves the constant data that
+# it gets as it is (`effect_free_dispatch`). It can return the data, or an object that leads to
+# it, so its result may only be read, too.
+function rule_dispatch_only_reads(cf::ConstantFields, call::LLVM.CallInst, visited::Set{LLVM.Value})::Bool
+    (is_dispatch(call) && runs_only_in_rules(cf, call.parent.parent)) || return false
+    return effect_free_dispatch(cf, call) !== nothing && constant_field_uses_safe(cf, call, visited, true)
+end
+
+# Whether `st` stores the constant data `st.operands[1]` in the field `key` of a slot, from
+# where it is only read, in the function of a custom rule. A broadcast passes its arrays to its
+# loop in such a slot. As no derivative is made of that code, the slot can hold active data at
+# other calls of the rule, or in other fields.
+function rule_store_only_read(cf::ConstantFields, st::LLVM.StoreInst, key::ConstantField, visited::Set{LLVM.Value})::Bool
+    loads = get(cf.field_loads, key, nothing)
+    (loads !== nothing && runs_only_in_rules(cf, st.parent.parent)) || return false
+    for ld in loads
+        in_unreachable(cf, ld) || constant_field_uses_safe(cf, ld, visited, true) || return false
+    end
+    return true
 end
 
 # Whether `holds(cf, source, seen)` for everything the argument, phi or select `val` can be:
@@ -2207,6 +2331,11 @@ end
 #
 # The same holds for a copy of the array (`copies_constant_array`) and for a merge with one that
 # holds only constant data (`merges_constant_copy`), as Base's `unalias` makes them.
+#
+# No derivative is made of the function of a custom rule. With `reads_only`, a dynamic call
+# there that changes nothing is safe too (`rule_dispatch_only_reads`), and so is a store into a
+# field that holds other data as well, if what is loaded from it is only read
+# (`rule_store_only_read`).
 function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value}, reads_only::Bool = false)::Bool
     val in visited && return true
     push!(visited, val)
@@ -2232,7 +2361,11 @@ function constant_field_uses_safe(cf::ConstantFields, @nospecialize(val::LLVM.Va
                 key = constant_field_key(cf, base, offset)
                 known = key !== nothing && get(cf.constant, key, false)
                 known && reads_only && push!(cf.guarded, key)
-                known && (reads_only || !(key in cf.guarded))
+                if known
+                    reads_only || !(key in cf.guarded)
+                else
+                    reads_only && key !== nothing && rule_store_only_read(cf, user, key, visited)
+                end
             end
         elseif isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst)
             kind = constant_field_merge(cf, user)
@@ -2438,10 +2571,13 @@ function constant_field_call_safe(cf::ConstantFields, call::LLVM.CallInst, @nosp
     # the active ones beside them.
     nm == "llvm.julia.gc_preserve_begin" && return true
     nm in OBJECT_ID_FUNCTIONS && return true
+    # Only reads the type of an object, as a type assertion on what a call returned does.
+    nm == "julia.typeof" && return true
     inactive_call_arguments(call, val, reads_only) && return true
     blas_read_arguments(call, val) &&
         return reads_only || something(enzyme_math_name(callee), nm) == nm
     custom_rule_pointer_arguments(cf, call, val, visited, reads_only) && return true
+    reads_only && rule_dispatch_only_reads(cf, call, visited) && return true
     constant_field_callee(cf, callee) || return false
     params = callee.parameters
     for (i, arg) in enumerate(call.arguments)
@@ -3732,7 +3868,27 @@ function record_constant_fields!(mod::LLVM.Module, cf::ConstantFields, enzyme_ct
             end
         end
     end
+    record_field_loads!(cf, accesses, rules)
     return accesses, rules
+end
+
+# Record in `cf.field_loads` the loads of each field assumed constant so far, all of whose
+# accesses are known, except where a custom rule reads the field by reference: the rule could
+# write through the pointer it finds there.
+function record_field_loads!(cf::ConstantFields, accesses::FieldAccesses, rules::RuleRegions)::Nothing
+    for (class, constant) in cf.constant
+        constant && (cf.field_loads[class] = LLVM.LoadInst[])
+    end
+    for regions in values(rules), (root, lo, hi) in regions
+        for (_, off) in get(accesses, root, Tuple{LLVM.Instruction, Int}[])
+            off < hi && lo < off + sizeof(Int) && delete!(cf.field_loads, constant_field_find(cf, (root, off)))
+        end
+    end
+    for (base, loads) in cf.loads, (ld, off) in loads
+        found = get(cf.field_loads, constant_field_key(cf, base, off), nothing)
+        found === nothing || push!(found, ld)
+    end
+    return nothing
 end
 
 # Tell constant data from active data by where it comes from, whatever is done with it: of the
