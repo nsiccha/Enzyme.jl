@@ -7,6 +7,14 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse can now differentiate the input of a vectorized loop that reads it only with masked loads and carries its address as an
+  integer. It stopped with `EnzymeNoTypeError` ("Cannot deduce type of phi"), because a masked load does not tell Enzyme that
+  its address is a pointer. LoopVectorization makes such a loop for the last rows of a matrix. So
+  `Octavian.matmul_serial!` with a differentiated matrix stopped for some sizes: with AVX-512 and `Float64`, where the number
+  of rows is 1 to 8 above a multiple of 64. Enzyme now finds the type from the pointer that the address starts at. A function
+  that combines the bits of two addresses with `|`, `&` or `xor`, as to test the alignment of both, no longer stops with
+  "Illegal binopIn(down)". This needs the new libEnzyme build. Check for `carried_masked_addresses` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
