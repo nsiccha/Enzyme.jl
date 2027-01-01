@@ -28,6 +28,13 @@ end
 @noinline rrw_broadcast(x, a) = (y = rrw_hide(x); y .= a; a)
 @noinline rrw_any!(@nospecialize(y), a) = (fill!(y::Vector{Float64}, a); nothing)
 @noinline rrw_unspecialized(x, a) = (rrw_any!(rrw_hide(x), a); a)
+# Julia compiles this once for all types of `x`. Only its callers, here the program itself, say what it gets.
+rrw_put!(y::Vector{Float64}, a) = (fill!(y, a); nothing)
+rrw_put!(y::Vector{Int}, a) = nothing
+rrw_put!(y::Base.RefValue, a) = nothing
+rrw_put!(y::String, a) = nothing
+rrw_put!(y::Symbol, a) = nothing
+@noinline rrw_open(@nospecialize(x), a) = (rrw_put!(x, a); a)
 rrw_chosen!(y, a) = nothing
 rrw_chosen!(y::AbstractVector, a) = (fill!(y, a); nothing)
 @noinline rrw_invoke(x, a) = (invoke(rrw_chosen!, Tuple{AbstractVector, Any}, rrw_hide(x), a); a)
@@ -51,7 +58,7 @@ const RRW_WRITERS = Any[fill!]
 const RRWWrites = Union{
     typeof(rrw_hidden), typeof(rrw_ref), typeof(rrw_elements), typeof(rrw_broadcast), typeof(rrw_unspecialized),
     typeof(rrw_invoke), typeof(rrw_latest), typeof(rrw_field), typeof(rrw_twice), typeof(rrw_together), typeof(rrw_callable),
-    typeof(rrw_keywords), typeof(rrw_handed), typeof(rrw_scaled), typeof(rrw_splat), typeof(rrw_unknown),
+    typeof(rrw_keywords), typeof(rrw_handed), typeof(rrw_scaled), typeof(rrw_splat), typeof(rrw_unknown), typeof(rrw_open),
 }
 
 # These write nothing with a derivative, so the program keeps working.
@@ -141,6 +148,18 @@ rrw_struct_and_tuple(f, q, d) = rrw_from_struct_and_tuple(f, (RRWFixed(d, 1), q)
 # LLVM leaves only the pointers of `u`, so that they come right after `t`, which has the array, too.
 @noinline rrw_from_tuple_and_struct(f, t, u) = (r = f(t[1], t[2][2]); r + rrw_total(u.x, t[2][1]))
 rrw_tuple_and_struct(f, q, d) = rrw_from_tuple_and_struct(f, (d, q), RRWFixed(d, 1))
+# The function uses the number in the object, too.
+@noinline rrw_after_used_struct(f, t) = (r = f(t[1].x, t[2][2]); r + t[1].n * rrw_total(t[1].x, t[2][1]))
+rrw_used_struct(f, q, d) = rrw_after_used_struct(f, (RRWFixed(d, 1), q))
+# Nothing else in the tuple or object has a derivative.
+@noinline rrw_after_constant(f, t, q) = (r = f(t[1], q[2]); r + rrw_total(t[1], q[1]))
+rrw_with_number(f, q, d) = rrw_after_constant(f, (d, 1), q)
+rrw_with_array(f, q, d) = rrw_after_constant(f, (d, [1.0]), q)
+@noinline rrw_after_constant_ref(f, h, q) = (r = f(h[], q[2]); r + rrw_total(h[], q[1]))
+rrw_in_constant_ref(f, q, d) = rrw_after_constant_ref(f, Ref(d), q)
+@noinline rrw_after_constant_struct(f, t, q) = (r = f(t.x, q[2]); r + rrw_total(t.x, q[1]))
+rrw_in_constant_struct(f, q, d) = rrw_after_constant_struct(f, RRWFixed(d, 1), q)
+rrw_hidden_type(f, q, d) = (r = f(rrw_hide(d), q[2]); r + rrw_total(d, q[1]))
 rrw_from_constant_tuple(f, q, d) = (r = f(d[1], q[2]); r + rrw_total(d[1], q[1]))
 rrw_from_constant_object(f, q, d) = (r = f(d.x, q[2]); r + rrw_total(d.x, q[1]))
 
@@ -201,7 +220,9 @@ const RRW_WAYS = (rrw_direct, rrw_read_directly, rrw_beside, rrw_tuple)
     end
 end
 
-@testset "The rule and the later read share a shadow ($how)" for how in (rrw_wrapped, rrw_calls_inside, rrw_ref_to_tuple, rrw_struct)
+@testset "The rule and the later read share a shadow ($how)" for how in (
+        rrw_wrapped, rrw_calls_inside, rrw_ref_to_tuple, rrw_struct, rrw_used_struct,
+    )
     for f in (rrw_hidden, rrw_elements, rrw_together)
         @test rrw_run(how, f)[1] == [1.5, 5.5, 0.0]
     end
@@ -215,6 +236,25 @@ end
         @test rrw_run(how, f)[1] === RRWStorageError
     end
     @test rrw_run(how, rrw_sums)[1] == [60.0, 1.0, 0.0]
+end
+@testset "The rule and the later read get the array without a shadow ($how)" for how in (
+        rrw_with_number, rrw_in_constant_ref, rrw_in_constant_struct,
+    )
+    for f in (rrw_hidden, rrw_elements, rrw_together)
+        @test rrw_run(how, f)[1] === RRWStorageError
+    end
+    @test rrw_run(how, rrw_sums)[1] == [60.0, 1.0, 0.0]
+end
+# On Julia 1.12, Enzyme does not know that the other array is constant. So the first one has a shadow in the tuple.
+@testset "The array beside another one without a derivative" begin
+    for f in (rrw_hidden, rrw_elements, rrw_together)
+        result, got = rrw_run(rrw_with_array, f)
+        @test result == (Duplicated{Vector{Float64}} in got ? [1.5, 5.5, 0.0] : RRWStorageError)
+    end
+    @test rrw_run(rrw_with_array, rrw_sums)[1] == [60.0, 1.0, 0.0]
+end
+@testset "The function of the rule is compiled for any type" begin
+    @test rrw_run(rrw_hidden_type, rrw_open)[1] === RRWStorageError
 end
 @testset "The array in a constant $(nameof(typeof(make([0.0]))))" for (how, make) in (
         (rrw_from_constant_tuple, d -> (d, 1)), (rrw_from_constant_object, d -> RRWFixed(d, 1)),

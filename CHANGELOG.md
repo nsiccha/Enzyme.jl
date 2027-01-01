@@ -36,7 +36,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   there, too. Otherwise Enzyme raises `EnzymeRuntimeActivityError`, as it does for a function that writes into the array
   directly. A rule still gets `Const` if its function only checks bounds, or only reads, prints or logs the error that it
   caught. If the function hands the error to other code that Enzyme cannot see through, the rule may get `Duplicated` although
-  nothing is written. Check for `rule_caught_errors` with `Enzyme.has_dogfood_repair`.
+  nothing is written. A write can still be lost without an error if a helper of the function does it: one that gets an error
+  which holds the number, too, or one that always throws after the write. Check for `rule_caught_errors` with
+  `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into an array from a `Const`
   tuple or immutable object, if the function first puts the array and the number into a new tuple, `Ref` or object and a helper
   writes through that. Enzyme raises `EnzymeRuntimeActivityError`, as it does if the array itself is a `Const` argument. A rule
