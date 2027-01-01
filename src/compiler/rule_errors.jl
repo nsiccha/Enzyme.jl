@@ -114,16 +114,16 @@ end
 function error_holders(read::LLVM.CallInst)::Vector{LLVM.Value}
     holders = LLVM.Value[read]
     for (i, arg) in enumerate(read.arguments)
-        any(is_sret_like_attr, call_argument_attributes(read, i)) && push!(holders, first(constant_field_pointer(arg)))
+        any(is_result_slot_attr, call_argument_attributes(read, i)) && push!(holders, first(constant_field_pointer(arg)))
     end
     return holders
 end
 
 # Whether `call` puts what it returns into the stack slot that `val` points to.
-function returns_into(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+function returns_error_into(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
     is_stack_slot(first(constant_field_pointer(val))) || return false
     for (i, arg) in enumerate(call.arguments)
-        arg == val && any(is_sret_like_attr, call_argument_attributes(call, i)) && return true
+        arg == val && any(is_result_slot_attr, call_argument_attributes(call, i)) && return true
     end
     return false
 end
@@ -415,9 +415,9 @@ end
 function writes_before_throw(
         inst::LLVM.Instruction, readers::Set{LLVM.Function}, seen::Set{LLVM.Function} = Set{LLVM.Function}(),
     )::Bool
-    isa(inst, LLVM.StoreInst) && return !in_own_memory(inst.operands[2]) && !sets_handler(inst)
+    isa(inst, LLVM.StoreInst) && return !in_new_memory(inst.operands[2]) && !sets_handler(inst)
     isa(inst, LLVM.CallInst) || return false
-    is_block_copy(inst) && return !in_own_memory(inst.arguments[1])
+    is_block_copy(inst) && return !in_new_memory(inst.arguments[1])
     callee = inst.called_operand
     rule_dispatch_operands(inst) === nothing || return !makes_exception(inst)
     (isa(callee, LLVM.Function) && !isempty(callee.blocks)) || return writes_memory(inst) && !throws_error(inst)
@@ -442,7 +442,7 @@ function gets_memory(call::LLVM.CallInst)::Bool
     return false
 end
 
-function in_own_memory(@nospecialize(ptr::LLVM.Value))::Bool
+function in_new_memory(@nospecialize(ptr::LLVM.Value))::Bool
     holder, _ = constant_field_pointer(ptr)
     return is_stack_slot(holder) || is_fresh_object(holder)
 end

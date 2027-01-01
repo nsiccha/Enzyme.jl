@@ -2052,7 +2052,7 @@ function storage_use(
                 elseif isa(user, LLVM.InsertValueInst) && summaries.direct && isa(cur.value_type, LLVM.PointerType)
                     # Followed through the tuple or the object that it is put into (`follow_slots!`).
                     hold!(slots, user, inserted_offset(user), path)
-                elseif isa(user, LLVM.CallInst) && returns_into(user, cur)
+                elseif isa(user, LLVM.CallInst) && returns_error_into(user, cur)
                     # The call that reads a caught error puts it there (`error_holders`).
                 elseif isa(user, LLVM.CallInst)
                     if summaries.direct && path.copy == 0 && !path.deep && path.offset != ANY_OFFSET
@@ -6303,7 +6303,7 @@ end
 
 # Whether the parameter `param` is an array of numbers. All that it leads to is one block, even if it comes from an error
 # with more than that.
-function is_number_array(param::LLVM.Argument)::Bool
+function gets_number_array(param::LLVM.Argument)::Bool
     T = abs_typeof(param, enzyme_context())[2]
     return T !== nothing && T <: Array && isconcretetype(T) && isbitstype(eltype(T))
 end
@@ -6419,7 +6419,7 @@ function body_call_use!(
                     (i == j || !caught && chosen_together(call.arguments[i], call.arguments[j], paths)) && push!(same, j)
                 end
                 stores = (summary && !isempty(handed)) || has_other_active_operand(gutils, call, same, summaries) ||
-                    (caught && !is_number_array(called.parameters[i]))
+                    (caught && !gets_number_array(called.parameters[i]))
             end
             changed |= apply_callee_use!(
                 use, slots, paths, todo, call, fn, summary, stores, inner, path, asks_for_check(called.parameters[i]),
@@ -7331,7 +7331,7 @@ gets_number(read::LLVM.CallInst, path::StoragePath)::Bool = gives_number(read) |
 
 # Whether `error` may hold a number with a derivative, or lead to one, beside the object that the pointers in `paths` lead
 # to: one that the function gets or computes goes into something that may throw.
-function may_hold_number(error::RuleError, paths::Dict{LLVM.Value, StoragePath})::Bool
+function error_may_hold_number(error::RuleError, paths::Dict{LLVM.Value, StoragePath})::Bool
     # The object itself has no derivative.
     seen = Set{LLVM.Value}()
     for (val, path) in paths
@@ -7438,7 +7438,7 @@ function reach_caught_errors!(
     for error in errors
         may_lead_to(error, val) || continue
         within = below(path)
-        path.copy == 0 && may_hold_number(error, paths) && (within = with_own(within, IN_ERROR))
+        path.copy == 0 && error_may_hold_number(error, paths) && (within = with_own(within, IN_ERROR))
         for read in error.reads
             (val == read || haskey(paths, read) && same_path(paths[read], within)) && continue
             for holder in error_holders(read)
