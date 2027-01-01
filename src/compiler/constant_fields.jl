@@ -1077,7 +1077,9 @@ function only_reads_error(
     for read in reads
         gives_number(read) && return false
         dead = unreachable_blocks(cf, read.parent.parent)
-        only_reported(read, false, dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, read, visited, true) || return false
+        for holder in error_holders(read)
+            only_reported(holder, false, dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, holder, visited, true) || return false
+        end
         callee = read.called_operand
         (isa(callee, LLVM.Function) && !isempty(callee.blocks) && !(callee in seen) && !returns_exceptions(callee)) || continue
         push!(seen, callee)

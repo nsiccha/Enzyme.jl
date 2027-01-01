@@ -110,6 +110,24 @@ function error_reads(fn::LLVM.Function, readers::Set{LLVM.Function})::Vector{LLV
     return reads
 end
 
+# What holds the error after `read`: what it returns, or the stack slots into which the function that it calls puts that.
+function error_holders(read::LLVM.CallInst)::Vector{LLVM.Value}
+    holders = LLVM.Value[read]
+    for (i, arg) in enumerate(read.arguments)
+        any(is_sret_like_attr, call_argument_attributes(read, i)) && push!(holders, first(constant_field_pointer(arg)))
+    end
+    return holders
+end
+
+# Whether `call` puts what it returns into the stack slot that `val` points to.
+function returns_into(call::LLVM.CallInst, @nospecialize(val::LLVM.Value))::Bool
+    is_stack_slot(first(constant_field_pointer(val))) || return false
+    for (i, arg) in enumerate(call.arguments)
+        arg == val && any(is_sret_like_attr, call_argument_attributes(call, i)) && return true
+    end
+    return false
+end
+
 # Whether `read` calls a function that reads the error itself, and gives it something that may hold a number with a
 # derivative. `current_exceptions()` only gets the task.
 function gives_number(read::LLVM.CallInst)::Bool

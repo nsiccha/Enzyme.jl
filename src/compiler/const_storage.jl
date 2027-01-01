@@ -2052,6 +2052,8 @@ function storage_use(
                 elseif isa(user, LLVM.InsertValueInst) && summaries.direct && isa(cur.value_type, LLVM.PointerType)
                     # Followed through the tuple or the object that it is put into (`follow_slots!`).
                     hold!(slots, user, inserted_offset(user), path)
+                elseif isa(user, LLVM.CallInst) && returns_into(user, cur)
+                    # The call that reads a caught error puts it there (`error_holders`).
                 elseif isa(user, LLVM.CallInst)
                     if summaries.direct && path.copy == 0 && !path.deep && path.offset != ANY_OFFSET
                         size = copied_block(user, cur, dead)
@@ -7306,7 +7308,9 @@ function writes_to_error(
     reads = error_reads(fn, readers)
     roots = Tuple{LLVM.Value, StoragePath}[]
     for read in reads
-        push!(roots, (read, path))
+        for holder in error_holders(read)
+            push!(roots, (holder, path))
+        end
         gets_number(read, path) && writes_to_error(read.called_operand, path, summaries, readers, seen) && return true
     end
     dead = guaranteed_unreachable(fn)
@@ -7437,7 +7441,9 @@ function reach_caught_errors!(
         path.copy == 0 && may_hold_number(error, paths) && (within = with_own(within, IN_ERROR))
         for read in error.reads
             (val == read || haskey(paths, read) && same_path(paths[read], within)) && continue
-            reach!(paths, todo, read, within)
+            for holder in error_holders(read)
+                reach!(paths, todo, holder, within)
+            end
             gets_number(read, within) && writes_to_error(read.called_operand, within, summaries, error_readers(error.fn.parent)) &&
                 record_access!(use.stores, within, read)
         end

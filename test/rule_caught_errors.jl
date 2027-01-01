@@ -450,6 +450,16 @@ end
     end
     return a
 end
+# Here, a helper only returns the error, which Julia puts into the stack frame of the function.
+@noinline function rce_gets_current(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        err = rce_current()
+        fill!(err.b, err.a)
+    end
+    return a
+end
 @noinline function rce_read_and_log!()
     err = first(current_exceptions()).exception::RCEBoth
     @warn "restoring"
@@ -480,7 +490,7 @@ end
 end
 const RCEWritesReviewed = Union{
     typeof(rce_other_error), typeof(rce_rethrown), typeof(rce_given_before_throw), typeof(rce_made_and_set),
-    typeof(rce_helper_reads_and_throws), typeof(rce_helper_reads_and_logs),
+    typeof(rce_helper_reads_and_throws), typeof(rce_helper_reads_and_logs), typeof(rce_gets_current),
 }
 const RCEWritesBoth = Union{
     typeof(rce_both), typeof(rce_both_untyped), typeof(rce_both_hidden), typeof(rce_both_changed),
@@ -619,6 +629,16 @@ end
     end
     return a
 end
+@noinline rce_half_own(err) = 0.5 * sum(err.b)
+@noinline function rce_reads_current(x, a)
+    try
+        throw(RCEBoth(x, a))
+    catch
+        err = rce_current()
+        rce_half_own(err) > 1.0e9 && print(err.a)
+    end
+    return a
+end
 # The error holds the array and a number from it, and a helper puts that number back.
 @noinline rce_undo!(err) = (err.b[1] = err.a; nothing)
 @noinline function rce_undone(x, a)
@@ -653,7 +673,7 @@ end
     return a
 end
 const RCEReads = Union{
-    typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named),
+    typeof(rce_undone), typeof(rce_throws_in_finally), typeof(rce_named), typeof(rce_reads_current),
     typeof(rce_both_read), typeof(rce_both_logged), typeof(rce_held_kept), typeof(rce_both_kept),
     typeof(rce_throws_after_reset), typeof(rce_throws_copy), typeof(rce_throws_message),
     typeof(rce_checks), typeof(rce_ignores), typeof(rce_looks), typeof(rce_finally), typeof(rce_logs), typeof(rce_logs_array),
@@ -728,7 +748,7 @@ end
             rce_throws_after, rce_throws_after_loop, rce_throws_in_branch, rce_throws_two_down, rce_helper_throws_in_branch,
             rce_helper_catches, rce_throws_past_finally, rce_throws_with_tuple, rce_throws_on_error,
             rce_other_error, rce_rethrown, rce_given_before_throw, rce_made_and_set, rce_helper_reads_and_throws,
-            rce_helper_reads_and_logs, rce_throws_after_address,
+            rce_helper_reads_and_logs, rce_gets_current, rce_throws_after_address,
         )
         result, _ = rce_run(how, f)
         # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
@@ -744,7 +764,7 @@ end
     @testset "$f" for f in (
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,
             rce_prints, rce_both_read, rce_both_logged, rce_held_kept, rce_both_kept, rce_throws_after_reset, rce_throws_copy,
-            rce_throws_message, rce_undone, rce_throws_in_finally, rce_named,
+            rce_throws_message, rce_undone, rce_throws_in_finally, rce_named, rce_reads_current,
         )
         result, constant = Base.CoreLogging.with_logger(() -> rce_run(how, f), Base.CoreLogging.NullLogger())
         @test result == [60.0, 1.0, 0.0]
@@ -753,7 +773,8 @@ end
         # From a tuple, any write gives the array a shadow, whatever number it writes. On Julia 1.10, LLVM removes the tuple
         # of `rce_beside`.
         writes = f in (rce_throws_after_reset, rce_held_kept, rce_both_kept, rce_undone) && how !== rce_direct
-        @test constant skip = cautious || writes
+        # So does an error that a helper returns into the stack frame of the function.
+        @test constant skip = cautious || writes || f === rce_reads_current && how !== rce_direct
     end
 end
 
@@ -844,6 +865,5 @@ catch err
 end
 @testset "A rule whose function copies a number and an integer from a caught error" begin
     @test rce_raises(rce_mix_and_read_first, [RCEMixed(0.0f0, Int32(0))])
-    # The store counts for the first four bytes only. That is the same in any function that gets the number this way.
-    @test rce_raises(rce_mix_and_read_second, [RCEMixed(Int32(0), 0.0f0)]) broken = true
+    @test rce_raises(rce_mix_and_read_second, [RCEMixed(Int32(0), 0.0f0)])
 end
