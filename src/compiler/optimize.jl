@@ -51,9 +51,12 @@ end
 
 # Before differentiation, GVN must not learn a number from a comparison (see
 # `hide_float_equalities!`). InstCombine can have made a new comparison for equality, and GVN can
-# find the constant that a hidden number is. Register `HideFloatEqualitiesPass()` as well.
+# find the constant that a hidden number is. GVN also leaves reads of a stack slot that find nothing if
+# a fence comes before them (see `drop_unwritten_slot_reads!`). Register `HideFloatEqualitiesPass()` and
+# `DropUnwrittenSlotReadsPass()` as well.
 function add_gvn_before_ad!(fpm)
     add!(fpm, HideFloatEqualitiesPass())
+    add!(fpm, DropUnwrittenSlotReadsPass())
     add_gvn!(fpm)
     add!(fpm, HideFloatEqualitiesPass())
     return
@@ -221,6 +224,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         end
         register!(pb, StripUnsafeLoadInvariantGroups())
         register!(pb, HideFloatEqualitiesPass())
+        register!(pb, DropUnwrittenSlotReadsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
@@ -252,6 +256,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
             register!(pb, RestoreAllocaType())
             register!(pb, StripUnsafeLoadInvariantGroups())
             register!(pb, HideFloatEqualitiesPass())
+            register!(pb, DropUnwrittenSlotReadsPass())
             register!(pb, FoldObjectComparisonsPass())
             register!(pb, MarkLoadsDereferenceablePass(enzyme_ctx))
             register!(pb, MarkSimdLoopsPass())
@@ -388,6 +393,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         end
         register!(pb, StripUnsafeLoadInvariantGroups())
         register!(pb, HideFloatEqualitiesPass())
+        register!(pb, DropUnwrittenSlotReadsPass())
         add!(pb, AAManager()) do aam
             add!(aam, ScopedNoAliasAA())
             add!(aam, TypeBasedAA())
