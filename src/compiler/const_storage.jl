@@ -850,6 +850,71 @@ function record_access!(accesses::StorageAccesses, path::StoragePath, inst::LLVM
     return nothing
 end
 
+# A value with more numbers than this counts as anywhere in its block of memory.
+const MAX_NUMBER_PARTS = 16
+
+# The places of the numbers that `inst` loads or stores at `path`, in a value of type `ty`. A value of several parts can go
+# at once, as one integer if it is small, such as a `ComplexF32`. Other code may use one of the parts, at a place of its own.
+function part_places(path::StoragePath, inst::LLVM.Instruction, @nospecialize(ty::LLVM.LLVMType))::Vector{StoragePath}
+    (path.deep || path.offset == ANY_OFFSET || isa(ty, LLVM.FloatingPointType)) && return StoragePath[path]
+    offsets = number_offsets(inst, ty)
+    length(offsets) > MAX_NUMBER_PARTS && return StoragePath[whole_block(path)]
+    places = StoragePath[]
+    for at in offsets
+        push!(places, StoragePath(path, path.fields, path.offset + at, false))
+    end
+    return places
+end
+
+# How far the numbers in a value of type `ty` that `inst` loads or stores are behind its first byte.
+function number_offsets(inst::LLVM.Instruction, @nospecialize(ty::LLVM.LLVMType))::Vector{Int}
+    dl = inst.parent.parent.parent.datalayout
+    offsets = Int[]
+    add_number_offsets!(offsets, dl, ty, 0)
+    stop = Int(LLVM.storage_size(dl, ty))
+    parts = isa(inst, LLVM.LoadInst) ? loaded_parts(inst) : listed_parts(inst)
+    for (i, (name, at)) in enumerate(parts)
+        startswith(name, "Float@") || continue
+        # There may be several numbers in a part.
+        next = i < length(parts) ? min(parts[i + 1][2], stop) : stop
+        append!(offsets, at:float_bytes(name):(next - 1))
+    end
+    # Nothing says where they are.
+    isempty(offsets) && append!(offsets, 0:sizeof(Float16):(stop - 1))
+    return sort!(unique!(offsets))
+end
+
+function add_number_offsets!(offsets::Vector{Int}, dl::LLVM.DataLayout, @nospecialize(ty::LLVM.LLVMType), at::Int)::Nothing
+    if isa(ty, LLVM.StructType)
+        for (i, member) in enumerate(ty.elements)
+            add_number_offsets!(offsets, dl, member, at + Int(LLVM.API.LLVMOffsetOfElement(dl, ty, i - 1)))
+        end
+    elseif isa(ty, LLVM.ArrayType) || isa(ty, LLVM.VectorType)
+        member = ty.element_type
+        for i in 0:(Int(ty.length) - 1)
+            length(offsets) > MAX_NUMBER_PARTS && break
+            add_number_offsets!(offsets, dl, member, at + i * Int(LLVM.abi_size(dl, member)))
+        end
+    elseif isa(ty, LLVM.FloatingPointType)
+        push!(offsets, at)
+    end
+    return nothing
+end
+
+# From where to where the numbers go that `load` reads at `from` and `store` puts at `to`, perhaps after a computation.
+function moved_places(
+        load::LLVM.LoadInst, from::StoragePath, store::LLVM.StoreInst, to::StoragePath,
+    )::Vector{Tuple{StoragePath, StoragePath}}
+    sources = part_places(from, load, load.value_type)
+    targets = part_places(to, store, store.operands[1].value_type)
+    same = store.operands[1] == load && length(sources) == length(targets)
+    moves = Tuple{StoragePath, StoragePath}[]
+    for (i, source) in enumerate(sources), (j, target) in enumerate(targets)
+        same && i != j || push!(moves, (source, target))
+    end
+    return moves
+end
+
 # Any place in the field of the object that `path` goes through, or in the object's own block,
 # reached through the same copy as `path`.
 in_same_field(path::StoragePath)::StoragePath =
@@ -1956,8 +2021,10 @@ function storage_use(
                         # Decided once every pointer is known (`only_fed_back`).
                         push!(data_loads, user)
                     elseif bits || holds_float(ty)
-                        record_access!(use.reads, at, user)
-                        record_access!(use.loads, at, user)
+                        for place in part_places(at, user, ty)
+                            record_access!(use.reads, place, user)
+                            record_access!(use.loads, place, user)
+                        end
                     end
                 elseif isa(user, LLVM.StoreInst)
                     stored = user.operands[1]
@@ -2011,13 +2078,17 @@ function storage_use(
                         if gutils === nothing && asks_for_origins(summaries)
                             push!(copied_blocks, (path, user, source))
                         elseif may_be_active(gutils, source, summaries)
-                            record_copy!(use, path, user, path)
+                            for place in part_places(path, user, stored.value_type)
+                                record_copy!(use, path, user, place)
+                            end
                         end
                     elseif (
                             holds_float(stored.value_type) || moves_number(user) || holds_float_bits(stored) ||
                                 moves_from_error(stored, paths) || (summaries.rules == IN_RULE && fills_float_array(user))
                         ) && may_be_active(gutils, stored, summaries)
-                        record_access!(use.stores, path, user)
+                        for place in part_places(path, user, stored.value_type)
+                            record_access!(use.stores, place, user)
+                        end
                     elseif summaries.headers && holds_pointer(stored.value_type) && !isa(stored, LLVM.Constant) &&
                             !(summaries.direct && in_made_memory(user.operands[2])) &&
                             may_be_active(gutils, stored, summaries)
@@ -2131,16 +2202,11 @@ function storage_use(
         (haskey(paths, source) || in_walked(summaries.origins, source)) && !comes_from_other(source, paths, slots) &&
             continue
         leads_to_active(source, paths, summaries, summaries.origins::ActiveOrigins) || continue
-        written = copy isa LLVM.StoreInst ? at : whole_block(at)
-        if summary
-            # The caller knows what the function gets to copy from.
-            from = leading_parameters(source, fn, paths, summaries.origins::ActiveOrigins)
-            if !isempty(from)
-                record_copy!(use, at, copy, written, from)
-                continue
-            end
+        # The caller knows what the function gets to copy from.
+        from = summary ? leading_parameters(source, fn, paths, summaries.origins::ActiveOrigins) : Int[]
+        for written in (copy isa LLVM.StoreInst ? part_places(at, copy, copy.operands[1].value_type) : (whole_block(at),))
+            record_copy!(use, at, copy, written, isempty(from) ? nothing : from)
         end
-        record_copy!(use, at, copy, written)
     end
     for (at, store) in placed_pointers
         put = store.operands[1]
@@ -2190,14 +2256,18 @@ function storage_use(
                 for (to, store) in into
                     # What goes back to where it was is in the object at that place already.
                     moves_away = load.operands[1] != store.operands[2] || leaves_round(load, store)
-                    (moves_away || !summaries.copies_only) && record_move!(use.fed_back, at, to)
-                    moves_away && push!(carried, (load, at, store, to))
+                    for (source, target) in moved_places(load, at, store, to)
+                        (moves_away || !summaries.copies_only) && record_move!(use.fed_back, source, target)
+                        moves_away && push!(carried, (load, source, store, target))
+                        push!(moving, (target, store))
+                    end
                 end
-                append!(moving, into)
                 continue
             end
-            record_access!(use.reads, at, load)
-            record_access!(use.loads, at, load)
+            for place in part_places(at, load, load.value_type)
+                record_access!(use.reads, place, load)
+                record_access!(use.loads, place, load)
+            end
         end
         summaries.dispatched && keep_dispatched!(use.stores)
         if summaries.copies_only

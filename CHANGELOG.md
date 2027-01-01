@@ -30,6 +30,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
   stops with an `EnzymeRuntimeActivityError` in Reverse or a `MethodError` in Forward. Check for `product_operands` with
   `Enzyme.has_dogfood_repair`.
+- Reverse no longer loses the derivative where a function writes a value with several numbers into `Const` data at once, and the
+  program then reads only one of them, such as the imaginary part of a `ComplexF32`. LLVM writes such a value as one integer
+  if it is small, like an immutable object of two `Float32`, or of an `Int32` and a `Float32`. Enzyme only compared where the
+  write and the read begin, so it missed a read of any number but the first. It now raises `EnzymeRuntimeActivityError`,
+  as it does for a write of a single number. It also raises if the number that the program reads is a constant that a helper
+  wrote together with a differentiated one, which loses nothing. Check for `const_number_parts` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative of a number that the function of a custom rule writes into `Const` data through an
   error that it caught, such as the array in a `BoundsError`. The gradient is right if the rule gets that array as
   `Duplicated`, because it came in a tuple or an object with differentiated data, and the program later reads the array from
