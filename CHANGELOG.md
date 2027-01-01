@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse no longer copies a `Const` array on every call because another call of the same function passes active data in its
+  place, also if that function calls itself, as `Base.mapreduce_impl` does. A loop that sums `abs2(X[i, j] - m[i, j])` for
+  each column with `mapreduce_impl`, called once with `X` and `m` and elsewhere with the two exchanged, made a zero-filled
+  copy of the whole constant matrix for each column, even where the second call never ran. The gradient was right. The calls
+  that pass constant data are now differentiated through a copy of the function that calls itself. Check for
+  `recursive_constant_callers` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The

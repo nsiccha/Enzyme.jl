@@ -1,0 +1,2 @@
+summary = "Static Reverse gives a Const array no zero-filled copy per call where one call passes it, and another call active data in its place, to a function that calls itself, such as Base.mapreduce_impl"
+tests = ["test/shared_constant_fields.jl"]

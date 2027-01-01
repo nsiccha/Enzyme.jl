@@ -127,7 +127,8 @@
 # given up for the constant call too, whose version then copied the array. The same goes
 # for a slot passed by reference that holds the matrix.
 # `copy_for_constant_callers!` gives the calls that pass constant data a copy of the
-# function, and the proof runs again. What a repeated proof adds had a copy or an error
+# function, and of those through which it calls itself, as the pairwise `mapreduce_impl`
+# does, and the proof runs again. What a repeated proof adds had a copy or an error
 # before, so it is held to the rules of a heap object: nothing is written through the
 # pointer (`guarded`), also not by a custom rule (`custom_rule_only_reads`).
 #
@@ -3487,25 +3488,61 @@ struct ConstantCallerCopies
 end
 ConstantCallerCopies() = ConstantCallerCopies(Ref(-1), Dict{LLVM.Function, Bool}())
 
+# `f`, and if it calls itself, the functions it does that through: those it calls, at any
+# distance, that call it again. Empty if one of them cannot be copied, because not every call of
+# it is visible or Enzyme knows it by its name.
+function recursion_group(cf::ConstantFields, f::LLVM.Function, recursive::Dict{LLVM.Function, Bool})::Vector{LLVM.Function}
+    group = LLVM.Function[f]
+    calls_itself(f, recursive) || return group
+    for g in group
+        constant_field_callee(cf, g) || return empty!(group)
+        for call in recursive_calls(g)
+            called = call.called_operand::LLVM.Function
+            called in group || push!(group, called)
+        end
+    end
+    return group
+end
+
+# Copies of the functions in `group` that call each other where the originals do.
+function copy_together(group::Vector{LLVM.Function})::Vector{LLVM.Function}
+    dups = LLVM.Function[]
+    for f in group
+        # Both functions stay in the module, so its debug information is copied too.
+        dup = LLVM.clone(f; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
+        dup.linkage = f.linkage
+        push!(dups, dup)
+    end
+    for dup in dups, bb in dup.blocks, inst in bb.instructions
+        isa(inst, LLVM.CallInst) || continue
+        k = findfirst(==(inst.called_operand), group)
+        k === nothing || (inst.called_function = dups[k])
+    end
+    return dups
+end
+
 # Give the calls that pass constant data to a function of `cf.mixed` a copy of it, one for each
 # set of parameters and fields they pass it for. The other calls, or the first set if there are
 # none, keep the function. libEnzyme differentiates a function once for each activity of its
 # arguments anyway, so a copy for constant arguments adds no derivative. One for a slot passed
 # by reference does, since the slot is active either way, in exchange for the copy of the array
-# on every call. A function that calls itself is left alone, since its copy would call the
-# original again. The copies are bounded as in `readonly_callee_copy!`. Returns whether one was
-# made.
+# on every call. A function that calls itself is copied together with the functions it does that
+# through (`recursion_group`), and the copies call each other. The copies are bounded as in
+# `readonly_callee_copy!`. Returns whether one was made.
 function copy_for_constant_callers!(mod::LLVM.Module, cf::ConstantFields, copies::ConstantCallerCopies)::Bool
     isempty(cf.mixed) && return false
     copied = false
     for f in collect(mod.functions)
         params = get(cf.mixed, f, nothing)
         params === nothing && continue
-        calls_itself(f, copies.recursive) && continue
+        together = recursion_group(cf, f, copies.recursive)
+        isempty(together) && continue
         passed = collect(values(params))
         groups = Vector{Pair{BitVector, Vector{LLVM.CallInst}}}()
         for u in f.uses
             call = u.user::LLVM.CallInst
+            # Where `f` calls itself, each copy calls itself too.
+            call.parent.parent in together && continue
             pattern = BitVector(undef, length(passed))
             for (k, calls) in enumerate(passed)
                 pattern[k] = call in calls
@@ -3533,12 +3570,10 @@ function copy_for_constant_callers!(mod::LLVM.Module, cf::ConstantFields, copies
                 end
                 copies.budget[] = max(total, READONLY_COPY_FLOOR)
             end
-            n = instruction_count(f)
+            n = sum(instruction_count, together)
             n <= copies.budget[] || break
             copies.budget[] -= n
-            # Both functions stay in the module, so its debug information is copied too.
-            dup = LLVM.clone(f; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
-            dup.linkage = f.linkage
+            dup = first(copy_together(together))
             for call in group.second
                 call.called_function = dup
             end
