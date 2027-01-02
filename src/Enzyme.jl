@@ -1606,7 +1606,7 @@ forward = autodiff_thunk(Forward, Const{typeof(f)}, Duplicated, Duplicated{Float
         ModifiedBetween,
         Val(ReturnPrimal),
         Val(false),
-        RABI,
+        RABI === FFIABI ? Compiler.ForwardThunkABI : RABI,
         Val(ErrIfFuncWritten),
         Val(RuntimeActivity),
         Val(StrongZero)

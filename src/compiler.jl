@@ -11871,6 +11871,11 @@ end
 # the image keep its split thunks by name, as for a standalone split call.
 struct PMapBodyABI <: ABI end
 
+# `autodiff_thunk(Forward, ...)` can store the returned thunk itself in a
+# package image. Its JIT address would be lost on load. Distinguish this
+# request from an ordinary forward call, which can retain its lazy cell.
+struct ForwardThunkABI <: ABI end
+
 # The body of the generators of `thunk` and `runtime_thunk`.
 function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, source::Union{Method, LineNumberNode}, @nospecialize(FA::Type), @nospecialize(A::Type), @nospecialize(TT::Type), Mode::Enzyme.API.CDerivativeMode, Width::Int, @nospecialize(ModifiedBetween::(NTuple{N, Bool} where {N})), ReturnPrimal::Bool, ShadowInit::Bool, @nospecialize(ABI::Type), ErrIfFuncWritten::Union{Bool, Tuple}, RuntimeActivity::Bool, StrongZero::Bool, AtomicAdd::AtomicAddSetting, ConstArgsDisjoint::Bool)
 
@@ -11904,6 +11909,8 @@ function thunk_codeinfo(@nospecialize(fn), untyped_split::Bool, world::UInt, sou
     image_worker = ABI === PMapBodyABI && generating_output()
     if ABI === PMapBodyABI
         ABI = image_worker ? FFIABI : InlineABI
+    elseif ABI === ForwardThunkABI
+        ABI = aot_abi(FFIABI)
     end
     generating_sysimage() && (ABI = aot_abi(ABI))
     code = if compiles_lazily(Mode, ABI, untyped_split)
