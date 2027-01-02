@@ -1,2 +1,3 @@
 summary = "Compiling a Reverse derivative of a loop with many branches after one of its exits no longer needs memory that can double with each branch"
+libenzyme_build = "81ac2bb1df2e700919b72f0ecd942b23286bc250"
 tests = ["test/loop_limit_memory.jl"]
