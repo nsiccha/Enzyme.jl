@@ -817,9 +817,10 @@ end
             DataType,
             String,
             Vector{Any},
+            Nothing, # no ConstReadPlan
             Vector{Any},
         )
-        precompile(Enzyme.Compiler._link, sig)
+        precompile(Enzyme.Compiler._link, sig) || error("_link signature did not compile")
         mis = Core.MethodInstance[]
         for m in methods(Enzyme.Compiler._link)
             for s in Base.specializations(m)
