@@ -122,11 +122,17 @@ function follow_returned!(walk::CaughtErrorWalk, call::LLVM.CallInst, called::LL
     return nothing
 end
 
-function copy_caught_callee!(walk::CaughtErrorWalk, fn::LLVM.Function)::LLVM.Function
+# A copy of `fn` that gets checks which its other callers do not need. So the copy cannot be shared, for that `reason`.
+function copy_checked_callee(fn::LLVM.Function, reason::String)::LLVM.Function
     # Both functions stay in the module, so its debug information is copied too.
     copied = LLVM.clone(fn; changes = LLVM.API.LLVMCloneFunctionChangeTypeGlobalChanges)
     copied.linkage = LLVM.Linkage.Internal
-    withdraw_shared_callee!(copied, "a check of what comes from a caught error needs the activity of its caller")
+    withdraw_shared_callee!(copied, reason)
+    return copied
+end
+
+function copy_caught_callee!(walk::CaughtErrorWalk, fn::LLVM.Function)::LLVM.Function
+    copied = copy_checked_callee(fn, "a check of what comes from a caught error needs the activity of its caller")
     # The walk of `fn` may have begun.
     merged = LLVM.Instruction[]
     for block in copied.blocks, inst in block.instructions
@@ -275,7 +281,7 @@ function mark_caught_error_stores!(
     checked = Set{LLVM.Function}()
     # The walk can copy a helper that catches exceptions of its own.
     check_caught_reads!(caught_exception_reads(mod), checked)
-    check_fetched_reads!(mod, checked)
+    check_fetched_reads!(mod, primalf, checked)
     if !isempty(walk.stores) || !isempty(walk.operands)
         check, fty = constant_storage_check!(mod)
         i32 = LLVM.Int32Type()

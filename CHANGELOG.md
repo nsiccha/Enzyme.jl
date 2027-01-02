@@ -34,11 +34,13 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   as in `err = first(current_exceptions()).exception`. Such a helper often gets nothing with a derivative, so Enzyme made no
   derivative of it. It now raises `EnzymeExceptionPayloadError` if the helper writes or returns such a number, as it does if
   the `catch` reads the number itself. This includes a number from an argument marked `Const`, for which the derivative was
-  right before. Helpers that only look at the type of the error, a whole number in it, or the size of an array, and those
-  that compare, print or log a number, work as before. Without an error, the derivative is still lost if a helper gets the
-  error from the `catch`, or from another helper as an object of unknown type, and reads the number there. The old derivative
-  of an array also stays if a helper only sets the array in the error to a constant. Check for `fetched_exception_reads` with
-  `Enzyme.has_dogfood_repair`.
+  right before, and helpers that copy a part of an array from the error with `a[1:n]`, even if they only print it. Helpers
+  that only look at the type of the error, a whole number in it, or the size of an array, and those that compare, print or log
+  a number or the whole error, work as before. So do functions that return a value or the error, as long as there is no error,
+  and helpers that are declared inactive with `EnzymeRules.inactive`. The derivative is still lost without an error if the
+  helper that reads the number gets the error from the `catch`, or through a function that Julia only finds at run time, as in
+  `[e.exception for e in current_exceptions()]`. The old derivative of an array also stays if a helper only sets the array in
+  the error to a constant. Check for `fetched_exception_reads` with `Enzyme.has_dogfood_repair`.
 - Reverse no longer loses the derivative where a function writes a value with several numbers into `Const` data at once, and the
   program then reads only one of them, such as the imaginary part of a `ComplexF32`. LLVM writes such a value as one integer
   if it is small, like an immutable object of two `Float32`, or of an `Int32` and a `Float32`. Enzyme only compared where the

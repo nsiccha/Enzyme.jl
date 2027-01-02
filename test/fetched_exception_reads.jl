@@ -1,7 +1,7 @@
 # Repair `fetched_exception_reads`: a helper that a `catch` calls can fetch the error itself with `current_exceptions()`. It often
 # gets nothing with a derivative, so Enzyme made no derivative of it. If it took a number from the error, the derivative of that
 # was lost without an error. Enzyme now raises, as it does if the `catch` reads the number itself.
-using Enzyme, Logging, Test
+using Enzyme, LinearAlgebra, Logging, Test
 
 const FERError = Enzyme.Compiler.EnzymeExceptionPayloadError
 
@@ -112,4 +112,140 @@ end
         @test fer_reverse(Reverse, fer_looks, helper) == 1
         @test fer_forward(fer_looks, helper) == 1
     end
+end
+
+# A function that both the program and a helper with the error call only raises for the helper.
+@noinline function fer_total(v)
+    s = 0.0
+    for e in v
+        s += e
+    end
+    return s
+end
+@noinline fer_notes() = (fer_total((fer_fetched()::FERBoth).a) > 100 && println(FER_LOG, "large"); nothing)
+function fer_shared_helper(x)
+    return try
+        x[1] > 10 && throw(FERBoth(x, x, x[1], 2))
+        fer_total(x)
+    catch
+        fer_notes()
+        0.0
+    end
+end
+# Functions that return a value, or the error.
+@noinline function fer_value_or_error(x)
+    return try
+        x[1] < 0 && error("negative")
+        x .* x
+    catch
+        fer_fetched()
+    end
+end
+fer_uses_value(x) = (r = fer_value_or_error(x); r isa Vector{Float64} ? 3 * r[1] : 0.0)
+struct FERAttempt
+    y::Float64
+    err::Any
+end
+@noinline function fer_attempts(x)
+    return try
+        x[1] < 0 && error("negative")
+        FERAttempt(x[1]^2, nothing)
+    catch
+        FERAttempt(0.0, fer_fetched())
+    end
+end
+fer_uses_attempt(x) = (r = fer_attempts(x); r.err === nothing ? 3 * r.y : 0.0)
+@noinline function fer_number_or_error(x)
+    return try
+        x[1] > 100 && throw(FERBoth(x, x, x[1], 2))
+        x[1]^2
+    catch
+        err = fer_fetched()
+        err isa FERBoth ? err : 0.0
+    end
+end
+fer_uses_number(x) = (r = fer_number_or_error(x); r isa FERBoth ? r.x : 3 * r)
+
+function fer_gradient(f, x)
+    dx = zero(x)
+    autodiff(Reverse, Const(f), Active, Duplicated(x, dx))
+    return dx
+end
+
+@testset "no error is thrown: $f" for (f, right) in (
+        (fer_shared_helper, [1.0, 1.0]), (fer_uses_value, [12.0, 0.0]), (fer_uses_attempt, [12.0, 0.0]), (fer_uses_number, [12.0, 0.0]),
+    )
+    @test fer_gradient(f, [2.0, 3.0]) == right
+end
+
+# What a helper reads in other ways: with BLAS, out of an array of errors, and in a function that it makes.
+@noinline fer_dots!() = (err = fer_fetched()::FERBoth; err.b[1] = LinearAlgebra.dot(err.a, err.a); nothing)
+@noinline function fer_collects!()
+    errs = Any[]
+    for (err, _) in current_exceptions()
+        push!(errs, err)
+    end
+    err = errs[1]::FERBoth
+    err.b[1] = err.x
+    return nothing
+end
+@noinline function fer_weighs(f, n)
+    s = 0.0
+    for i in 1:n
+        s += i * f(i)
+    end
+    return s
+end
+@noinline fer_closes_over!() = (err = fer_fetched()::FERBoth; a = err.a; n = length(a); err.b[1] = fer_weighs(i -> a[n + 1 - i], n); nothing)
+@noinline fer_error_or_number() = (err = fer_fetched(); err isa FERBoth ? err : 0.0)
+
+@testset "a helper reads a number in another way: $helper!" for helper! in (fer_dots!, fer_collects!, fer_closes_over!)
+    @test_throws FERError fer_reverse(Reverse, fer_writes, helper!)
+end
+@testset "a helper returns the error or a number" begin
+    @test_throws FERError fer_reverse(Reverse, fer_returns, fer_error_or_number)
+end
+
+# Helpers that only print what they copy, compare, or hand on, and one that the user declared inactive.
+const FER_SEEN = Float64[]
+@noinline fer_remembers() = (push!(FER_SEEN, fer_number()); 1)
+EnzymeRules.inactive(::typeof(fer_remembers), args...) = nothing
+@noinline fer_prints_copy() = (println(FER_LOG, copy((fer_fetched()::FERBoth).a)); 1)
+@noinline fer_prints_number() = (println(FER_LOG, "x = ", fer_number()); 1)
+@noinline fer_compares() = fer_fetched().x < 0 ? 2 : 1
+
+@testset "a helper reads a number that the result does not need: $helper" for helper in (
+        fer_remembers, fer_prints_copy, fer_prints_number, fer_compares,
+    )
+    @test fer_reverse(Reverse, fer_looks, helper) == 1
+    @test fer_forward(fer_looks, helper) == 1
+end
+
+# A small error without an array, which a helper returns as a copy. Another helper reads the number from that.
+struct FERSmall <: Exception
+    x::Float64
+    n::Int
+end
+@noinline fer_small() = first(current_exceptions()).exception::FERSmall
+@noinline fer_first(err) = err.x
+fer_small_body(f, x) =
+try
+    throw(FERSmall(x[1], 2))
+catch
+    f()
+end
+const FER_KEPT = [FERSmall(0.0, 0)]
+fer_reads_small() = fer_small().x
+fer_hands_small() = fer_first(fer_small())
+fer_keeps_small() = (FER_KEPT[1] = fer_small(); FER_KEPT[1].x)
+fer_counts_small() = Float64(fer_small().n)
+fer_prints_small() = (println(FER_LOG, fer_small()); 1.0)
+
+# Enzyme may first find that it has no derivative of Julia's function that fetches the errors, which is as good.
+const FERNoDerivative = Union{FERError, Enzyme.Compiler.EnzymeNoDerivativeError}
+@testset "a number of a small error: $f" for f in (fer_reads_small, fer_hands_small, fer_keeps_small)
+    @test_throws FERNoDerivative autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))
+end
+@testset "no number of a small error: $f" for f in (fer_counts_small, fer_prints_small)
+    @test only(autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))) == 0
 end
