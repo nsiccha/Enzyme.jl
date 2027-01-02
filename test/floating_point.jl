@@ -140,8 +140,10 @@ negzero_times_default(x) = -0.0 * x
 negzero_times_strict(x) = -0.0 * x
 
 @testset "Fast-math flags of derivative arithmetic" begin
+    # With multiple Julia threads, Enzyme defaults to atomic adds, which block
+    # vectorization. Use plain adds for this serial loop to isolate the fast-math flags.
     derivative_ir() = sprint() do io
-        Enzyme.Compiler.enzyme_code_llvm(io, sum_of_squares, Active, Tuple{Duplicated{Vector{Float64}}})
+        Enzyme.Compiler.enzyme_code_llvm(io, sum_of_squares, Active, Tuple{Duplicated{Vector{Float64}}}; AtomicAdd = false)
     end
     plain_zero_add = r"fadd double [^,]+, 0\.000000e\+00"
     x = [0.1 * i for i in 1:100]
