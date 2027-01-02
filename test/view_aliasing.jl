@@ -43,3 +43,54 @@ end
         end
     end
 end
+
+module ArrayReplacedInLoop
+
+    struct Permuted <: AbstractVector{Float64}
+        x::Vector{Float64}
+        p::Vector{Int}
+    end
+    Base.size(v::Permuted) = size(v.p)
+    Base.IndexStyle(::Type{Permuted}) = IndexLinear()
+    Base.dataids(v::Permuted) = (Base.dataids(v.x)..., Base.dataids(v.p)...)
+    Base.unaliascopy(v::Permuted) = Permuted(copy(v.x), copy(v.p))
+    Base.@propagate_inbounds function Base.getindex(v::Permuted, k::Int)
+        @boundscheck checkbounds(v.p, k)
+        return @inbounds v.x[v.p[k]]
+    end
+
+    @noinline fill_array!(dest, bc) = Base.Broadcast.materialize!(dest, bc)
+
+    # Each pass asks whether the new array overlaps `v`, then replaces `v`.
+    function weighted_sum(x, w, n, p)
+        v = copy(x)
+        for _ in 1:n
+            checkbounds(v, p)
+            bc = Base.Broadcast.instantiate(Base.broadcasted(+, Permuted(v, p), 1.0))
+            v = fill_array!(similar(bc, Float64), bc)
+        end
+        return sum(w .* v)
+    end
+
+end
+
+# An overlap check repeated in the reverse pass sees the array of a later loop pass.
+# On Julia 1.10 with the jl_mightalias tag, that ended the process (signal 11).
+@testset "Overlap check of an array that the loop replaces" begin
+    x, w, p = [1.0, 2.0, 3.5], [0.5, -1.0, 2.0], [2, 3, 1]
+    f = ArrayReplacedInLoop.weighted_sum
+    for n in (2, 1, 3, 4)
+        v, slope = copy(x), copy(w)
+        for _ in 1:n
+            v = v[p] .+ 1
+            slope = slope[invperm(p)]
+        end
+        dx, dw = zero(x), zero(w)
+        _, value = autodiff(ReverseWithPrimal, f, Active, Duplicated(x, dx), Const(w), Const(n), Const(p))
+        @test value == sum(w .* v)
+        @test dx == slope
+        _, value = autodiff(ReverseWithPrimal, f, Active, Const(x), Duplicated(w, dw), Const(n), Const(p))
+        @test value == sum(w .* v)
+        @test dw == v
+    end
+end
