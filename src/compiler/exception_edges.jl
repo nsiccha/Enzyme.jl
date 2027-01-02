@@ -1939,7 +1939,9 @@ function older_objects(B::LLVM.IRBuilder, t::TryAnalysis)::OlderObjects
     for place in unique!(places)
         place.type === nothing && !is_unknown(place) ? push!(named, rebuild!(B, t, place.base)) : (unnamed = true)
     end
-    return OlderObjects(unique!(named), unnamed)
+    # With an abstract element type, unique! can depend on iteration of an arbitrary
+    # dictionary's keys. Extending iterate then invalidates the whole compiler.
+    return OlderObjects(unique(named), unnamed)
 end
 
 # The calls of a `try` that get a handler of their own, and what the reverse pass must check:
@@ -2929,7 +2931,11 @@ function expose_writes_before_throws!(exposed::Set{LLVM.Function}, todo::Vector{
             # The calls of a function that is known to throw always get a handler, if anything was written before.
             writes || !is_noreturn(fn) || continue
             append!(todo, fn.blocks)
-            (forward ? add_return_paths!(fn, known, false) : add_paths_after_numbers!(fn, known)) && writes && push!(exposed, fn)
+            if forward
+                add_return_paths!(exposed, fn, known, false, writes)
+            elseif add_paths_after_numbers!(fn, known) && writes
+                push!(exposed, fn)
+            end
         end
     end
     return nothing
@@ -2943,8 +2949,7 @@ function expose_writes_before_throws!(exposed::Set{LLVM.Function}, mod::LLVM.Mod
         (has_throwing_block(fn) && writes_for_caller(fn, known)) || continue
         push!(seen, fn)
         todo = collect(LLVM.BasicBlock, fn.blocks)
-        add_return_paths!(fn, known, true) || continue
-        push!(exposed, fn)
+        add_return_paths!(exposed, fn, known, true, true) || continue
         expose_writes_before_throws!(exposed, todo, known, seen)
     end
     return nothing
@@ -2974,12 +2979,19 @@ writes_arguments(fn::LLVM.Function, known::KnownFunctions)::Bool = !isempty(know
 
 # Give the code of `fn` that throws paths to a `ret`, with `after_writes` only where `fn` may have written something
 # before. Code that does nothing but build the error gets its path at the start, so Enzyme still leaves it out: it needs no
-# derivative, and may have none. Returns whether there is a new path.
-function add_return_paths!(fn::LLVM.Function, known::KnownFunctions, after_writes::Bool)::Bool
+# derivative, and may have none. Return whether there is a new path, even if it exposes no new writes.
+function add_return_paths!(exposed::Set{LLVM.Function}, fn::LLVM.Function, known::KnownFunctions, after_writes::Bool, writes::Bool)::Bool
     dead = dead_ends(fn)
     isempty(dead) && return false
     writing = LLVM.BasicBlock[bb for bb in fn.blocks if writes_visibly(bb, dead, known)]
-    return add_return_paths!(fn, known, dead, writing, after_writes)
+    # A write on a path that already returned is already in the memory effects of the
+    # function. Keep those effects if all we bypass is the construction of an error.
+    # In particular, losing readonly on the closure that grows an array can make
+    # Enzyme treat an append to a constant log as a write to active memory.
+    exposes_write = writes && (is_noreturn(fn) || !isdisjoint(dead, writing))
+    add_return_paths!(fn, known, dead, writing, after_writes) || return false
+    exposes_write && push!(exposed, fn)
+    return true
 end
 
 # The same for Reverse, which only needs to see where `fn` shows a number (`shows_numbers`) and then always throws. Other

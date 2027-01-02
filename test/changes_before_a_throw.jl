@@ -463,3 +463,16 @@ end
     @test_throws CBTError autodiff(Forward, cbt_text_not_caught, Duplicated(y, dy), Duplicated(x, dx), Const(true), Const(10))
     @test dy ≈ [2.0, 2.0]
 end
+
+# Growing an array can throw, but the checks themselves do not write to the log.
+const CBT_LOG = Any[]
+cbt_append(x) = (push!(CBT_LOG, "last"); x * x)
+cbt_prepend(x) = (pushfirst!(CBT_LOG, "first"); x * x)
+
+@testset "Forward through a constant log" begin
+    empty!(CBT_LOG)
+    @test cbt_forward(cbt_append, 1.5) == 3.0
+    @test cbt_forward(cbt_prepend, 1.5) == 3.0
+    @test CBT_LOG == ["first", "last"]
+    empty!(CBT_LOG)
+end
