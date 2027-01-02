@@ -1,0 +1,2 @@
+summary = "Reverse and Forward read a switch that LLVM makes of several tests of the type of an object, as on Julia 1.10 for a value that is a Diagonal or a Matrix and is passed to a function for one of them, which stopped them with IllegalTypeAnalysisException"
+tests = ["test/tested_merges.jl", "test/type_test_folding.jl", "test/remaining_object_types.jl"]

@@ -1,6 +1,8 @@
 # Enzyme gives all bytes of a copy of a run-time size one type, that of the first byte. In Reverse
 # mode the `x` of a `struct S; n::Int; x::Float64; end` then counts as an integer and loses its
 # derivative, and that of a `struct S; w::Float32; x::Float64; end` is added as two `Float32`s.
+# In Forward mode, a copy from constant memory leaves the values of the constants in the shadow of
+# the `x`, as it would have to for a pointer.
 # Julia copies the elements of an array with such a call. Copy each field with its own type
 # instead if the elements hold data of several types.
 
@@ -173,6 +175,9 @@ function field_copy_rewrite(interp::EnzymeInterpreter, argtypes, sv::AbsIntState
     dest = widenconst(argtypes[2])
     dest isa DataType && isconcretetype(dest) && dest <: CopiedStorage || return nothing
     holds_mixed_numbers(eltype(dest)) || return nothing
+    # From constant memory, a loop that stores raw pointers would need runtime activity in Forward too,
+    # and the runtime's copy takes the numbers beside them for derivatives. A copy of a constant count is right as it is.
+    interp.reverse_rules || !holds_raw_pointer(eltype(dest)) || return nothing
     sig = Core.Compiler.argtypes_to_type(argtypes)
     Base.isdispatchtuple(sig) || return nothing
     return checked_method_rewrite(interp, unsafe_copyto!, sig, sv, (ELEMENT_COPY_METHODS, element_copy(dest)))

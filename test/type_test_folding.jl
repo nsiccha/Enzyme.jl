@@ -172,3 +172,122 @@ end
         LLVM.verify(mod)
     end
 end
+
+# LLVM makes one `switch` of several tests of one object. `cases` are the tags that it compares with, and where it goes then.
+# `%object` is `objects`, or has the type `objects` if that is only a type that LLVM has put there instead of the test.
+function type_switch(objects, cases; bits = Sys.WORD_SIZE)
+    typed = LLVM.supports_typed_pointers(LLVM.context())
+    tracked, derived, plain = typed ? ("{} addrspace(10)*", "{} addrspace(11)*", "{}*") :
+        ("ptr addrspace(10)", "ptr addrspace(11)", "ptr")
+    tag = if objects isa Tuple
+        """
+        %object = select i1 %choose, $tracked $(first(objects)), $tracked $(last(objects))
+        %tag = call $tracked @julia.typeof($tracked %object)
+        %address = ptrtoint $tracked %tag to i$bits"""
+    else
+        """
+        %held = addrspacecast $tracked $objects to $derived
+        %tag = call $plain @julia.pointer_from_objref($derived %held)
+        %address = ptrtoint $plain %tag to i$bits"""
+    end
+    return parse(
+        LLVM.Module, """
+        @jl_nothing = external addrspace(10) global {}
+        @jl_true = external addrspace(10) global {}
+        @jl_false = external addrspace(10) global {}
+        @jl_bool_type = external addrspace(10) global {}
+        @jl_any_type = external addrspace(10) global {}
+        declare $tracked @julia.typeof($tracked)
+        declare $plain @julia.pointer_from_objref($derived)
+        declare void @reached(i64)
+        define i64 @test(i1 %choose, $tracked %unknown, i64 %number) {
+        entry:
+            $tag
+            switch i$bits %address, label %other [ $(join(("i$bits $value, label %$block" for (value, block) in cases), " ")) ]
+        a:
+            call void @reached(i64 1)
+            br label %join
+        b:
+            call void @reached(i64 2)
+            br label %join
+        other:
+            call void @reached(i64 0)
+            br label %join
+        join:
+            %from = phi i64 [ 1, %a ], [ 2, %b ], [ 0, %other ]$(", [ %number, %entry ]"^count(==("join") ∘ last, cases))
+            ret i64 %from
+        }
+        """
+    )
+end
+
+@testset "a switch over the type of an object" begin
+    tag(T) = Enzyme.Compiler.type_test_tag(T)
+    reached(mod) = sort!(
+        [
+            convert(Int, inst.operands[1]) for bb in mod.functions["test"].blocks for inst in bb.instructions if
+                inst isa LLVM.CallInst && inst.called_operand.name == "reached"
+        ]
+    )
+    both, flags, unknown = ("@jl_nothing", "@jl_true"), ("@jl_false", "@jl_true"), ("@jl_nothing", "%unknown")
+    @testset "$objects $cases" for (objects, cases, changed, left) in (
+            # One case is always taken, or none is.
+            (flags, [(Nothing, "a"), (Bool, "b")], 1, [2]),
+            (flags, [(Nothing, "a"), (Float64, "b")], 1, [0]),
+            # Two of the cases can be taken, and the others never.
+            (both, [(Nothing, "a"), (Bool, "b"), (Float64, "join")], 1, [0, 1, 2]),
+            (both, [(Nothing, "a"), (Bool, "join"), (Float64, "join"), (Vector{Int}, "b")], 1, [0, 1]),
+            (both, [(Nothing, "a"), (Float64, "b")], 1, [0, 1]),
+            # Each can be taken, as far as one knows.
+            (both, [(Nothing, "a"), (Bool, "b")], 0, [0, 1, 2]),
+            (unknown, [(Bool, "a"), (Float64, "b")], 0, [0, 1, 2]),
+            # LLVM knows the type. `Any` is not the type of any object.
+            ("@jl_bool_type", [(Nothing, "a"), (Bool, "b")], 1, [2]),
+            ("@jl_bool_type", [(Nothing, "a"), (Float64, "b")], 1, [0]),
+            ("@jl_any_type", [(Nothing, "a"), (Float64, "b")], 0, [0, 1, 2]),
+            ("%unknown", [(Nothing, "a"), (Float64, "b")], 0, [0, 1, 2]),
+        )
+        LLVM.Context() do _
+            mod = type_switch(objects, [(tag(T), block) for (T, block) in cases])
+            @test Enzyme.Compiler.fold_type_tests!(mod, nothing) == changed
+            LLVM.verify(mod)
+            @test reached(mod) == left
+        end
+    end
+    # A part of the address does not tell the type.
+    LLVM.Context() do _
+        mod = type_switch(flags, [(3, "a"), (5, "b")]; bits = 8)
+        @test Enzyme.Compiler.fold_type_tests!(mod, nothing) == 0
+        @test reached(mod) == [0, 1, 2]
+    end
+end
+
+# Julia 1.10 writes the addresses of types into the code. Enzyme reads the type at an address only if it knows that there is
+# an object.
+@testset "comparison of a known type with an address ($T)" for (T, same) in (
+        (Vector{Float64}, true), (Matrix{Float64}, false), (nothing, nothing),
+    )
+    LLVM.Context() do _
+        address(T) = UInt(Enzyme.unsafe_to_pointer(T))
+        typed = LLVM.supports_typed_pointers(LLVM.context())
+        tracked, derived, plain = typed ? ("{} addrspace(10)*", "{} addrspace(11)*", "{}*") :
+            ("ptr addrspace(10)", "ptr addrspace(11)", "ptr")
+        literal(at) = "inttoptr (i64 $at to $plain)"
+        mod = parse(
+            LLVM.Module, """
+            declare $plain @julia.pointer_from_objref($derived)
+            define i1 @test() {
+            entry:
+                %made = call $plain @julia.pointer_from_objref($derived addrspacecast ($plain $(literal(address(Vector{Float64}))) to $derived))
+                %test = icmp eq $plain %made, $(literal(T === nothing ? 4112 : address(T)))
+                ret i1 %test
+            }
+            """
+        )
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        append!(enzyme_ctx.literal_objects, sort!([address(Vector{Float64}), address(Matrix{Float64})]))
+        @test Enzyme.Compiler.fold_type_tests!(mod, enzyme_ctx) == (same === nothing ? 0 : 1)
+        @test folded_type_test_result(mod) === same
+        LLVM.verify(mod)
+    end
+end

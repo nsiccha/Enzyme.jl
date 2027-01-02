@@ -97,6 +97,56 @@ scf_all_fields(c, u) =
 @noinline scf_passed_on(r::SCFWeighted) = 2 * scf_weighted(r)
 scf_swapped_twice(c, u) = scf_passed_on(SCFWeighted(c, u, 1.5)) + scf_passed_on(SCFWeighted(u, c, 0.5))
 
+
+# Functions that call themselves, as the pairwise `mapreduce_impl` of Base does: a copy of one
+# has to call itself, or it would go on in the original, which active data reaches too.
+@noinline function scf_weighted_range(r::SCFWeighted, lo, hi)
+    s = 0.0
+    @inbounds for i in lo:hi
+        s += r.weights[i] * abs2(r.entries[i])
+    end
+    return s * r.scale
+end
+@noinline function scf_halves(r::SCFWeighted, lo, hi)
+    hi - lo < 256 && return scf_weighted_range(r, lo, hi)
+    mid = (lo + hi) >> 1
+    return scf_halves(r, lo, mid) + scf_halves(r, mid + 1, hi)
+end
+# The arrays as arguments, which the function itself puts into the struct
+@noinline function scf_halves_of(a, b, scale, lo, hi)
+    hi - lo < 256 && return scf_weighted_range(SCFWeighted(a, b, scale), lo, hi)
+    mid = (lo + hi) >> 1
+    return scf_halves_of(a, b, scale, lo, mid) + scf_halves_of(a, b, scale, mid + 1, hi)
+end
+# The same, where each of two functions leaves the halves to the other
+@noinline function scf_halves_in_turn(a, b, scale, lo, hi)
+    hi - lo < 256 && return scf_weighted_range(SCFWeighted(a, b, scale), lo, hi)
+    mid = (lo + hi) >> 1
+    return scf_halves_between(a, b, scale, lo, mid) + scf_halves_between(a, b, scale, mid + 1, hi)
+end
+@noinline function scf_halves_between(a, b, scale, lo, hi)
+    hi - lo < 256 && return 1.0 * scf_weighted_range(SCFWeighted(a, b, scale), lo, hi)
+    mid = (lo + hi) >> 1
+    return scf_halves_in_turn(a, b, scale, lo, mid) + scf_halves_in_turn(a, b, scale, mid + 1, hi)
+end
+@inline scf_base_sum(a, b, scale) =
+    Base.mapreduce_impl(i -> @inbounds(scale * a[i] * abs2(b[i])), +, eachindex(a), 1, length(a))
+scf_recursive(c, u) =
+    scf_halves(SCFWeighted(c, u, 1.5), 1, length(c)) + scf_halves(SCFWeighted(u, c, 0.5), 1, length(c))
+scf_recursive_arguments(c, u) =
+    scf_halves_of(c, u, 1.5, 1, length(c)) + scf_halves_of(u, c, 0.5, 1, length(c))
+scf_recursive_in_turn(c, u) =
+    scf_halves_in_turn(c, u, 1.5, 1, length(c)) + scf_halves_in_turn(u, c, 0.5, 1, length(c))
+scf_recursive_base(c, u) = scf_base_sum(c, u, 1.5) + scf_base_sum(u, c, 0.5)
+# Each call passes the two arrays on the other way round, so no copy of the function has only
+# constant data in one field. The gradient has to stay right.
+@noinline function scf_turning(r::SCFWeighted, n)
+    s = scf_weighted_range(r, 1, length(r.entries))
+    return n == 0 ? s : s + scf_turning(SCFWeighted(r.entries, r.weights, r.scale), n - 1)
+end
+scf_recursive_turning(c, u) = scf_turning(SCFWeighted(c, u, 1.0), 1) + scf_turning(SCFWeighted(u, c, 1.0), 1)
+scf_recursive_turning_grad(c, u) = @. 4 * c * u + 2 * c^2
+
 scf_swapped_grad(c, u) = @. 3 * c * u + 0.5 * c^2
 scf_all_fields_grad(c, u) = scf_swapped_grad(c, u) .+ 2 * sum(c .^ 3) .+ 0.75 .* u .^ 2
 scf_swapped_twice_grad(c, u) = 2 * scf_swapped_grad(c, u)
@@ -113,10 +163,13 @@ end
 
 @testset "Const array in another field in each call: $f" for (f, grad) in (
         (scf_swapped, scf_swapped_grad), (scf_all_fields, scf_all_fields_grad),
-        (scf_swapped_twice, scf_swapped_twice_grad),
+        (scf_swapped_twice, scf_swapped_twice_grad), (scf_recursive, scf_swapped_grad),
+        (scf_recursive_arguments, scf_swapped_grad), (scf_recursive_in_turn, scf_swapped_grad),
+        (scf_recursive_base, scf_swapped_grad), (scf_recursive_turning, scf_recursive_turning_grad),
     )
     bytes = Int[]
-    for n in (10, 1000)
+    # `mapreduce_impl` splits a range of more than 1024 elements.
+    for n in (10, 3000)
         c, u = [sin(3.0i) for i in 1:n], [cos(2.0i) for i in 1:n]
         c0, u0, du = copy(c), copy(u), zero(u)
         scf_struct_grad!(du, f, c, u)
@@ -125,8 +178,66 @@ end
         @test c == c0 && u == u0
         push!(bytes, scf_struct_bytes(du, f, c, u))
     end
-    # No copy of `c`
-    @test bytes[1] == bytes[2]
+    # No copy of `c`. The tape of two functions that call each other is an object for each call.
+    if f === scf_recursive_in_turn
+        @test bytes[2] < bytes[1] + 3000 * sizeof(Float64)
+    elseif f !== scf_recursive_turning
+        @test bytes[1] == bytes[2]
+    end
+end
+
+# Base's pairwise `mapreduce_impl` sums each column. The function it applies holds both matrices,
+# and a second call of the loop, for an `X` of one column, holds them the other way round. That
+# call never runs here, but the constant matrix got a zero-filled copy for each column. In the
+# differentiated function itself there were none, so the two loops are in a function it calls.
+struct SCFColumn
+    data::Matrix{Float64}
+    j::Int
+end
+@inline scf_own_column(b, j) = SCFColumn(b, j)
+@inline scf_first_column(b, j) = SCFColumn(b, 1)
+@inline scf_entry(c::SCFColumn, i) = @inbounds c.data[i, c.j]
+@inline function scf_column_sums!(out, A, b, column::F) where {F}
+    @inbounds for j in axes(A, 2)
+        c = column(b, j)
+        out[1, j] = Base.mapreduce_impl(i -> @inbounds(abs2(scf_entry(c, i) - A[i, j])), +, axes(A, 1), 1, size(A, 1))
+    end
+    return nothing
+end
+@noinline scf_one_shape!(out, X, m) = scf_column_sums!(out, X, m, scf_own_column)
+@noinline scf_either_shape!(out, X, m) =
+    size(X) == size(m) ? scf_column_sums!(out, X, m, scf_own_column) : scf_column_sums!(out, m, X, scf_first_column)
+function scf_column_loss(sums!::F, out, X, m) where {F}
+    sums!(out, X, m)
+    return sum(sin, out)
+end
+function scf_column_grad!(sums!::F, dX, out, dout, X, m, ::Val{first}) where {F, first}
+    fill!(dX, 0)
+    fill!(dout, 0)
+    first ? autodiff(Reverse, scf_column_loss, Active, Const(sums!), Duplicated(out, dout), Duplicated(X, dX), Const(m)) :
+        autodiff(Reverse, scf_column_loss, Active, Const(sums!), Duplicated(out, dout), Const(X), Duplicated(m, dX))
+    return nothing
+end
+function scf_column_bytes(args...)
+    scf_column_grad!(args...)
+    return minimum(@allocated(scf_column_grad!(args...)) for _ in 1:3)
+end
+
+@testset "Column sums with two matrices, derivative by the $(first ? "first" : "second")" for first in (true, false)
+    for (n, k) in ((10, 7), (40, 40), (3000, 7))
+        X, m = [sin(i * j) for i in 1:n, j in 1:k], [cos(i + 2j) for i in 1:n, j in 1:k]
+        X0, m0 = copy(X), copy(m)
+        bytes = Int[]
+        for sums! in (scf_one_shape!, scf_either_shape!)
+            dX, out, dout = zero(X), zeros(1, k), zeros(1, k)
+            scf_column_grad!(sums!, dX, out, dout, X, m, Val(first))
+            @test dX ≈ (first ? 2 : -2) .* (X .- m) .* cos.(sum(abs2, X .- m; dims = 1))
+            @test X == X0 && m == m0
+            push!(bytes, scf_column_bytes(sums!, dX, out, dout, X, m, Val(first)))
+        end
+        # No copy of the constant matrix. Where `mapreduce_impl` splits the column, both have a tape.
+        @test bytes[1] == bytes[2]
+    end
 end
 
 # The first operand is temporary storage: written with differentiated values, then read by a

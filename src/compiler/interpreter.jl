@@ -1119,6 +1119,7 @@ end
             sv::AbsIntState,
             max_methods::Int,
         )
+        request_product_inlining!(interp, atype, sv)
         ret = @invoke Core.Compiler.abstract_call_gf_by_type(
             interp::AbstractInterpreter,
             f::Any,
@@ -1190,7 +1191,7 @@ function Core.Compiler.abstract_call_gf_by_type(
         sv::AbsIntState,
         max_methods::Int,
     )
-
+    request_product_inlining!(interp, atype, sv)
     ret = @invoke Core.Compiler.abstract_call_gf_by_type(
         interp::AbstractInterpreter,
         f::Any,
@@ -1995,6 +1996,8 @@ end
 end
 
 include("scale_slopes.jl")
+include("zero_factors.jl")
+include("symmetric_outputs.jl")
 
 # A boxed element of an array whose element type is abstract can be an immutable
 # record with active fields, such as a `(Float64, Vector{Float64})` in a
@@ -2765,6 +2768,12 @@ function enzyme_abstract_call_known(
         if replacement === nothing
             replacement = scale_slope_rewrite(interp, f, argtypes, sv)
         end
+        if replacement === nothing
+            replacement = zero_factor_rewrite(interp, f, arginfo, sv)
+        end
+        if replacement === nothing
+            replacement = symmetric_output_rewrite(interp, f, argtypes, sv)
+        end
         if f === plain_array_property
             replacement = plain_property_rewrite(interp, argtypes, sv)
         end
@@ -2848,7 +2857,7 @@ function enzyme_abstract_call_known(
         end
     end
 
-    if f === unsafe_copyto! && interp.reverse_rules
+    if f === unsafe_copyto! && (interp.forward_rules || interp.reverse_rules)
         replacement = field_copy_rewrite(interp, argtypes, sv)
         if replacement !== nothing
             return infer_replacement(interp, replacement, arginfo, si, vtypes, sv, max_methods)

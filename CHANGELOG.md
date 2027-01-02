@@ -7,6 +7,29 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
+  `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
+  bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
+  undefined. Check for `emptied_union_slots` with `Enzyme.has_dogfood_repair`.
+- Forward and Reverse now give the right derivative with respect to `C` in `mul!(C, A', A, α, β)` and `mul!(C, A, A', α, β)`,
+  also with `transpose`, when `C` happens to be symmetric and `β` is not 0, as in `C = Matrix(1.0I, n, n)`. In this case
+  LinearAlgebra computes one triangle of `C` and copies it over the other, so it reads only half of the old `C`. Reverse gave
+  twice the derivative for the entries in one triangle and 0 for the other, without an error. The sum of the two was right, so a
+  `C` that stays symmetric whatever the inputs are was not affected. If `C` has a derivative, Enzyme now computes the full
+  product, and the result is still exactly symmetric, as `cholesky` needs it. Check for `symmetric_output_slopes` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
+  each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
+  as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
+  compares up to 64 constant arrays directly, however many arrays are written. Check for `many_written_ranges` with
+  `Enzyme.has_dogfood_repair`.
+- `mul!(C, A, B, α, β)` with a `Tridiagonal` matrix `A` of up to 3×3 and a matrix `B` no longer stops on Julia 1.12 if `α`
+  or `β` has a derivative and `A` and `B` have none. It stopped with `EnzymeRuntimeActivityError` ("Mismatched activity
+  for: ... select ..."). LinearAlgebra computes each entry there with `sum` over a generator, which returns its number in
+  a slot of the caller, but the caller also tests whether the number came as an object. It never does. Enzyme could not
+  rule out that this object holds `α` and `β`, while the slot holds constant data. Enzyme now removes the test if the
+  function never returns an object. A function of your own that computes such a sum next to a struct with an active number
+  could stop on Julia 1.13 too. Check for `union_box_tests` with `Enzyme.has_dogfood_repair`.
 - On Julia 1.11 and later, a second derivative is now right if a vector and its tangent start at different places in their
   memory, such as after `popfirst!(v)`. If the function reads the vector in a loop, Forward over Reverse, Reverse over
   Forward and Forward over Forward read the tangent in front of or behind its elements, without an error. Forward over
@@ -23,8 +46,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `Matrix` from that function back to the `Diagonal`, in two cases. In the first, LLVM knows that the value is a
   `Diagonal`, as in `E = Diagonal(u) .+ Float64(n & 0)`, so that the call never runs. Enzyme now removes a test of two
   types that it knows. In the second, the value is one of several objects that the code chooses in more than one step. The
-  function now gets a value that can only be one of those that pass the test. On Julia 1.10, LLVM can make one `switch` of
-  the tests for both types, and Enzyme still stops then. Check for `tested_merges` with `Enzyme.has_dogfood_repair`.
+  function now gets a value that can only be one of those that pass the test. Check for `tested_merges` with
+  `Enzyme.has_dogfood_repair`.
+- The same programs no longer stop with `IllegalTypeAnalysisException` on Julia 1.10, where LLVM can make one `switch` of the
+  tests for a `Matrix` and for a `Diagonal`, say. Enzyme read single comparisons only. It now also reads what each case of such
+  a `switch` tells about the value, and removes the cases that are never taken. Check for `type_test_switches` with
+  `Enzyme.has_dogfood_repair`.
 - `mul!(C, A, B, α, β)` with a scale that has a derivative no longer stops with an error on Julia 1.10 where `A` and `B`
   share memory, as in `mul!(C, A', A, α, β)` or `mul!(y, Diagonal(x), x, α, β)`. Julia finds the inner functions of the product at run
   time there, and Enzyme took them to store in all their arguments. A number as a factor, as in `mul!(C, 2.0, B, α, β)`, no longer
@@ -88,6 +115,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in this way is also refused if Julia kept it in one tuple with a differentiated number. On Julia 1.10, Enzyme now also
   raises this error if the function begins with a `try`. It crashed Julia or never returned there. Check for
   `const_storage_after_try` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer stops with an `EnzymeNoTypeError` ("Cannot deduce type of phi") at a loop that builds a struct which only
+  an error message uses, as the bounds checks of nested broadcasts do on Julia 1.12. LLVM read a field of that struct once before
+  the loop, before anything had written it, and Enzyme could not tell the type of what it found. Whether LLVM left such a read
+  depended on the size of the function, so a longer or shorter version of the same code could work. Check for
+  `unwritten_slot_reads` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
@@ -111,6 +143,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   here, while `rem` itself uses 9. It now computes `n` from the remainder. The same holds for `fmod` and `remainder` in C and
   C++ and for Fortran's `MOD` and `MODULO`. At an exact multiple, where the function jumps, the derivative is still that of one
   side. Check for `remainder_quotient` with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- Forward and Reverse no longer lose the derivative with respect to an entry of `B` that is exactly zero in a product
+  `A * B` that does not go to BLAS, for example if `A` is a view with gaps in its rows or an integer matrix, real or
+  complex. **The derivative was 0 there without an error.** Since Julia 1.11, LinearAlgebra leaves out the terms of such an
+  entry, and Enzyme differentiated only the terms that were computed. `dot(x, A, y)` had the same fault in the zeros of `y`
+  (before Julia 1.10.14 and 1.13; with a sparse `A` on every Julia 1.10). So had `dot(x, A, y)` with a symmetric sparse `A`
+  where `x` and `y` are both zero, as in a quadratic form `dot(x, A, x)`, `A * x` in the stored zeros of a sparse vector
+  `x`, and `mul!(C, c, s * I, α, β)` at `s == 0`. The values stay as Julia computes them, also if `A` has an `Inf` or `NaN`
+  beside a zero of `B`: that term has no part in the value or in the derivative. A zero in a `Const` factor is still left
+  out, so it costs no time; a zero in an active factor now takes the time of any other entry. On Julia 1.11, `dot(x, A, y)`
+  with a symmetric sparse `A` stays as it is: Julia itself leaves out too many terms there, so the value is wrong too if
+  only one of `x` and `y` is zero in a place. Write `dot(x, A * y)`. Check for `zero_factor_slopes` with
+  `Enzyme.has_dogfood_repair`.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another
@@ -131,6 +175,10 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the arrays of such a broadcast in a stack slot that it clears first, and Enzyme did not know that the slot holds
   references. Enzyme can still print "Cannot deduce type of store" or "of load" with that option off. Check for
   `cleared_reference_slots` with `Enzyme.has_dogfood_repair`.
+- With `Enzyme.API.strictAliasing!(false)` and `--check-bounds=yes`, which `Pkg.test` uses by default, Reverse could stop on
+  Julia 1.12 with an `EnzymeNoTypeError` ("Cannot deduce type of phi"), or crash while it wrote that message. This happened
+  for a sum over an array that a loop took out of a tuple, such as `for out in (a, b)`. Check for `indexed_tuple_reloads`
+  with `Enzyme.has_dogfood_repair`.
 - A Reverse gradient of a loop that starts from a `Const` array and goes on with `Duplicated` buffers no longer allocates on
   each call after the first, as in `state = initial; for k in 1:n; out = buffers[k]; step!(out, state, x); state = out; end`.
   Static activity made a new zero-filled copy of `initial` on each call as its shadow. If the function only reads `initial`,
@@ -153,6 +201,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   assigned inside the `try`, or if the function also reads it from a `Vector{Any}`, or
   from a list or an object that it made itself. On Julia 1.10, this also happens if the
   array comes in a struct that another function returned.
+- Reverse no longer copies a `Const` array on every call because another call of the same function passes active data in its
+  place, also if that function calls itself, as `Base.mapreduce_impl` does. A loop that sums `abs2(X[i, j] - m[i, j])` for
+  each column with `mapreduce_impl`, called once with `X` and `m` and elsewhere with the two exchanged, made a zero-filled
+  copy of the whole constant matrix for each column, even where the second call never ran. The gradient was right. The calls
+  that pass constant data are now differentiated through a copy of the function that calls itself. Check for
+  `recursive_constant_callers` with `Enzyme.has_dogfood_repair`.
 - Reverse keeps calls that can throw inside the `try`, even when only the primal needs
   their return value. The function's own exception used to escape (`calls_in_try`).
 - Forward and Reverse raise `EnzymeExceptionPayloadError` on direct reads of potentially
@@ -301,6 +355,30 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   the function also tests the bits of a `Float32` and a `Float64`. On Julia 1.12 a bounds
   check could then cause `IllegalTypeAnalysisException` even for an index in bounds.
   Check for `mixed_float_integer_stores` with `Enzyme.has_dogfood_repair`.
+- Forward now gives right derivatives after a copy from a constant array of plain structs whose numbers follow an
+  integer or have several types, for example `copyto!(a, b)` with a `Const` array `b` of
+  `struct S; n::Int; x::Float64; end`. If the count was known only at run time, it took the numbers in `b` for derivatives
+  without an error. With runtime activity, `copyto!` inside one array of such structs no longer stops with an
+  `EnzymeNoTypeError`. Reverse was right. `copyto!` and slices now copy these arrays field by field in Forward too.
+  Check for `mixed_number_forward_copies` with `Enzyme.has_dogfood_repair`.
+  - Structs with a raw pointer (`Ptr`) beside a number are copied as before: Forward still gives a wrong derivative
+    without an error if they come from a constant array and the count is known only at run time.
+- Several C and C++ derivatives need the new libEnzyme build. Use `Enzyme.has_dogfood_repair` to check for each repair.
+  - In C and C++, Reverse through `a[i] = b[j]` could lose the derivatives of the numbers in a struct that also has an
+    integer or a pointer, such as `struct { double v[3]; int id; }`, when both indices were known only at run time.
+    Forward could take the numbers of a constant `b` for derivatives (`indexed_record_copies`). A struct that also has
+    an array of pointers or integers, a union or plain bytes can still give a wrong derivative without a warning.
+    So can a `memcpy` of an array of structs whose length is known only at run time: it counts as a copy of whatever
+    the first field is.
+  - Split Forward in C and C++ keeps the shadow of a buffer in the loop iteration that allocates and frees
+    it (`split_forward_buffers`). When the function fills the buffer and then overwrites it with zeros or
+    constant data, the old numbers no longer contribute to the derivative (`split_forward_constants`).
+    They still do, without a warning, if only the caller fills the buffer, if a nested loop fills a matrix, or if a
+    loop fills one field of an array of structs.
+  - On LLVM 15, optimization could turn several derivatives computed together into zeros if the original
+    function accessed memory only through its arguments (`batch_argument_memory`).
+  - Split Forward reports an unsupported indirect call when a callback passes its own address to another
+    function. The compiler could abort while building the callback table (`split_callback_diagnostic`).
 - A new libEnzyme repairs these faults. Check for each with `Enzyme.has_dogfood_repair`. They need the libEnzyme build that this
   version declares.
   - On Julia 1.10, Reverse now updates the correct array when a recursive call swaps two arguments and returns one of them

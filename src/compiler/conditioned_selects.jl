@@ -147,6 +147,9 @@ function finite_select_values(@nospecialize(root::LLVM.Value))
             else
                 return nothing
             end
+        elseif value isa LLVM.ConstantStruct && !isempty(path)
+            # `ret { ptr, i8 } { ptr null, i8 2 }`: Julia returns a union's number in its slot.
+            push!(todo, (value.operands[Int(path[1]) + 1], drop_select_prefix(path, 1)))
         elseif value isa LLVM.CallInst && value.called_operand isa LLVM.Function
             fn = value.called_operand
             fn.linkage in (LLVM.API.LLVMInternalLinkage, LLVM.API.LLVMPrivateLinkage) || return nothing
@@ -202,6 +205,8 @@ function cached_select_condition(@nospecialize(target), @nospecialize(condition)
 end
 
 function known_condition_at_use(@nospecialize(condition), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs)
+    # The condition of a select that this pass has already decided.
+    condition isa LLVM.ConstantInt && return convert(Bool, condition)
     selected = local_condition === nothing ? nothing :
         cached_select_condition(condition, local_condition, local_taken, domains, proofs)
     if selected === nothing
@@ -690,6 +695,42 @@ function reoperand_conditioned_value!(builder, @nospecialize(inst::LLVM.Instruct
     return clone
 end
 
+# The integer whose bits `value` holds at their own places, and a mask of these bits; `nothing` if `value` has
+# none of the forms that SROA gives to a part of a number: `x & mask`, its low bits cut off and widened again, and
+# its high bits shifted down and up again.
+function number_part(@nospecialize(value::LLVM.Value))
+    value isa LLVM.Instruction && value.value_type isa LLVM.IntegerType && value.value_type.width <= 64 || return nothing
+    if value isa LLVM.ZExtInst
+        low = value.operands[1]
+        low isa LLVM.TruncInst && low.operands[1].value_type == value.value_type || return nothing
+        return low.operands[1], (UInt64(1) << low.value_type.width) - UInt64(1)
+    end
+    LLVM.API.LLVMIsABinaryOperator(value) != C_NULL && value.operands[2] isa LLVM.ConstantInt || return nothing
+    opcode = LLVM.API.LLVMGetInstructionOpcode(value)
+    bits = convert(UInt64, value.operands[2])
+    opcode == LLVM.API.LLVMAnd && return value.operands[1], bits
+    opcode == LLVM.API.LLVMShl && bits < value.value_type.width || return nothing
+    high = value.operands[1]
+    if high isa LLVM.ZExtInst && high.operands[1] isa LLVM.TruncInst
+        high.operands[1].value_type.width + bits == value.value_type.width || return nothing
+        high = high.operands[1].operands[1]
+    end
+    high isa LLVM.Instruction && high.value_type == value.value_type &&
+        LLVM.API.LLVMGetInstructionOpcode(high) == LLVM.API.LLVMLShr &&
+        high.operands[2] isa LLVM.ConstantInt && convert(UInt64, high.operands[2]) == bits || return nothing
+    return high.operands[1], ~((UInt64(1) << bits) - UInt64(1))
+end
+
+# `inst`, or the number that it puts together again from all of its bits.
+function joined_number(@nospecialize(inst::LLVM.Instruction))
+    LLVM.API.LLVMGetInstructionOpcode(inst) == LLVM.API.LLVMOr || return inst
+    a = number_part(inst.operands[1])
+    b = number_part(inst.operands[2])
+    (a === nothing || b === nothing || a[1] != b[1]) && return inst
+    every = typemax(UInt64) >> (64 - inst.value_type.width)
+    return (a[2] | b[2]) & every == every ? a[1] : inst
+end
+
 function specialize_conditioned_select!(builder, @nospecialize(value), @nospecialize(user), @nospecialize(local_condition), local_taken::Bool, tree, tests, domains, proofs, phis, edge_phis, depth::Int = 8)
     depth == 0 && return value
     if value.value_type == LLVM.Int1Type() && !(value isa LLVM.ConstantInt)
@@ -736,7 +777,9 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
             push!(operands, replacement)
         end
         changed || return value
-        return reoperand_conditioned_value!(builder, value, operands)
+        # SROA splits the slot of a union at the end of a smaller member. Under the condition, both parts can come
+        # from one number (repair `emptied_union_slots`).
+        return joined_number(reoperand_conditioned_value!(builder, value, operands))
     end
     return value
 end
@@ -809,6 +852,21 @@ function split_conditioned_select_loads!(original_instructions, tree, tests, dom
     return split
 end
 
+# A select whose condition this pass has replaced by a constant is one of its two values. Left as
+# `select i1 false, box, slot`, it would still merge the types and the activity of both, and no
+# later pass would find the test that decided it. DCE removes the select itself.
+function replace_decided_selects!(instructions::Vector{LLVM.Instruction})
+    for inst in instructions
+        inst isa LLVM.SelectInst || continue
+        condition = inst.operands[1]
+        condition isa LLVM.ConstantInt || continue
+        chosen = inst.operands[convert(Bool, condition) ? 2 : 3]
+        # A select can only name itself in code that never runs.
+        chosen == inst || LLVM.replace_uses!(inst, chosen)
+    end
+    return nothing
+end
+
 # Returns how many loads it put back on a branch (only with `split_loads`, and
 # then nothing else was done: the caller runs it again on the new blocks), how
 # many operands it specialized, and whether a branch condition became a constant.
@@ -865,6 +923,7 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool, enz
             changed += 1
         end
     end
+    changed == 0 || replace_decided_selects!(original_instructions)
     dispose(builder)
     tree === nothing || dispose(tree)
     return (0, changed, cfg_changed)

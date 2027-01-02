@@ -55,6 +55,10 @@ function tm_loop(u, x, n)
     return s
 end
 
+# Here `E` can also be `nothing`, so that LLVM knows of one of the three types only that the object never has it.
+tm_either(::Nothing, x) = 5.0 * x[2]
+tm_maybe(u, x, n) = tm_either(iszero(x[1]) ? nothing : Diagonal(u) .+ Float64(n & 0), x)
+
 tm_u() = [1.0, 2.0]
 function tm_gradient(::Val{:reverse}, f, x)
     du = zeros(2)
@@ -74,13 +78,14 @@ end
 tm_gradient(::Val{:forward}, f, x) =
     [autodiff(Forward, Const(f), Duplicated(tm_u(), Float64.(1:2 .== i)), Const(x), Const(1))[1] for i in 1:2]
 
-# On Julia 1.10, LLVM makes one `switch` of the two tests, which `type_tests` does not read: Enzyme still stops with an error.
-VERSION >= v"1.11-" && @testset "a tested object of two types passed on as one" begin
+# On Julia 1.10, LLVM makes one `switch` of the tests for both types.
+@testset "a tested object of two types passed on as one" begin
     @testset "$f $x $mode" for (f, x, right) in (
                 (tm_only, [3.0, 4.0], [57.0, 76.0]),
                 (tm_new, [0.0, 4.0], [0.0, 76.0]), (tm_new, [1.0, 4.0], [72.0, 126.0]), (tm_new, [1.0, 2.0], [120.0, 165.0]),
                 (tm_read, [0.0, 4.0], [0.0, 76.0]), (tm_read, [1.0, 4.0], [36.0, 63.0]),
                 (tm_loop, [0.0, 4.0], [144.0, 220.0]), (tm_loop, [1.0, 2.0], [168.0, 258.0]),
+                (tm_maybe, [0.0, 4.0], [0.0, 0.0]), (tm_maybe, [1.0, 4.0], [19.0, 76.0]),
             ), mode in (:reverse, :thunk, :forward)
         @test tm_gradient(Val(mode), f, x) ≈ right
     end
@@ -157,6 +162,93 @@ end
         @test [value for (value, _) in insts["again"].incoming] == [taken("yes"), taken("no")]
         # There is nothing left to do.
         @test Enzyme.Compiler.narrow_tested_merges!(mod, nothing) == 0
+    end
+end
+
+# The same where LLVM has made one `switch` of several tests, whose cases are the tags of the types: the address, or a small
+# number for some. `%two` runs for a `Nothing` and for an empty tuple.
+function tm_switch(cases)
+    typed = LLVM.supports_typed_pointers(LLVM.context())
+    tracked = typed ? "{} addrspace(10)*" : "ptr addrspace(10)"
+    return parse(
+        LLVM.Module, """
+        @jl_nothing = external addrspace(10) global {}
+        @jl_true = external addrspace(10) global {}
+        @jl_emptytuple = external addrspace(10) global {}
+        declare $tracked @julia.typeof($tracked)
+        declare void @take($tracked)
+        define void @test($tracked %unknown, i64 %which) {
+        entry:
+            switch i64 %which, label %a [ i64 1, label %b i64 2, label %c i64 3, label %d ]
+        a:
+            br label %merge
+        b:
+            br label %merge
+        c:
+            br label %merge
+        d:
+            br label %merge
+        merge:
+            %object = phi $tracked [ @jl_nothing, %a ], [ @jl_true, %b ], [ @jl_emptytuple, %c ], [ %unknown, %d ]
+            %tag = call $tracked @julia.typeof($tracked %object)
+            %address = ptrtoint $tracked %tag to i64
+            switch i64 %address, label %neither [ $(join(("i64 $tag, label %$block" for (tag, block) in cases), " ")) ]
+        one:
+            call void @take($tracked %object)
+            br label %join
+        two:
+            call void @take($tracked %object)
+            br label %join
+        neither:
+            call void @take($tracked %object)
+            br label %join
+        join:
+            call void @take($tracked %object)
+            ret void
+        }
+        """
+    )
+end
+
+@testset "each reader gets the objects that a switch leaves" begin
+    tag(T) = Enzyme.Compiler.type_test_tag(T)
+    # The compilation knows the addresses of the objects that the code held before LLVM changed it.
+    function context(types...)
+        enzyme_ctx = Enzyme.Compiler.EnzymeContext(Base.get_world_counter())
+        append!(enzyme_ctx.literal_objects, sort!(UInt[UInt(Enzyme.unsafe_to_pointer(T)) for T in types]))
+        return enzyme_ctx
+    end
+    every = ["jl_nothing", "jl_true", "jl_emptytuple", "unknown"]
+    function taken(mod, name)
+        block = only(bb for bb in mod.functions["test"].blocks if bb.name == name)
+        passed = first(inst for inst in block.instructions if inst isa LLVM.CallInst).operands[1]
+        return String[value.name for (value, _) in passed.incoming if !(value isa LLVM.Constant && LLVM.isnull(value))]
+    end
+    cases = [(tag(Bool), "one"), (tag(Nothing), "two"), (tag(Tuple{}), "two")]
+    LLVM.Context() do _
+        mod = tm_switch(cases)
+        @test Enzyme.Compiler.narrow_tested_merges!(mod, context(Bool, Nothing, Tuple{})) == 3
+        LLVM.verify(mod)
+        @test taken(mod, "one") == ["jl_true", "unknown"]
+        @test taken(mod, "two") == ["jl_nothing", "jl_emptytuple", "unknown"]
+        @test taken(mod, "neither") == ["unknown"]
+        @test taken(mod, "join") == every
+
+        # A case can go where the code goes for all other types. That block is left with the types of the other cases excluded.
+        mod = tm_switch([(tag(Bool), "neither"), (tag(Nothing), "two"), (tag(Float64), "one")])
+        @test Enzyme.Compiler.narrow_tested_merges!(mod, context(Bool, Nothing, Float64)) == 3
+        LLVM.verify(mod)
+        @test taken(mod, "one") == ["unknown"]
+        @test taken(mod, "two") == ["jl_nothing", "unknown"]
+        @test taken(mod, "neither") == ["jl_true", "jl_emptytuple", "unknown"]
+
+        # There is no object at the address 4112, and nothing reads it. Any object may reach the block of that case.
+        mod = tm_switch([(tag(Bool), "one"), (tag(Nothing), "two"), (4112, "two")])
+        @test Enzyme.Compiler.narrow_tested_merges!(mod, context(Bool, Nothing)) == 2
+        LLVM.verify(mod)
+        @test taken(mod, "one") == ["jl_true", "unknown"]
+        @test taken(mod, "two") == every
+        @test taken(mod, "neither") == ["jl_emptytuple", "unknown"]
     end
 end
 
