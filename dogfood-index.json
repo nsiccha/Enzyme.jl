@@ -3,14 +3,14 @@
   "line": {
     "repo": "nsiccha/Enzyme.jl",
     "ref": "dogfood",
-    "sha": "4455442e5af5e10410755e6533f985e164b402b9"
+    "sha": "00c42eae074eabbe8ee9a53e52e65d3de96e7617"
   },
   "upstream": {
     "repo": "EnzymeAD/Enzyme.jl",
     "ref": "main",
     "sha": "9b23895274e8383ab5aa796b940d764df11ab85e"
   },
-  "prepared_at": "2027-01-02T09:32:17Z",
+  "prepared_at": "2027-01-02T10:14:47Z",
   "problems": [
     {
       "id": "nodecayed-parent-fold",
