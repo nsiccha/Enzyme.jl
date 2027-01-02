@@ -402,7 +402,8 @@ function check_caught_reads!(reads::Vector{LLVM.Value}, checked::Set{LLVM.Functi
             for use in ptr.uses
                 user = use.user
                 if isa(user, LLVM.LoadInst) || isa(user, LLVM.BitCastInst)
-                    if is_float_data(user.value_type) || moves_number(user)
+                    if is_float_data(user.value_type) || moves_number(user) ||
+                            isa(user.value_type, LLVM.IntegerType) && loads_number_bits(user)
                         position!(builder, LLVM.before(user))
                         object = array === nothing ? nothing : pointed_object(ptr)
                         lost = object === nothing ? LLVM.ConstantInt(LLVM.Int1Type(), 1) :

@@ -249,3 +249,84 @@ end
 @testset "no number of a small error: $f" for f in (fer_counts_small, fer_prints_small)
     @test only(autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))) == 0
 end
+
+# Memory that a helper makes, and into which it puts the error or a part of it, or else what another function writes there.
+@noinline fer_sets_squares!(r, x) = (r[] = x .* x; nothing)
+@noinline fer_squares!(y, x) = (y .= x .* x; nothing)
+@noinline function fer_ref_value(x, failed)
+    r = Ref{Any}()
+    failed ? (r[] = fer_fetched()) : fer_sets_squares!(r, x)
+    return r[]
+end
+@noinline function fer_called_array(x, failed)
+    y = similar(x)
+    failed ? copyto!(y, (fer_fetched()::FERBoth).a) : fer_squares!(y, x)
+    return y
+end
+@noinline function fer_filled_array(x, failed)
+    y = similar(x)
+    if failed
+        copyto!(y, (fer_fetched()::FERBoth).a)
+    else
+        for i in eachindex(x)
+            y[i] = x[i] * x[i]
+        end
+    end
+    return y
+end
+struct FERState
+    u::Vector{Float64}
+end
+struct FERStateError <: Exception
+    state::FERState
+end
+@noinline fer_state(x, failed) = failed ? (fer_fetched()::FERStateError).state : FERState(x .* x)
+function fer_shared_memory(x, get)
+    v = try
+        x[1] > 100 && throw(get === fer_state ? FERStateError(FERState(x)) : FERBoth(x, x, x[1], 2))
+        get(x, false)
+    catch
+        get(x, true)
+    end
+    return v isa FERState ? 3 * v.u[1] : v isa Vector{Float64} ? 3 * v[1] : v isa FERBoth ? v.x : 0.0
+end
+
+@testset "memory for a part of an error or for something else: $get" for get in (
+        fer_ref_value, fer_called_array, fer_filled_array, fer_state,
+    )
+    dx = [0.0, 0.0]
+    autodiff(Reverse, fer_shared_memory, Active, Duplicated([2.0, 3.0], dx), Const(get))
+    @test dx == [12.0, 0.0]
+    @test_throws FERNoDerivative autodiff(Reverse, fer_shared_memory, Active, Duplicated([101.0, 3.0], dx), Const(get))
+end
+
+# Tuples and structs that Julia makes of a part of unknown type, another shape of an array, and functions with a custom rule.
+struct FEROutcome
+    v::Any
+end
+@noinline fer_tuple() = (err = fer_fetched(); (err.x, err.n))
+@noinline fer_outcome() = (err = fer_fetched(); FEROutcome(err isa FERBoth ? err : 0.0))
+@noinline fer_reads_tuple() = fer_tuple()[1]::Float64
+@noinline fer_reads_outcome() = fer_outcome().v.x::Float64
+@noinline fer_reads_copy() = deepcopy((fer_fetched()::FERBoth).a)[1]
+@noinline fer_reads_reshaped() = vec(reshape((fer_fetched()::FERBoth).a, 1, :))[1]
+@noinline fer_solves() = (a = (fer_fetched()::FERBoth).a; ([a[1] > 0 1.0; 0.0 1.0] \ a)[2])
+
+@testset "a helper returns a number that it gets in another way: $helper" for helper in (
+        fer_reads_tuple, fer_reads_outcome, fer_reads_copy, fer_reads_reshaped, fer_solves,
+    )
+    @test_throws FERError fer_reverse(Reverse, fer_returns, helper)
+    @test_throws FERError fer_forward(fer_returns, helper)
+end
+
+@noinline fer_is_finite() = isfinite((fer_fetched()::FERBoth).x) ? 1 : 2
+@noinline fer_is_small() = abs((fer_fetched()::FERBoth).x) > 100 ? 2 : 1
+@noinline fer_has_large() = maximum((fer_fetched()::FERBoth).a) > 100 ? 2 : 1
+@noinline fer_rounds() = (round(Int, (fer_fetched()::FERBoth).x); 1)
+
+@testset "a helper only computes with a number to compare it: $helper" for helper in (
+        fer_is_finite, fer_is_small, fer_has_large, fer_rounds,
+    )
+    @test fer_reverse(Reverse, fer_looks, helper) == 1
+    @test fer_forward(fer_looks, helper) == 1
+end

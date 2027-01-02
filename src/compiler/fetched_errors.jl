@@ -19,7 +19,7 @@ What `check_fetched_reads!` found: where the program has the list of caught erro
 `held` are such a part, or point to memory that has some at the offsets there. Those in `mixed` can have something else, too.
 The functions in `returning` return a part. `copies` has those made of helpers that the rest of the program calls, too, and
 `todo` the functions to look at. A number is read by the instructions in `reads`, from the value there, and the ones in
-`handed` hand on a value that may be one.
+`handed` hand on a value that may be one. Those in `merged` put one where the program can also put something else.
 """
 struct FetchedErrorWalk
     mod::LLVM.Module
@@ -31,6 +31,7 @@ struct FetchedErrorWalk
     todo::Vector{LLVM.Function}
     reads::Dict{LLVM.Instruction, LLVM.Value}
     handed::Set{Tuple{LLVM.Instruction, LLVM.Value}}
+    merged::Set{Tuple{LLVM.Instruction, LLVM.Value}}
 end
 
 # Check each number that the program reads from what `current_exceptions()` returns. Adds the functions with a check to `checked`.
@@ -38,7 +39,7 @@ function check_fetched_reads!(mod::LLVM.Module, primalf::LLVM.Function, checked:
     walk = FetchedErrorWalk(
         mod, primalf, Dict{LLVM.Value, Vector{UnitRange{Int}}}(), Set{LLVM.Value}(), Set{LLVM.Function}(),
         Dict{LLVM.Function, LLVM.Function}(), LLVM.Function[], Dict{LLVM.Instruction, LLVM.Value}(),
-        Set{Tuple{LLVM.Instruction, LLVM.Value}}(),
+        Set{Tuple{LLVM.Instruction, LLVM.Value}}(), Set{Tuple{LLVM.Instruction, LLVM.Value}}(),
     )
     for read in runtime_functions(mod, CAUGHT_STACK_READS), u in read.uses
         isa(u.user, LLVM.CallInst) || continue
@@ -49,7 +50,7 @@ function check_fetched_reads!(mod::LLVM.Module, primalf::LLVM.Function, checked:
         follow_fetched!(walk, pop!(walk.todo))
     end
     note_mixed!(walk)
-    (isempty(walk.reads) && isempty(walk.handed)) && return nothing
+    isempty(walk.reads) && isempty(walk.handed) && isempty(walk.merged) && return nothing
     flags = Dict{LLVM.Value, LLVM.Value}()
     kept = Set{LLVM.Function}()
     @dispose builder = LLVM.IRBuilder() begin
@@ -60,10 +61,10 @@ function check_fetched_reads!(mod::LLVM.Module, primalf::LLVM.Function, checked:
             push!(checked, inst.parent.parent)
             keep_raising_calls!(inst.parent.parent, kept)
         end
-        for (inst, val) in walk.handed
+        for (sites, check) in ((walk.handed, check_fetched_part), (walk.merged, check_merged_part)), (inst, val) in sites
             flag = fetched_flag!(walk, builder, val, flags)
             position!(builder, LLVM.before(inst))
-            call_part_check!(builder, flag, val)
+            call_part_check!(builder, flag, val, check)
             push!(checked, inst.parent.parent)
             keep_raising_calls!(inst.parent.parent, kept)
         end
@@ -202,15 +203,16 @@ function note_fetched_store!(walk::FetchedErrorWalk, store::LLVM.StoreInst)::Not
         note_held!(walk, holder, at:(at + Int(LLVM.storage_size(walk.mod.datalayout, val.value_type)) - 1))
     else
         # Such as an array that gets the error with `push!`.
-        object = pointed_object(ptr)
-        object !== nothing && is_made_memory(object) && note_held!(walk, object, ALL_OFFSETS)
+        for memory in made_memories(walk, pointed_object(ptr))
+            note_held!(walk, memory, ALL_OFFSETS)
+        end
     end
     return nothing
 end
 
 # Whether `inst` loads a number, or makes one of the bits that it loaded.
 reads_number(@nospecialize(inst::LLVM.Value))::Bool =
-    isa(inst, LLVM.LoadInst) ? holds_float(inst.value_type) || moves_number(inst) :
+    isa(inst, LLVM.LoadInst) ? holds_float(inst.value_type) || loads_number_bits(inst) :
     isa(inst, LLVM.BitCastInst) && is_float_data(inst.value_type) && isa(inst.operands[1].value_type, LLVM.IntegerType)
 
 # Whether the program only compares the number `val`, or hands it to functions that write a text about it. The blocks in `dead`
@@ -221,15 +223,16 @@ function is_number_reported(@nospecialize(val::LLVM.Value), dead::Set{LLVM.Basic
     for u in val.uses
         user = u.user
         isa(user, LLVM.Instruction) || return false
-        (user.parent in dead || isa(user, LLVM.FCmpInst)) && continue
+        # A whole number that it is rounded to has no derivative.
+        (user.parent in dead || isa(user, Union{LLVM.FCmpInst, LLVM.ICmpInst, LLVM.FPToSIInst, LLVM.FPToUIInst})) && continue
         if isa(user, LLVM.StoreInst)
             # Such as the box of a number, which a function of an unknown type gets.
             holder, _ = constant_field_pointer(user.operands[2])
             (is_stack_slot(holder) || is_fresh_object(holder)) && !is_loaded_from(holder) &&
                 only_reported(holder, true, dead, Set{LLVM.Value}()) || return false
         elseif isa(user, LLVM.CallInst)
-            writes_message(user) || return false
-        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+            writes_message(user) || makes_number(user) && is_number_reported(user, dead, seen) || return false
+        elseif isa(user, LLVM.BitCastInst) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) || is_arithmetic(user) ||
                 isa(user, LLVM.InsertValueInst) || isa(user, LLVM.ExtractValueInst)
             is_number_reported(user, dead, seen) || return false
         elseif isa(user, LLVM.RetInst)
@@ -244,6 +247,20 @@ function is_number_reported(@nospecialize(val::LLVM.Value), dead::Set{LLVM.Basic
         end
     end
     return true
+end
+
+const NUMBER_OPERATIONS = (
+    LLVM.Opcode.FAdd, LLVM.Opcode.FSub, LLVM.Opcode.FMul, LLVM.Opcode.FDiv, LLVM.Opcode.FRem, LLVM.Opcode.FNeg,
+    LLVM.Opcode.FPExt, LLVM.Opcode.FPTrunc,
+)
+
+is_arithmetic(inst::LLVM.Instruction)::Bool = inst.opcode in NUMBER_OPERATIONS
+
+# Whether `call` only makes a number of others, with a function of LLVM such as `llvm.fabs`, or one of a mathematics library.
+function makes_number(call::LLVM.CallInst)::Bool
+    callee = call.called_operand
+    return is_float_data(call.value_type) && isa(callee, LLVM.Function) &&
+        (startswith(callee.name, "llvm.") || is_number_function(callee))
 end
 
 # Whether the function loads something from the memory that `ptr` points into, which may be a number.
@@ -273,7 +290,17 @@ function follow_fetched_call!(walk::FetchedErrorWalk, call::LLVM.CallInst)::Noth
         return nothing
     end
     has_body || return note_foreign_reads!(walk, call)
-    (custom_rule_callee(callee) || returns_exceptions(callee)) && return nothing
+    returns_exceptions(callee) && return nothing
+    if custom_rule_callee(callee)
+        for arg in call.arguments
+            if arg.value_type == object_type()
+                from_fetched(walk, arg) && push!(walk.handed, (call, arg))
+            elseif !isempty(held_parts(walk, arg))
+                note_read_memory!(walk, call, arg)
+            end
+        end
+        return nothing
+    end
     passed = Vector{UnitRange{Int}}[]
     for arg in call.arguments
         push!(passed, held_parts(walk, arg))
@@ -337,14 +364,62 @@ function follow_fetched_copy!(walk::FetchedErrorWalk, copy::LLVM.CallInst)::Noth
             isempty(part) || note_held!(walk, holder, part)
         end
     else
-        made = addressed_object(copy.arguments[1])
-        if made !== nothing && is_made_memory(made)
-            note_held!(walk, made, ALL_OFFSETS)
-        else
-            note_read_memory!(walk, copy, from)
+        made = made_memories(walk, addressed_object(copy.arguments[1]))
+        for memory in made
+            note_held!(walk, memory, ALL_OFFSETS)
         end
+        isempty(made) && note_read_memory!(walk, copy, from)
     end
     return nothing
+end
+
+# The memory that the function makes which `object` can be, or the array that the function makes and that has it. Julia 1.12 makes
+# none for an empty array, but takes that which all such arrays share. None if it can also be something else.
+function made_memories(
+        walk::FetchedErrorWalk, object::Union{Nothing, LLVM.Value}, seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Vector{LLVM.Value}
+    made = LLVM.Value[]
+    object === nothing && return made
+    todo = LLVM.Value[object]
+    while !isempty(todo)
+        val = pop!(todo)
+        val in seen && continue
+        push!(seen, val)
+        if isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
+            append!(todo, merged_values(val))
+        elseif is_made_memory(val)
+            push!(made, val)
+        elseif isa(val, LLVM.LoadInst)
+            array = pointed_object(val.operands[1])
+            array !== nothing && owns_memory(walk, array, seen) || return empty!(made)
+            push!(made, array)
+        elseif !is_shared_empty(val)
+            return empty!(made)
+        end
+    end
+    return made
+end
+
+# Whether the function makes the array `val`, and all the memory that it puts there itself. Else the array can share it with
+# another one, such as the result of `reshape`.
+function owns_memory(walk::FetchedErrorWalk, val::LLVM.Value, seen::Set{LLVM.Value})::Bool
+    is_fresh_object(val) || return false
+    for entry in slot_entries(walk, val)
+        entry.copied && return false
+        entry.from.value_type == object_type() && !(entry.from in seen) || continue
+        is_shared_empty(entry.from) || !isempty(made_memories(walk, entry.from, seen)) || return false
+    end
+    return true
+end
+
+# Whether `val` is the memory that all empty arrays of a type share, or an address in it.
+function is_shared_empty(@nospecialize(val::LLVM.Value))::Bool
+    isa(val, LLVM.Constant) || return false
+    while isa(val, LLVM.ConstantExpr) && val.opcode in (LLVM.Opcode.GetElementPtr, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.BitCast)
+        val = val.operands[1]
+    end
+    known, object = absint(val, enzyme_context())
+    return known && is_memory_object(object) && isempty(object)
 end
 
 # Functions that compare an object, or ask for its type or size or for a part of it (`PART_FUNCTIONS`). What they return has no
@@ -496,7 +571,7 @@ function fetched_kind(walk::FetchedErrorWalk, @nospecialize(val::LLVM.Value), se
         end
         met && return 0x00
     elseif isa(val, LLVM.Constant)
-        (isa(val, LLVM.UndefValue) || LLVM.isnull(val)) && return 0x00
+        (isa(val, LLVM.UndefValue) || isa(val, LLVM.PoisonValue) || LLVM.isnull(val) || is_shared_empty(val)) && return 0x00
     end
     return FROM_ELSEWHERE
 end
@@ -507,6 +582,9 @@ held_kind(walk::FetchedErrorWalk, holder::LLVM.Value)::UInt8 = holder in walk.mi
 is_same_part(@nospecialize(val::LLVM.Value))::Bool =
     isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
     isa(val, LLVM.ExtractValueInst) || isa(val, LLVM.FreezeInst) || isa(val, LLVM.IntToPtrInst) || isa(val, LLVM.PtrToIntInst)
+
+# The functions of Julia that put objects into a new tuple or struct.
+const OBJECT_BUILDERS = ("jl_f_tuple", "jl_new_structv")
 
 # The arguments of `call` of which it may return a part or a copy, or an address in one.
 function part_sources(call::LLVM.CallInst)::Vector{LLVM.Value}
@@ -519,9 +597,11 @@ function part_sources(call::LLVM.CallInst)::Vector{LLVM.Value}
         name == "julia.gc_loaded" && push!(sources, call.arguments[1])
         return sources
     end
-    if rule_dispatch_operands(call) !== nothing || name in BUILTIN_CALLS
+    if runtime_callee_name(call) in OBJECT_BUILDERS
+        return append!(sources, call.arguments[3:end])
+    elseif rule_dispatch_operands(call) !== nothing || name in BUILTIN_CALLS
         reads_part(call) && asks_about_object(call) || return sources
-    elseif !(reads_part(call) || name in ARRAY_COPIES || is_address_call(call))
+    elseif !(reads_part(call) || name in ARRAY_COPIES || public_runtime_name(name) == "jl_reshape_array" || is_address_call(call))
         return sources
     end
     for arg in call.arguments
@@ -537,6 +617,11 @@ function note_mixed!(walk::FetchedErrorWalk)::Nothing
         found = false
         for val in keys(walk.held)
             val in walk.mixed && continue
+            if is_made_memory(val) && is_written_elsewhere(val)
+                push!(walk.mixed, val)
+                found = true
+                continue
+            end
             for (_, from) in held_sources(walk, val)
                 (haskey(walk.held, from) ? held_kind(walk, from) : fetched_kind(walk, from)) & FROM_ELSEWHERE == 0 && continue
                 push!(walk.mixed, val)
@@ -549,8 +634,8 @@ function note_mixed!(walk::FetchedErrorWalk)::Nothing
         from_fetched(walk, from) || continue
         if isa(inst, LLVM.CallInst) && is_block_copy(inst)
             note_read_memory!(walk, inst, from)
-        elseif from.value_type == object_type() || is_boxed_union(from.value_type)
-            push!(walk.handed, (inst, from))
+        elseif has_objects(from.value_type)
+            push!(walk.merged, (inst, from))
         end
     end
     return nothing
@@ -570,8 +655,8 @@ function held_sources(walk::FetchedErrorWalk, val::LLVM.Value)::Vector{Tuple{LLV
             push!(sources, (call, ALL_OFFSETS in ranges ? arg : held_memory(walk, arg)))
         end
     elseif isa(val, LLVM.CallInst) && !is_made_memory(val) && !is_stack_slot(val)
-        callee = val.called_operand::LLVM.Function
-        returns_exceptions(callee) && return sources
+        callee = val.called_operand
+        isa(callee, LLVM.Function) && !returns_exceptions(callee) || return sources
         for bb in callee.blocks
             ret = bb.terminator
             isa(ret, LLVM.RetInst) && push!(sources, (ret, ret.operands[1]))
@@ -589,12 +674,13 @@ function held_sources(walk::FetchedErrorWalk, val::LLVM.Value)::Vector{Tuple{LLV
             call = u.user
             isa(call, LLVM.CallInst) && differentiates_body(call.called_operand) || continue
             for (i, param) in enumerate(call.called_operand.parameters)
-                call.arguments[i] == val && param in walk.mixed && is_result_slot(param) && push!(sources, (call, param))
+                call.arguments[i] == val && is_result_slot(param) && (param in walk.mixed || !haskey(walk.held, param)) &&
+                    push!(sources, (call, param))
             end
         end
         is_made_memory(val) || return sources
         for bb in fn.blocks, inst in bb.instructions
-            if isa(inst, LLVM.StoreInst) && holds_pointer(inst.operands[1].value_type)
+            if isa(inst, LLVM.StoreInst)
                 first(constant_field_pointer(inst.operands[2])) != val && pointed_object(inst.operands[2]) == val &&
                     push!(sources, (inst, inst.operands[1]))
             elseif isa(inst, LLVM.CallInst) && is_block_copy(inst)
@@ -604,6 +690,51 @@ function held_sources(walk::FetchedErrorWalk, val::LLVM.Value)::Vector{Tuple{LLV
         end
     end
     return sources
+end
+
+# Whether other code may write into `memory`, which the function makes: a call gets it, or memory that the function did not make.
+function is_written_elsewhere(memory::LLVM.Value)::Bool
+    todo = LLVM.Value[memory]
+    seen = Set{LLVM.Value}()
+    while !isempty(todo)
+        ptr = pop!(todo)
+        ptr in seen && continue
+        push!(seen, ptr)
+        for u in ptr.uses
+            user = u.user
+            if isa(user, LLVM.StoreInst)
+                user.operands[1] == ptr || continue
+                holder = pointed_object(user.operands[2])
+                holder !== nothing && is_fresh_object(holder) || return true
+                push!(todo, holder)
+            elseif isa(user, LLVM.CallInst)
+                may_write_into(user, ptr) && return true
+            elseif is_same_part(user) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
+                    isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType) && user.value_type != object_type()
+                # A pointer that is no object is the address of the elements.
+                push!(todo, user)
+            end
+        end
+    end
+    return false
+end
+
+# Whether `call` may write something else into the memory at `ptr` than what the walk sees: block copies.
+function may_write_into(call::LLVM.CallInst, ptr::LLVM.Value)::Bool
+    (is_block_copy(call) || writes_message(call)) && return false
+    callee = call.called_operand
+    if isa(callee, LLVM.Function) && !isempty(callee.blocks)
+        (is_declared_inactive(callee) || haskey(callee.function_attributes, :noreturn)) && return false
+        for (i, arg) in enumerate(call.arguments)
+            arg == ptr && i <= length(callee.parameters) || continue
+            haskey(callee.parameter_attributes[i], :readonly) || haskey(callee.parameter_attributes[i], :readnone) || return true
+        end
+        return false
+    end
+    dynamic_call_operands(call) === nothing || return !asks_about_object(call)
+    name = public_runtime_name(called_function_name(call))
+    name in REFERENCE_COPIES && return true
+    return !(startswith(name, "jl_") || startswith(name, "julia.") || startswith(name, "llvm."))
 end
 
 # The stack slot or object that `ptr` points into if the walk knows what it has, or `ptr`.
@@ -651,8 +782,11 @@ function fetched_flag!(
         else
             position!(B, LLVM.after(val))
         end
-        object = boxed_object(B, val)
-        flag = call_origin_test!(B, origin_test!(walk.mod, FETCHED_ERROR, is_fetched_error), LLVM.Value[object, object])
+        flag = LLVM.ConstantInt(i1, 0)
+        for object in held_objects(B, val)
+            found = call_origin_test!(B, origin_test!(walk.mod, FETCHED_ERROR, is_fetched_error), LLVM.Value[object, object])
+            flag = or!(B, flag, found)
+        end
     elseif is_same_part(val) || isa(val, LLVM.LoadInst)
         flag = fetched_flag!(walk, B, val.operands[1], flags)
     elseif isa(val, LLVM.InsertValueInst) || is_sum(val)
@@ -665,8 +799,10 @@ function fetched_flag!(
         sources = isa(val, LLVM.CallInst) ? part_sources(val) : LLVM.Value[]
         for arg in sources
             from_fetched(walk, arg) || continue
-            flag = fetched_flag!(walk, B, arg, flags)
-            break
+            other = fetched_flag!(walk, B, arg, flags)
+            # The operands of an `or` have to come before it.
+            position!(B, LLVM.before(val))
+            flag = or!(B, flag, other)
         end
     end
     return flags[val] = flag
@@ -675,43 +811,78 @@ end
 # Whether the type of the object `val` has to tell if it is a fetched error: it is the argument or the result of a call, or
 # comes from memory, which can have something else, too.
 function is_tested_object(walk::FetchedErrorWalk, @nospecialize(val::LLVM.Value))::Bool
-    val.value_type == object_type() || is_boxed_union(val.value_type) || return false
-    val in walk.mixed && return true
-    isa(val, LLVM.LoadInst) || return false
-    holder, _ = constant_field_pointer(val.operands[1])
-    holder in walk.mixed && !(ALL_OFFSETS in walk.held[holder]) && return true
-    made = pointed_object(val.operands[1])
-    return made !== nothing && made in walk.mixed && is_made_memory(made)
+    has_objects(val.value_type) || return false
+    # What the function puts into memory that it makes is checked there (`note_mixed!`), and the memory may have no value yet.
+    val in walk.mixed && return !is_made_memory(val)
+    objects = LLVM.Value[]
+    if isa(val, LLVM.LoadInst)
+        holder, _ = constant_field_pointer(val.operands[1])
+        holder in walk.mixed && !(ALL_OFFSETS in walk.held[holder]) && return true
+        object = pointed_object(val.operands[1])
+        object === nothing || push!(objects, object)
+    elseif isa(val, LLVM.CallInst)
+        append!(objects, part_sources(val))
+    end
+    for object in objects, memory in made_memories(walk, object)
+        memory in walk.mixed && return true
+    end
+    return false
 end
 
 # Whether `ty` is that of a `Union` that a function returns: the object or the address of a plain value, and the type index.
 is_boxed_union(@nospecialize(ty::LLVM.LLVMType))::Bool =
     isa(ty, LLVM.StructType) && length(ty.elements) == 2 && ty.elements[1] == object_type() && ty.elements[2] == LLVM.Int8Type()
 
-# The object `val`, or the one in the returned `Union`, null if it has a plain value.
-function boxed_object(B::LLVM.IRBuilder, val::LLVM.Value)::LLVM.Value
-    is_boxed_union(val.value_type) || return val
-    i8 = LLVM.Int8Type()
-    box = and!(B, extract_value!(B, val, 1), LLVM.ConstantInt(i8, 0x80))
-    return select!(B, icmp!(B, LLVM.IntPredicate.NE, box, LLVM.ConstantInt(i8, 0)), extract_value!(B, val, 0), no_object())
-end
-
-const FETCHED_ERROR = "enzymejl_fetched_error"
-
-# Whether `part` is an error, a list of `current_exceptions()` or an entry of one, or an array with one.
-function is_fetched_error(@nospecialize(part), @nospecialize(_))::Bool
-    (isa(part, Exception) || isa(part, Base.ExceptionStack) || isa(part, NamedTuple{(:exception, :backtrace)})) && return true
-    isa(part, Array) && !isbitstype(eltype(part)) || return false
-    for i in eachindex(part)
-        isassigned(part, i) && is_fetched_error(part[i], nothing) && return true
+# Whether `ty` is that of an object, or of a small struct or tuple with some that a function returns by value.
+function has_objects(@nospecialize(ty::LLVM.LLVMType))::Bool
+    isa(ty, LLVM.ArrayType) && return has_objects(ty.element_type)
+    isa(ty, LLVM.StructType) || return ty == object_type()
+    for member in ty.elements
+        has_objects(member) && return true
     end
     return false
 end
 
-# Call `check_fetched_part` for `part`, of which the code does not know the type, if `flag` is true.
-function call_part_check!(B::LLVM.IRBuilder, flag::LLVM.Value, part::LLVM.Value)::Nothing
+# The objects in `val`. That of a returned `Union` is null if it has a plain value.
+held_objects(B::LLVM.IRBuilder, val::LLVM.Value)::Vector{LLVM.Value} = add_held_objects!(LLVM.Value[], B, val)
+
+function add_held_objects!(objects::Vector{LLVM.Value}, B::LLVM.IRBuilder, val::LLVM.Value)::Vector{LLVM.Value}
+    ty = val.value_type
+    if ty == object_type()
+        push!(objects, val)
+    elseif is_boxed_union(ty)
+        i8 = LLVM.Int8Type()
+        box = and!(B, extract_value!(B, val, 1), LLVM.ConstantInt(i8, 0x80))
+        push!(objects, select!(B, icmp!(B, LLVM.IntPredicate.NE, box, LLVM.ConstantInt(i8, 0)), extract_value!(B, val, 0), no_object()))
+    elseif has_objects(ty)
+        for i in 1:(isa(ty, LLVM.ArrayType) ? Int(ty.length) : length(ty.elements))
+            has_objects(isa(ty, LLVM.ArrayType) ? ty.element_type : ty.elements[i]) || continue
+            add_held_objects!(objects, B, extract_value!(B, val, i - 1))
+        end
+    end
+    return objects
+end
+
+const FETCHED_ERROR = "enzymejl_fetched_error"
+
+# Whether `part` is an error, a list of `current_exceptions()` or an entry of one, or an array or its memory with one.
+function is_fetched_error(@nospecialize(part), @nospecialize(_))::Bool
+    is_error_object(part) && return true
+    (isa(part, Array) || is_memory_object(part)) && !isbitstype(eltype(part)) || return false
+    for i in eachindex(part)
+        isassigned(part, i) && is_error_object(part[i]) && return true
+    end
+    return false
+end
+
+is_error_object(@nospecialize(part))::Bool =
+    isa(part, Exception) || isa(part, Base.ExceptionStack) || isa(part, NamedTuple{(:exception, :backtrace)}) ||
+    isa(part, Vector{Union{Ptr{Nothing}, Base.InterpreterIP}})
+
+# Call `check` for `part`, of which the code does not know the type, if `flag` is true.
+function call_part_check!(B::LLVM.IRBuilder, flag::LLVM.Value, part::LLVM.Value, @nospecialize(check))::Nothing
     mod = B.insert_block.parent.parent
-    name = "enzymejl_check_fetched_part"
+    name = string("enzymejl_", String(invoke(nameof, Tuple{Function}, check)::Symbol))
     FT = LLVM.FunctionType(LLVM.VoidType(), [LLVM.Int1Type(), object_type()])
     if !haskey(mod.functions, name)
         fn = LLVM.Function(mod, name, FT)
@@ -725,13 +896,15 @@ function call_part_check!(B::LLVM.IRBuilder, flag::LLVM.Value, part::LLVM.Value)
             given, object = fn.parameters
             br!(inner, and!(inner, given, icmp!(inner, LLVM.IntPredicate.NE, object, no_object())), checks, done)
             position!(inner, LLVM.at_end(checks))
-            emit_apply_generic!(inner, LLVM.Value[unsafe_to_llvm(inner, check_fetched_part), object])
+            emit_apply_generic!(inner, LLVM.Value[unsafe_to_llvm(inner, check), object])
             br!(inner, done)
             position!(inner, LLVM.at_end(done))
             ret!(inner)
         end
     end
-    call!(B, FT, mod.functions[name], LLVM.Value[flag, boxed_object(B, part)])
+    for object in held_objects(B, part)
+        call!(B, FT, mod.functions[name], LLVM.Value[flag, object])
+    end
     return nothing
 end
 
@@ -742,5 +915,12 @@ function check_fetched_part(@nospecialize(part))::Nothing
     E = stored_type(T)
     (T <: AbstractFloat || E !== nothing && has_own_number(E) || E === nothing && !(T <: Exception) && isbitstype(T) && has_own_number(T)) &&
         raise_caught_read()
+    return nothing
+end
+
+# The same where `part` gets to a place that can also have something else. After that, only an error can be told from it.
+function check_merged_part(@nospecialize(part))::Nothing
+    check_fetched_part(part)
+    !is_fetched_error(part, nothing) && holds_or_leads_to_numbers(typeof(part)) && raise_caught_read()
     return nothing
 end

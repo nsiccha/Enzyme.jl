@@ -409,6 +409,41 @@ function read_message(x)
     end
 end
 
+# The program only moves the number, which Julia 1.12 does with an integer.
+struct Measured <: Exception
+    value::Float64
+end
+function store_number(x, y)
+    try
+        throw(Measured(x[1]))
+    catch err
+        y[1] = (err::Measured).value
+    end
+    return y[1]
+end
+function fill_with_number(x, y)
+    try
+        throw(Measured(x[1]))
+    catch err
+        fill!(y, (err::Measured).value)
+    end
+    return y[1]
+end
+function push_number(x, y)
+    try
+        throw(Measured(x[1]))
+    catch err
+        push!(empty!(y), (err::Measured).value)
+    end
+    return y[1]
+end
+
+@testset "a number in a caught exception that the program only moves: $f" for f in (store_number, fill_with_number, push_number)
+    err = Enzyme.Compiler.EnzymeExceptionPayloadError
+    @test_throws err autodiff(Reverse, f, Active, Duplicated([1.5], [0.0]), Duplicated([2.5], [0.0]))
+    @test_throws err autodiff(Forward, f, Duplicated([1.5], [1.0]), Duplicated([2.5], [0.0]))
+end
+
 @testset "floating-point data in a caught exception" begin
     err = Enzyme.Compiler.EnzymeExceptionPayloadError
     @test_throws err autodiff(Reverse, read_number, Active, Active(3.0), Const(5))

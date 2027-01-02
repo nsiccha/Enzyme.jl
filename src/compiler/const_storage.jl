@@ -2813,6 +2813,10 @@ function loaded_parts(load::LLVM.LoadInst)::Vector{Tuple{String, Int}}
     return parts
 end
 
+# As `moves_number`, but also for a load of which Enzyme only knows the type tree, as often on Julia 1.12.
+loads_number_bits(@nospecialize(inst::LLVM.Value))::Bool =
+    isa(inst, LLVM.LoadInst) && holds_number_at(loaded_parts(inst), 0, typemax(Int), false)
+
 metadata_operands(@nospecialize(md))::Vector{Any} = isa(md, LLVM.MDNode) ? collect(Any, md.operands) : Any[]
 
 # In a type tree, the byte -1 stands for all bytes.

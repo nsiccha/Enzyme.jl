@@ -1,0 +1,2 @@
+summary = "On Julia 1.12, Forward and Reverse no longer lose the derivative of a number in a caught exception that the program only stores or hands on: Enzyme raises EnzymeExceptionPayloadError, as on Julia 1.10"
+tests = ["test/caught_exceptions.jl"]
