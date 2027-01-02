@@ -7,6 +7,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer raises a `TypeError` such as "expected `T`, got a value of type `T`" in a correct program that makes an
+  object from a raw address and names its type, as in `unsafe_pointer_to_objref(p)::T`. If a called function had returned
+  `p` as a part of a tuple, Enzyme took the type of the address, `Ptr{Nothing}`, for that of the object
+  (`raw_object_types`). If the program holds the address as a `UInt`, or as a pointer to another type such as
+  `Ptr{Float64}`, the `TypeError` is gone too, but Enzyme can still refuse the program with an
+  `IllegalTypeAnalysisException`.
 - On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
   `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
   bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as

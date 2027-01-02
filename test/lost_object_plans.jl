@@ -443,6 +443,38 @@ end
     @test_throws LOPError lop_apart_gradient(read, shared, shared, make)
 end
 
+# Enzyme once took the type of an address, such as `UInt`, for that of the object there, and a correct program ended in a
+# `TypeError`. It may refuse such a program itself, as it does not know that the number is an address.
+mutable struct LOPAnyField
+    a::Any
+    s::Float64
+end
+lop_by_number(u, x) = (unsafe_pointer_to_objref(Ptr{Cvoid}(u))::Vector{Float64})[1] * x[1]
+lop_by_typed_pointer(p, x) = ((unsafe_pointer_to_objref(p)::LOPAnyField).a::Vector{Float64})[1] * x[1]
+function lop_address_gradient(f, address)
+    dx = [0.0]
+    try
+        autodiff(Reverse, f, Active, Const(address), Duplicated([3.0], dx))
+    catch err
+        return err
+    end
+    return dx
+end
+@testset "The type of an address is not that of the object" begin
+    a = [2.0]
+    h = LOPAnyField(a, 1.0)
+    GC.@preserve a h begin
+        for (f, address) in (
+                (lop_by_number, UInt(pointer_from_objref(a))),
+                (lop_by_typed_pointer, Ptr{Float64}(pointer_from_objref(h))),
+            )
+            @test f(address, [3.0]) == 6.0
+            found = lop_address_gradient(f, address)
+            @test found == [2.0] || found isa Enzyme.Compiler.IllegalTypeAnalysisException
+        end
+    end
+end
+
 # The function gets the pointer beside the object, and reads another field of the object late.
 @noinline lop_nth(v, i) = v[i]
 function lop_reads_given(p, h, x)
