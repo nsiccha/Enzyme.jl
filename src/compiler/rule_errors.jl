@@ -531,7 +531,10 @@ function calls_message_method(call::LLVM.CallInst)::Bool
     isa(callee, LLVM.Function) || return false
     mi, _ = enzyme_custom_extract_mi(callee, false)
     isa(mi, Core.MethodInstance) || return false
-    is_inactive_call(call) && return true
+    return is_inactive_call(call) || is_message_method(mi)
+end
+
+function is_message_method(mi::Core.MethodInstance)::Bool
     types = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
     F = types[1]
     F === typeof(Core.kwcall) && length(types) >= 3 && (F = types[3])

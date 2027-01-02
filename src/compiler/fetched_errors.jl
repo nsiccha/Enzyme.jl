@@ -733,9 +733,12 @@ end
 # Whether `call` may write something else into the memory at `ptr` than what the walk sees: block copies. That a function only reads
 # the object `ptr` says nothing of the elements, if it is an array.
 function may_write_into(call::LLVM.CallInst, ptr::LLVM.Value)::Bool
-    (is_block_copy(call) || writes_message(call)) && return false
+    is_block_copy(call) && return false
     callee = call.called_operand
     if isa(callee, LLVM.Function) && !isempty(callee.blocks)
+        # A function that the user declared inactive can still fill an array.
+        mi, _ = enzyme_custom_extract_mi(callee, false)
+        isa(mi, Core.MethodInstance) && is_message_method(mi) && return false
         attrs = callee.function_attributes
         (is_readonly(callee) || is_marked_readonly(attrs) || haskey(attrs, :noreturn)) && return false
         ptr.value_type == object_type() && return ptr in call.arguments
@@ -745,6 +748,7 @@ function may_write_into(call::LLVM.CallInst, ptr::LLVM.Value)::Bool
         end
         return false
     end
+    writes_message(call) && return false
     name = public_runtime_name(called_function_name(call))
     # Such as `setfield!`.
     (dynamic_call_operands(call) !== nothing || name in BUILTIN_CALLS) && return !asks_about_object(call)
