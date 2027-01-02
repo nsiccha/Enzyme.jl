@@ -161,6 +161,10 @@ function scf_struct_bytes(args...)
     return minimum(@allocated(scf_struct_grad!(args...)) for _ in 1:3)
 end
 
+# With `--check-bounds=yes`, the reverse pass keeps an object for each call of a recursive function.
+# That takes far less than a copy of the array.
+const SCF_FORCED_CHECKS = Base.JLOptions().check_bounds == 1
+
 @testset "Const array in another field in each call: $f" for (f, grad) in (
         (scf_swapped, scf_swapped_grad), (scf_all_fields, scf_all_fields_grad),
         (scf_swapped_twice, scf_swapped_twice_grad), (scf_recursive, scf_swapped_grad),
@@ -179,7 +183,7 @@ end
         push!(bytes, scf_struct_bytes(du, f, c, u))
     end
     # No copy of `c`. The tape of two functions that call each other is an object for each call.
-    if f === scf_recursive_in_turn
+    if f === scf_recursive_in_turn || SCF_FORCED_CHECKS && f in (scf_recursive, scf_recursive_arguments)
         @test bytes[2] < bytes[1] + 3000 * sizeof(Float64)
     elseif f !== scf_recursive_turning
         @test bytes[1] == bytes[2]
@@ -235,8 +239,9 @@ end
             @test X == X0 && m == m0
             push!(bytes, scf_column_bytes(sums!, dX, out, dout, X, m, Val(first)))
         end
-        # No copy of the constant matrix. Where `mapreduce_impl` splits the column, both have a tape.
-        @test bytes[1] == bytes[2]
+        # No copy of the constant matrix, or of one of its columns, which takes 80 bytes or more. Where `mapreduce_impl` splits the
+        # column, both have a tape. The choice of the shape can take up to 48 bytes, on Julia 1.12 or with forced bounds checks.
+        @test bytes[1] <= bytes[2] <= bytes[1] + 64
     end
 end
 
