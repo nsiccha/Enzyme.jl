@@ -1074,14 +1074,42 @@ function newtask_split(
     return task_and_shadow(ftask, shadow)
 end
 
-function link_loop_body!(mod, body, enzyme_ctx, value_table, job)
+function link_loop_body!(mod, body, enzyme_ctx, value_table, job, entry_names::Vararg{String})
     merge_julia_value_table!(enzyme_ctx, body, value_table)
     # _thunk resolved the worker's Julia slots for this process. In a package
     # image the parent needs their names again, before LLVM can fold a load
     # (e.g. the GrowthCallee type check) into a process-local address.
     retains_derivatives(job) && make_slots_symbolic!(body, enzyme_ctx)
-    LLVM.link!(mod, body)
-    return nothing
+    return _link_thunk_module!(mod, body, entry_names...)
+end
+
+function _link_thunk_module!(mod::LLVM.Module, cmod::LLVM.Module, entry_names::Vararg{String})
+    modfns = mod.functions
+    entries = Set{LLVM.Function}()
+    renamed = ntuple(length(entry_names)) do i
+        fname = entry_names[i]
+        f = cmod.functions[fname]
+        push!(entries, f)
+        if haskey(modfns, fname)
+            idx = 1
+            newname = "$(fname).$(idx)"
+            while haskey(modfns, newname) || haskey(cmod.functions, newname)
+                idx += 1
+                newname = "$(fname).$(idx)"
+            end
+            LLVM.name!(f, newname)
+            return newname
+        end
+        return fname
+    end
+    for gv in Iterators.flatten((cmod.functions, cmod.globals))
+        (gv in entries || isdeclaration(gv)) && continue
+        if gv.linkage == LLVM.Linkage.External
+            gv.linkage = LLVM.Linkage.Internal
+        end
+    end
+    LLVM.link!(mod, cmod)
+    return renamed
 end
 
 @inline function threadsfor_common(orig, gutils, B, mode, enzyme_ctx, tape = nothing)
@@ -1090,30 +1118,11 @@ end
 
     llvmfn = orig.called_operand
     mi = nothing
-    fwdmodenm = nothing
-    augfwdnm = nothing
-    adjointnm = nothing
-    TapeType = nothing
-    attributes = llvmfn.function_attributes
-    for fattr in collect(attributes)
-        if isa(fattr, LLVM.StringAttribute)
-            if fattr.kind == "enzymejl_mi"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                mi = Base.unsafe_pointer_to_objref(ptr)
-            end
-            if fattr.kind == "enzymejl_tapetype"
-                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                TapeType = Base.unsafe_pointer_to_objref(ptr)
-            end
-            if fattr.kind == "enzymejl_forward"
-                fwdmodenm = fattr.value
-            end
-            if fattr.kind == "enzymejl_augforward"
-                augfwdnm = fattr.value
-            end
-            if fattr.kind == "enzymejl_adjoint"
-                adjointnm = fattr.value
-            end
+    for fattr in collect(llvmfn.function_attributes)
+        if isa(fattr, LLVM.StringAttribute) && fattr.kind == "enzymejl_mi"
+            ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+            mi = Base.unsafe_pointer_to_objref(ptr)
+            break
         end
     end
 
@@ -1121,8 +1130,6 @@ end
 
     # Since JuliaLang/julia#63184, `threading_run` does not specialize on the loop
     # body, so the body is passed boxed and its type is only known at the call site.
-    # One `threading_run` is then shared by every loop, so the derivatives compiled
-    # for this loop are recorded on the call rather than on the function.
     boxed = funcT === Any
     if boxed
         legal, funcT, _ = abs_typeof(orig.operands[1], enzyme_ctx)
@@ -1130,28 +1137,6 @@ end
             # Nor is it known at the call site. The caller then dispatches on the type of
             # the body at runtime, see `threadsfor_dynamic`.
             return nothing
-        end
-        fwdmodenm = nothing
-        augfwdnm = nothing
-        adjointnm = nothing
-        TapeType = nothing
-        attributes = orig.function_attributes
-        for fattr in collect(attributes)
-            if isa(fattr, LLVM.StringAttribute)
-                if fattr.kind == "enzymejl_tapetype"
-                    ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
-                    TapeType = Base.unsafe_pointer_to_objref(ptr)
-                end
-                if fattr.kind == "enzymejl_forward"
-                    fwdmodenm = fattr.value
-                end
-                if fattr.kind == "enzymejl_augforward"
-                    augfwdnm = fattr.value
-                end
-                if fattr.kind == "enzymejl_adjoint"
-                    adjointnm = fattr.value
-                end
-            end
         end
     end
 
@@ -1161,9 +1146,14 @@ end
     rederived = rederived_body(funcT) !== funcT
     funcT = rederived_body(funcT)
 
-    # TODO actually do modifiedBetween
     e_tt = Tuple{Const{Int}}
-    modifiedBetween = (mode != API.DEM_ForwardMode, false)
+    closure_mod = if mode == API.DEM_ForwardMode || isghostty(funcT)
+        false
+    else
+        uncacheable = get_uncacheable(gutils, orig)
+        uncacheable[1] != 0 || (!boxed && inline_roots_type(funcT) != 0 && uncacheable[2] != 0)
+    end
+    modifiedBetween = (closure_mod, false)
 
     world = enzyme_world()
 
@@ -1190,6 +1180,34 @@ end
     end
 
     pdupClosure = dupClosure
+
+    # Record compiled derivatives on the call site keyed by activity/caching flags so
+    # multiple call sites (or differentiations) sharing `threading_run` do not collide.
+    attr_key = "$(Int(dupClosure))_$(width)_$(Int(closure_mod))_$(Int(get_runtime_activity(gutils)))_$(Int(get_strong_zero(gutils)))"
+    tapetype_attr = "enzymejl_tapetype_" * attr_key
+    forward_attr = "enzymejl_forward_" * attr_key
+    augforward_attr = "enzymejl_augforward_" * attr_key
+    adjoint_attr = "enzymejl_adjoint_" * attr_key
+
+    fwdmodenm = nothing
+    augfwdnm = nothing
+    adjointnm = nothing
+    TapeType = nothing
+    attributes = orig.function_attributes
+    for fattr in collect(attributes)
+        if isa(fattr, LLVM.StringAttribute)
+            if fattr.kind == tapetype_attr
+                ptr = reinterpret(Ptr{Cvoid}, parse(UInt, fattr.value))
+                TapeType = Base.unsafe_pointer_to_objref(ptr)
+            elseif fattr.kind == forward_attr
+                fwdmodenm = fattr.value
+            elseif fattr.kind == augforward_attr
+                augfwdnm = fattr.value
+            elseif fattr.kind == adjoint_attr
+                adjointnm = fattr.value
+            end
+        end
+    end
 
     subfunc = nothing
 
@@ -1223,9 +1241,9 @@ end
 
             cmod, edges, fwdmodenm, _, _, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
+            (fwdmodenm,) = link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob, fwdmodenm)
 
-            push!(attributes, StringAttribute("enzymejl_forward", fwdmodenm))
+            push!(attributes, StringAttribute(forward_attr, fwdmodenm))
             push!(
                 mod.functions[fwdmodenm].function_attributes,
                 EnumAttribute(:alwaysinline),
@@ -1258,7 +1276,6 @@ end
 
         if augfwdnm === nothing || adjointnm === nothing
             etarget = Compiler.EnzymeTarget()
-            # TODO modifiedBetween
             eparams = Compiler.EnzymeCompilerParams(
                 Tuple{dFT, e_tt.parameters...},
                 API.DEM_ReverseModePrimal,
@@ -1284,16 +1301,16 @@ end
 
             cmod, edges, adjointnm, augfwdnm, TapeType, _, value_table = _thunk(ejob, false) #=postopt=#
 
-            link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob)
+            (augfwdnm, adjointnm) = link_loop_body!(mod, cmod, enzyme_ctx, value_table, ejob, augfwdnm, adjointnm)
 
-            push!(attributes, StringAttribute("enzymejl_augforward", augfwdnm))
+            push!(attributes, StringAttribute(augforward_attr, augfwdnm))
             push!(
                 mod.functions[augfwdnm].function_attributes,
                 EnumAttribute(:alwaysinline),
             )
             permit_inlining!(mod.functions[augfwdnm])
 
-            push!(attributes, StringAttribute("enzymejl_adjoint", adjointnm))
+            push!(attributes, StringAttribute(adjoint_attr, adjointnm))
             push!(
                 mod.functions[adjointnm].function_attributes,
                 EnumAttribute(:alwaysinline),
@@ -1303,7 +1320,7 @@ end
             push!(
                 attributes,
                 StringAttribute(
-                    "enzymejl_tapetype",
+                    tapetype_attr,
                     string(convert(UInt, unsafe_to_pointer(TapeType))),
                 ),
             )
@@ -1361,7 +1378,11 @@ end
     position!(alloctx, LLVM.at_end(LLVM.BasicBlock(API.EnzymeGradientUtilsAllocationBlock(gutils))))
     ll_th = convert(LLVMType, thunkTy)
     al = alloca!(alloctx, ll_th)
-    al = addrspacecast!(B, al, LLVM.PointerType(ll_th, Tracked))
+    # The thunk is on the stack, and no object of the GC: its address must not be a tracked
+    # pointer on the way. Julia's GC lowering roots a tracked pointer that is live across a
+    # call, and the GC then reads the stack as an object. Optimization folds two casts into
+    # one, but Julia compiles the thunks of the `InlineABI` without it at `-O0`, and always
+    # while it generates an image.
     al = addrspacecast!(B, al, LLVM.PointerType(ll_th, Derived))
     push!(vals, al)
     @assert inline_roots_type(thunkTy) == 0
@@ -1462,6 +1483,7 @@ end
                 # Inverting an inactive pointer can emit the tuple of
                 # lane pointers. Build it where we unpack the closure,
                 # before its forward uses, even for the reverse rule.
+
                 dv = invert_pointer(gutils, orig.operands[1], fwdbuilder)
 
                 spllty = LLVM.LLVMType(API.EnzymeGetShadowType(width, pllty))

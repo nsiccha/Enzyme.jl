@@ -2,6 +2,19 @@
 # they do not keep the primal if shadow(x.y) == primal(x.y)
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base.deepcopy)},
+        ::Type{<:Const},
+        x::Annotation,
+    )
+    if EnzymeRules.needs_primal(config)
+        return func.val(x.val)
+    else
+        return nothing
+    end
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
         ::Const{typeof(Base.deepcopy)},
         ::Type{<:DuplicatedNoNeed},
         x::Duplicated,
@@ -15,8 +28,8 @@ function EnzymeRules.forward(
         ::Type{<:BatchDuplicatedNoNeed},
         x::BatchDuplicated{T, N},
     ) where {T, N}
-    return ntuple(Val(N)) do _
-        deepcopy(x.dval)
+    return ntuple(Val(N)) do i
+        deepcopy(x.dval[i])
     end
 end
 
@@ -824,6 +837,9 @@ end
         return seen[into]
     else
         nf = fieldcount(RT)
+        if nf == 0
+            return (into, from)
+        end
         flds_into = Vector{Any}(undef, nf)
         flds_from = Vector{Any}(undef, nf)
         nf_def = nf
