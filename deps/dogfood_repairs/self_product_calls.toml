@@ -1,0 +1,2 @@
+summary = "The gradient of a product of a view with gaps and its own transpose or adjoint, or of two such views of one type, has no call that Enzyme differentiates at run time (Julia 1.12); the gradients were right before"
+tests = ["test/zero_factors.jl"]
