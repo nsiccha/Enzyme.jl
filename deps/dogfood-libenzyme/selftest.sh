@@ -1,6 +1,6 @@
 #!/bin/bash
-# Check build.sh's control flow, exit status, lit reports and read-only trees, relink.py's
-# selection, outputs and refusals, and lit.sh's test sources, site config and refusals, without LLVM
+# Check build tool installation, build.sh's control flow, exit status, lit reports and read-only trees,
+# relink.py's selection, outputs and refusals, and lit.sh's test sources, site config and refusals, without LLVM
 # and without compiling anything: stub julia, cmake, lit and a stub compiler inside a throwaway HOME.
 # usage: selftest.sh [path/to/build.sh] [path/to/relink.py] [path/to/lit.sh]
 #        (default: the files beside this one)
@@ -19,7 +19,6 @@ trap 'chmod -R u+w "$tmp" 2> /dev/null; rm -rf "$tmp"' EXIT
 home=$tmp/home
 D=$home/.local/state/kb-agents/libenzyme-dogfood
 mkdir -p "$D" "$tmp/bin"
-cp "$script" "$D/build.sh"
 git_() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=selftest -c user.email=selftest@example.invalid "$@"; }
 
 # A source checkout with two commits, so the second has a built ancestor to compare with. The second
@@ -184,6 +183,53 @@ last_line_is() { [ "$(printf '%s\n' "$out" | tail -1)" = "$1" ]; }
 sealed() { [ -d "$1" ] && [ -z "$(find "$1" -perm /222 -print -quit)" ]; }
 writable() { [ -d "$1" ] && [ -z "$(find "$1" ! -perm -u+w -print -quit)" ]; }
 refuses_write() { ! (: > "$1/stray.o") 2> /dev/null && [ ! -e "$1/stray.o" ]; }
+
+# Publish into a private mirror just as the build host receives the line.
+# Run the rest of the checks against the resulting installed copies.
+mirror=$home/.local/state/kb-agents/git-mirrors/Enzyme.jl.git
+line=$tmp/line
+tools=$line/deps/dogfood-libenzyme
+ref=refs/kb-fetched/local/dogfood
+mkdir -p "${mirror%/*}"
+git_ init -q --separate-git-dir="$mirror" "$line"
+mkdir -p "$tools"
+install -m 700 "$script" "$tools/build.sh"
+install -m 700 "$litsh" "$tools/lit.sh"
+install -m 700 "$relink" "$tools/relink.py"
+git_ -C "$line" add deps && git_ -C "$line" commit -qm tools
+git_ -C "$line" update-ref "$ref" HEAD
+sync_tools() { HOME="$home" bash "$here/sync-build-tools.sh"; }
+echo old > "$D/build.sh"
+exec 8<"$D/build.sh"
+ok "install from the published ref" sync_tools
+ok "a running builder still sees the previous file" grep -qx old <&8
+exec 8<&-
+ok "a new builder sees the published script" cmp "$script" "$D/build.sh"
+ok "install lit.sh" cmp "$litsh" "$D/lit.sh"
+ok "install relink.py" cmp "$relink" "$D/relink.py"
+for name in build.sh lit.sh relink.py; do
+  ok "$name is executable" test -x "$D/$name"
+done
+ln "$D/lit.sh" "$tmp/unchanged"
+echo changed > "$tools/build.sh"
+git_ -C "$line" commit -qam unpublished
+ok "unpublished changes do not affect the install" sync_tools
+ok "use the published commit even when HEAD differs" cmp "$script" "$D/build.sh"
+ok "leave unchanged scripts in place" test "$tmp/unchanged" -ef "$D/lit.sh"
+git_ -C "$line" update-ref "$ref" HEAD
+ok "refresh on the next publication" sync_tools
+ok "the new builder is installed" cmp "$tools/build.sh" "$D/build.sh"
+ok "a builder change leaves the test runner in place" test "$tmp/unchanged" -ef "$D/lit.sh"
+install -m 700 "$script" "$tools/build.sh"
+git_ -C "$line" add deps
+git_ -C "$line" rm -q deps/dogfood-libenzyme/relink.py && git_ -C "$line" commit -qm incomplete
+git_ -C "$line" update-ref "$ref" HEAD
+sync_tools > "$tmp/sync.log" 2>&1
+ok "a missing tool fails the refresh" test "$?" -ne 0
+ok "name the missing tool" grep -q relink.py "$tmp/sync.log"
+ok "a missing tool leaves the previous builder intact" grep -qx changed "$D/build.sh"
+git_ -C "$line" update-ref "$ref" HEAD~2
+ok "restore the complete release" sync_tools
 
 # 1. Every default target on the first commit.
 git_ -C "$D/src" checkout -q --detach "$c1"
@@ -451,7 +497,7 @@ fingerprint() { (cd "$1" && find . -printf '%p %m %s %T@\n' | LC_ALL=C sort && f
 tree_print=$(fingerprint "$T")
 # lane <name>: a clone of the native source at its commit, for one change.
 lane() { git_ clone -q "$nat" "$tmp/$1"; echo "$tmp/$1"; }
-rl() { out=$(env -u BASH_ENV HOME="$home" PATH="$tmp/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I "$relink" "$@" 2>&1); rc=$?; }
+rl() { out=$(env -u BASH_ENV HOME="$home" PATH="$tmp/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I "$D/relink.py" "$@" 2>&1); rc=$?; }
 objd=$T/Enzyme/CMakeFiles/Enzyme-20.dir
 rc_is() { [ "$rc" -eq "$1" ]; }
 says() { grep -q -- "$1" <<< "$out"; }
@@ -591,7 +637,7 @@ lt() {
   while [ "$1" != -- ]; do settings+=("$1"); shift; done
   shift
   out=$(env -u BASH_ENV -u KB_DOGFOOD_JOBS -u STUB_LITSH_RC HOME="$home" PATH="$tmp/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null \
-        GIT_CONFIG_NOSYSTEM=1 "${settings[@]}" bash "$litsh" "$@" 2>&1)
+        GIT_CONFIG_NOSYSTEM=1 "${settings[@]}" bash "$D/lit.sh" "$@" 2>&1)
   rc=$?
 }
 lt -- "$TL" "$tmp/lit-a" x.ll enzyme/test/x.ll 'Enzyme :: x.ll'
