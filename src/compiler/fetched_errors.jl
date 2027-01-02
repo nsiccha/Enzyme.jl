@@ -253,12 +253,12 @@ function is_number_reported(@nospecialize(val::LLVM.Value), dead::Set{LLVM.Basic
     return true
 end
 
-const NUMBER_OPERATIONS = (
+const ARITHMETIC_OPERATIONS = (
     LLVM.Opcode.FAdd, LLVM.Opcode.FSub, LLVM.Opcode.FMul, LLVM.Opcode.FDiv, LLVM.Opcode.FRem, LLVM.Opcode.FNeg,
     LLVM.Opcode.FPExt, LLVM.Opcode.FPTrunc,
 )
 
-is_arithmetic(inst::LLVM.Instruction)::Bool = inst.opcode in NUMBER_OPERATIONS
+is_arithmetic(inst::LLVM.Instruction)::Bool = inst.opcode in ARITHMETIC_OPERATIONS
 
 # Whether `call` only makes a number of others, with a function of LLVM such as `llvm.fabs`, or one of a mathematics library.
 function makes_number(call::LLVM.CallInst)::Bool
