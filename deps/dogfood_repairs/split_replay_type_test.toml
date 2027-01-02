@@ -1,0 +1,3 @@
+summary = "Julia 1.10: Reverse no longer stops or segfaults when a loop in a called function, or under autodiff_thunk, makes an object and tests its type, as in indexing c .* Diagonal(u)"
+libenzyme_build = "97866506e44b705dc95248c157d6e315ef22cc39"
+tests = ["test/split_replay_type_test.jl"]

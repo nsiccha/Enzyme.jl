@@ -36,6 +36,8 @@ function type_repeated_reads!(@nospecialize(tape::LLVM.Value))::Nothing
     for u in tape.uses
         read = u.user
         read isa LLVM.ExtractValueInst || continue
+        # A pointer may hold the distance between two addresses, which this read then uses as an integer.
+        read.value_type isa LLVM.PointerType && continue
         if haskey(read.metadata, "enzyme_type")
             types[value_indices(read)] = read.metadata["enzyme_type"]
         else

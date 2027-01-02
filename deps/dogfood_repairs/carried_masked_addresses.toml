@@ -1,0 +1,3 @@
+summary = "Reverse can differentiate the input of a loop that reads it only with masked vector loads and carries its address as an integer"
+libenzyme_build = "97866506e44b705dc95248c157d6e315ef22cc39"
+tests = ["test/phi_address_increment.jl"]

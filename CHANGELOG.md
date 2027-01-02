@@ -7,6 +7,42 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse now differentiates a loop that makes an object and then tests its type, as in `E = c .* Diagonal(u); s += E[end, end]` on
+  Julia 1.10, where the type of `E` is only known when the program runs, if the loop is in a function that is called and not inlined,
+  or if the forward and the reverse pass are separate (`autodiff_thunk`). The reverse pass tested the type before it had made the object
+  again. It stopped with an `EnzymeRuntimeException` ("The original primal code hits this error condition"), or ended Julia with a
+  segmentation fault if the loop read a field, as in `E isa Diagonal ? E.diag[end] : E[end, end]`. Check for `split_replay_type_test`
+  with `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- Reverse can now differentiate the input of a vectorized loop that reads it only with masked loads and carries its address as an
+  integer. It stopped with `EnzymeNoTypeError` ("Cannot deduce type of phi"), because a masked load does not tell Enzyme that
+  its address is a pointer. LoopVectorization makes such a loop for the last rows of a matrix. So
+  `Octavian.matmul_serial!` with a differentiated matrix stopped for some sizes: with AVX-512 and `Float64`, where the number
+  of rows is 1 to 8 above a multiple of 64. Enzyme now finds the type from the pointer that the address starts at. A function
+  that combines the bits of two addresses with `|`, `&` or `xor`, as to test the alignment of both, no longer stops with
+  "Illegal binopIn(down)". This needs the new libEnzyme build. Check for `carried_masked_addresses` with
+  `Enzyme.has_dogfood_repair`. If Julia runs several threads, which Julia 1.12 and later do unless started with `--threads=1`,
+  Reverse still stops at such a loop, with "Unimplemented masked atomic fadd". If nothing else adds to the same shadow
+  meanwhile, use `Enzyme.set_atomic_add(Reverse, false)`.
+- Compiling a Reverse derivative could use up all memory for a loop that has many branches after one of its exits. To find out how
+  often the loop runs, Enzyme searched for a way from each exit back to the loop's start, and the search remembered every path:
+  its memory could double with each branch that splits and rejoins, and 28 `if`/`else` branches needed 2 GiB. Enzyme now leaves the search out,
+  because every exit of a loop has such a way. The derivative is unchanged. Check for `loop_limit_memory` with
+  `Enzyme.has_dogfood_repair`. It needs the libEnzyme build that this version declares.
+- Forward and Reverse differentiate `@fastmath rem(x, y)`. Reverse had no derivative for it, and Forward could crash Julia 1.10.
+  Its derivatives are those of `rem(x, y)`. Check for `fast_remainder` with `Enzyme.has_dogfood_repair`.
+- On Julia 1.10, Forward and Reverse differentiate a direct call of a C math function that names no library, such as
+  `ccall(:fmod, Float64, (Float64, Float64), x, y)` or `ccall(:log, Float64, (Float64,), x)`. Most such calls stopped with an
+  `EnzymeNoDerivativeError` like "No reverse pass found for `__fmod_finite`" or "`logf64`": Julia 1.10 calls an address, and the
+  C library on Linux has several names, or none, for the function there. Check for `c_math_names` with
+  `Enzyme.has_dogfood_repair`.
+- Reverse differentiates a function that compares an array address with an integer from memory, as in
+  `haskey(ids, UInt(pointer(x)))` on Julia 1.12 and 1.13 or the bounds check `(uintptr_t)p < bounds->begin` in C and C++. It
+  stopped with an `IllegalTypeAnalysisException`. On Julia 1.12 and 1.13, reading the stored value with that key, as in
+  `ids[key]` or `get(ids, key, 0)`, still does. Check for `compared_integer_addresses` with `Enzyme.has_dogfood_repair`. It needs
+  the libEnzyme build that this version declares.
+- If Forward reaches a compiler function for which Enzyme has no derivative, such as LLVM's `fshl` or `canonicalize`, it raises
+  `EnzymeNoDerivativeError`. It wrote the code for that error to freed memory, which could crash Julia.
+  Check for `forward_missing_derivative` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now work if a called function returns a sum that starts with `s = 0` instead of `s = 0.0`, as in
   `s = 0; for v in x; s += v^2; end; return s`. Such a function returns an integer for an empty array and a float otherwise,
   and Enzyme stopped with an `IllegalTypeAnalysisException`. The same goes for a product that starts with `s = 1`, and for
@@ -409,8 +445,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   The possible `KeyError` of the lookup caused an `IllegalTypeAnalysisException` at
   `UInt(pointer(x))`, also with the lookup in a function that is not inlined. Check for
   `integer_address_keys` with `Enzyme.has_dogfood_repair`. This repair requires the
-  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails, because it
-  compares the address with a stored key.
+  declared libEnzyme build. On Julia 1.12 and 1.13 such a lookup still fails.
 - Reverse no longer ends the Julia process with a segmentation fault (Julia 1.10 and 1.12), or stops with an
   `IllegalTypeAnalysisException` (Julia 1.13), if a function that is not inlined reads the addresses of several mutable objects
   at once from an array of them, as in `unsafe_load(Ptr{NTuple{2, Ptr{Cvoid}}}(pointer(v)))`, follows the first of them, and the
