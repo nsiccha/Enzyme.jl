@@ -6965,7 +6965,7 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## 0.13.248
 
-- Merge upstream through `529d2025` with EnzymeCore 0.8.33 and Enzyme_jll 0.0.325.
+- Merge upstream through `9b238952` with EnzymeCore 0.8.33 and Enzyme_jll 0.0.325.
   The native build is unchanged. The compiler and its JIT initialize on first use.
 - Sparse `mul!` adds a forward rule and supports transposed and adjoint matrices.
   Reverse keeps the check for a constant destination and reuses a disjoint
