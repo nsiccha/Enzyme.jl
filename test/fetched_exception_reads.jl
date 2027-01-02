@@ -252,7 +252,12 @@ end
 
 # Memory that a helper makes, and into which it puts the error or a part of it, or else what another function writes there.
 @noinline fer_sets_squares!(r, x) = (r[] = x .* x; nothing)
-@noinline fer_squares!(y, x) = (y .= x .* x; nothing)
+@noinline function fer_squares!(y, x)
+    @inbounds for i in eachindex(y)
+        y[i] = x[i] * x[i]
+    end
+    return nothing
+end
 @noinline function fer_ref_value(x, failed)
     r = Ref{Any}()
     failed ? (r[] = fer_fetched()) : fer_sets_squares!(r, x)
@@ -276,14 +281,15 @@ end
 end
 struct FERState
     u::Vector{Float64}
+    v::Vector{Float64}
 end
 struct FERStateError <: Exception
     state::FERState
 end
-@noinline fer_state(x, failed) = failed ? (fer_fetched()::FERStateError).state : FERState(x .* x)
+@noinline fer_state(x, failed) = failed ? (fer_fetched()::FERStateError).state : FERState(x .* x, x)
 function fer_shared_memory(x, get)
     v = try
-        x[1] > 100 && throw(get === fer_state ? FERStateError(FERState(x)) : FERBoth(x, x, x[1], 2))
+        x[1] > 100 && throw(get === fer_state ? FERStateError(FERState(x, x)) : FERBoth(x, x, x[1], 2))
         get(x, false)
     catch
         get(x, true)
@@ -329,4 +335,13 @@ end
     )
     @test fer_reverse(Reverse, fer_looks, helper) == 1
     @test fer_forward(fer_looks, helper) == 1
+end
+
+# The same function makes a number of an error that one helper only compares, and another one writes.
+@noinline fer_compares_total() = fer_total((fer_fetched()::FERBoth).a) > 100 ? 1 : 2
+@noinline fer_writes_total!() = (err = fer_fetched()::FERBoth; err.b[1] = fer_total(err.a) * fer_compares_total(); nothing)
+@noinline fer_writes_total_last!() = (n = fer_compares_total(); err = fer_fetched()::FERBoth; err.b[n] = fer_total(err.a); nothing)
+
+@testset "helpers that share a function: $helper!" for helper! in (fer_writes_total!, fer_writes_total_last!)
+    @test_throws FERError fer_reverse(Reverse, fer_writes, helper!)
 end

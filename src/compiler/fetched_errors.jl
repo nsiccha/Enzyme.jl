@@ -49,6 +49,11 @@ function check_fetched_reads!(mod::LLVM.Module, primalf::LLVM.Function, checked:
     while !isempty(walk.todo)
         follow_fetched!(walk, pop!(walk.todo))
     end
+    # Only now each function has all the callers that hand it a part of an error.
+    for inst in collect(keys(walk.reads))
+        reads_number(inst) && is_number_reported(inst, guaranteed_unreachable(inst.parent.parent), Set{LLVM.Value}()) &&
+            delete!(walk.reads, inst)
+    end
     note_mixed!(walk)
     isempty(walk.reads) && isempty(walk.handed) && isempty(walk.merged) && return nothing
     flags = Dict{LLVM.Value, LLVM.Value}()
@@ -157,7 +162,6 @@ moved_range(range::UnitRange{Int}, by::Int)::UnitRange{Int} =
 # Note what `fn` does with the errors that it gets.
 function follow_fetched!(walk::FetchedErrorWalk, fn::LLVM.Function)::Nothing
     runs_inactive(fn, Set{LLVM.Function}()) && return nothing
-    dead = guaranteed_unreachable(fn)
     for bb in fn.blocks, inst in bb.instructions
         if isa(inst, LLVM.RetInst)
             !isempty(inst.operands) && holds_pointer(inst.operands[1].value_type) && from_fetched(walk, inst.operands[1]) &&
@@ -165,7 +169,7 @@ function follow_fetched!(walk::FetchedErrorWalk, fn::LLVM.Function)::Nothing
         elseif isa(inst, LLVM.StoreInst)
             note_fetched_store!(walk, inst)
         elseif reads_number(inst)
-            from_fetched(walk, inst) && !is_number_reported(inst, dead, Set{LLVM.Value}()) && (walk.reads[inst] = inst)
+            from_fetched(walk, inst) && (walk.reads[inst] = inst)
         elseif isa(inst, LLVM.CallInst)
             follow_fetched_call!(walk, inst)
         end
@@ -633,13 +637,16 @@ function note_mixed!(walk::FetchedErrorWalk)::Nothing
     for val in walk.mixed, (inst, from) in held_sources(walk, val)
         from_fetched(walk, from) || continue
         if isa(inst, LLVM.CallInst) && is_block_copy(inst)
-            note_read_memory!(walk, inst, from)
+            # After a copy of several references, such as those to the arrays in a struct, nothing tells where they come from.
+            any(holds_reference, listed_parts(inst)) ? (walk.reads[inst] = from) : note_read_memory!(walk, inst, from)
         elseif has_objects(from.value_type)
             push!(walk.merged, (inst, from))
         end
     end
     return nothing
 end
+
+holds_reference(part::Tuple{String, Int})::Bool = startswith(first(part), "Pointer")
 
 # What a value in `walk.held` can be, or what the program puts into the memory there, each with the instruction that does.
 function held_sources(walk::FetchedErrorWalk, val::LLVM.Value)::Vector{Tuple{LLVM.Instruction, LLVM.Value}}
@@ -708,7 +715,11 @@ function is_written_elsewhere(memory::LLVM.Value)::Bool
                 holder !== nothing && is_fresh_object(holder) || return true
                 push!(todo, holder)
             elseif isa(user, LLVM.CallInst)
-                may_write_into(user, ptr) && return true
+                if pointer_into(user) == ptr || runtime_callee_name(user) in OBJECT_BUILDERS
+                    push!(todo, user)
+                elseif may_write_into(user, ptr)
+                    return true
+                end
             elseif is_same_part(user) || isa(user, LLVM.PHIInst) || isa(user, LLVM.SelectInst) ||
                     isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType) && user.value_type != object_type()
                 # A pointer that is no object is the address of the elements.
@@ -719,20 +730,24 @@ function is_written_elsewhere(memory::LLVM.Value)::Bool
     return false
 end
 
-# Whether `call` may write something else into the memory at `ptr` than what the walk sees: block copies.
+# Whether `call` may write something else into the memory at `ptr` than what the walk sees: block copies. That a function only reads
+# the object `ptr` says nothing of the elements, if it is an array.
 function may_write_into(call::LLVM.CallInst, ptr::LLVM.Value)::Bool
     (is_block_copy(call) || writes_message(call)) && return false
     callee = call.called_operand
     if isa(callee, LLVM.Function) && !isempty(callee.blocks)
-        (is_declared_inactive(callee) || haskey(callee.function_attributes, :noreturn)) && return false
+        attrs = callee.function_attributes
+        (is_readonly(callee) || is_marked_readonly(attrs) || haskey(attrs, :noreturn)) && return false
+        ptr.value_type == object_type() && return ptr in call.arguments
         for (i, arg) in enumerate(call.arguments)
             arg == ptr && i <= length(callee.parameters) || continue
             haskey(callee.parameter_attributes[i], :readonly) || haskey(callee.parameter_attributes[i], :readnone) || return true
         end
         return false
     end
-    dynamic_call_operands(call) === nothing || return !asks_about_object(call)
     name = public_runtime_name(called_function_name(call))
+    # Such as `setfield!`.
+    (dynamic_call_operands(call) !== nothing || name in BUILTIN_CALLS) && return !asks_about_object(call)
     name in REFERENCE_COPIES && return true
     return !(startswith(name, "jl_") || startswith(name, "julia.") || startswith(name, "llvm."))
 end
