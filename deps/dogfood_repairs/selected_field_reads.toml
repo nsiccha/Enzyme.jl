@@ -1,0 +1,2 @@
+summary = "On Julia 1.12 and 1.13, Forward and Reverse no longer stop with an IllegalTypeAnalysisException where a test picks an integer or a float of the same size, such as `c == 1 ? x[1] : x[2]` with x::Tuple{Int64, Float64}: each side gets its own load"
+tests = ["test/selected_field_reads.jl", "test/conditioned_selects.jl"]
