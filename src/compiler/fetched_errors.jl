@@ -904,6 +904,7 @@ function call_part_check!(B::LLVM.IRBuilder, flag::LLVM.Value, part::LLVM.Value,
     if !haskey(mod.functions, name)
         fn = LLVM.Function(mod, name, FT)
         fn.linkage = LLVM.Linkage.Internal
+        push!(fn.function_attributes, StringAttribute(HELPER))
         push!(fn.function_attributes, EnumAttribute(:noinline))
         push!(fn.function_attributes, StringAttribute("enzyme_inactive"))
         entry, checks, done = LLVM.BasicBlock(fn, "entry"), LLVM.BasicBlock(fn, "checks"), LLVM.BasicBlock(fn, "done")

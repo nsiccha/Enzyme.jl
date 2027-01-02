@@ -114,6 +114,27 @@ end
     end
 end
 
+# The code of the first derivative has the check already, and the second derivative gets one of its own.
+const FER_FOUND_LATE = Any[identity]
+@noinline fer_hands_number() = FER_FOUND_LATE[1](fer_fetched().x)::Float64
+@noinline function fer_square(helper, x)
+    factor = try
+        x > 1 ? throw(FERBoth([x], [x], x, 2)) : 1.0
+    catch
+        helper()
+    end
+    return x^2 * factor
+end
+fer_first(helper, x) = autodiff(Reverse, Const(fer_square), Active, Const(helper), Active(x))[1][2]
+fer_second(::ForwardMode, helper, x) = only(autodiff(Forward, Const(fer_first), Const(helper), Duplicated(x, 1.0)))
+fer_second(::ReverseMode, helper, x) = autodiff(Reverse, Const(fer_first), Active, Const(helper), Active(x))[1][2]
+
+@testset "a second derivative, $(nameof(typeof(mode))) over Reverse" for mode in (Forward, Reverse)
+    @test fer_second(mode, fer_type, 1.5) == 2
+    @test fer_second(mode, fer_hands_number, 0.5) == 2
+    @test_throws FERError fer_second(mode, fer_hands_number, 1.5)
+end
+
 # A function that both the program and a helper with the error call only raises for the helper.
 @noinline function fer_total(v)
     s = 0.0
