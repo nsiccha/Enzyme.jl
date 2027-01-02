@@ -1,0 +1,2 @@
+summary = "Raise `EnzymeRuntimeActivityError`, as without an exception, if the program reads a number with a derivative from a global array or a `Const` argument where a function stored it before it threw an error that the program catches; the derivative was once lost without an error. Forward also keeps what a function writes to a new object that another one has put into an older object"
+tests = ["test/caught_constant_stores.jl"]

@@ -108,7 +108,8 @@ array_storage_shadows(x::Union{BatchDuplicated, BatchDuplicatedNoNeed}) = x.dval
     end
     holds_more_than_numbers(::Type{T}) where {T} = Enzyme.Compiler.Interpreter.holds_references(T) || has_integer_fields(T)
 
-    function restore_array_storage_shadow(tape, final_length)
+    # Not inlined, so that an outer derivative finds it (`storage_change_callers`).
+    @noinline function restore_array_storage_shadow(tape, final_length)
         before, dims, shadow, after, gap, inactive, together = tape
         inactive === true && return nothing
         # An operation that moves the vector to new memory counts too, for the shadow has to do the same at the end.

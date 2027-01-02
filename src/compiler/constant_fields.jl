@@ -2981,7 +2981,7 @@ function tail_duplicate_block!(bb::LLVM.BasicBlock)
     domtree = LLVM.DomTree(f)
     own = own_successors(bb)
     builder = LLVM.IRBuilder()
-    preds = LLVM.BasicBlock[pred for (_, pred) in (first(bb.instructions)::LLVM.PHIInst).incoming]
+    preds = unique!(LLVM.BasicBlock[pred for pred in LLVM.predecessors(bb)])
     copies = Tuple{LLVM.BasicBlock, Dict{LLVM.Value, LLVM.Value}}[]
     for pred in preds
         tail = LLVM.BasicBlock(f, bb.name * ".tail")

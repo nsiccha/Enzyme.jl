@@ -112,8 +112,8 @@ function drop_select_prefix(path::SelectPath, n::Int)::SelectPath
     return path
 end
 
-function finite_select_values(@nospecialize(root::LLVM.Value))
-    todo = Tuple{LLVM.Value, SelectPath}[(root, ())]
+function finite_select_values(@nospecialize(root::LLVM.Value), part::SelectPath = ())
+    todo = Tuple{LLVM.Value, SelectPath}[(root, part)]
     seen = Set{Tuple{LLVM.Value, SelectPath}}()
     result = LLVM.ConstantInt[]
     budget = 256
@@ -294,6 +294,17 @@ function number_payload(@nospecialize(value::LLVM.Instruction))
         for (incoming, _) in value.incoming
             (payload_write(incoming, 3) || reread_payload(incoming)) && return true
         end
+    end
+    return false
+end
+
+# Whether `phi` is the address of a number that is read as an integer and as a float, as its PHI would be if each
+# edge loaded it.
+function payload_address(phi::LLVM.PHIInst)
+    phi.value_type isa LLVM.PointerType || return false
+    for use in phi.uses
+        user = use.user
+        user isa LLVM.LoadInst && number_payload(user) && return true
     end
     return false
 end
@@ -518,7 +529,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
     payloads = false
     for phi in merge.instructions
         phi isa LLVM.PHIInst || break
-        if number_payload(phi) || stack_union_payload(phi) || forwarded_reference(phi) || mixed_object_types(phi, enzyme_ctx)
+        if number_payload(phi) || stack_union_payload(phi) || forwarded_reference(phi) || payload_address(phi) || mixed_object_types(phi, enzyme_ctx)
             payloads = true
             break
         end
@@ -543,7 +554,7 @@ function record_conditioned_phis!(phis, merge::LLVM.BasicBlock, predecessors, ed
         for phi in merge.instructions
             phi isa LLVM.PHIInst || break
             mixed = number_payload(phi) || mixed_object_types(phi, enzyme_ctx)
-            if mixed || stack_union_payload(phi) || forwarded_reference(phi)
+            if mixed || stack_union_payload(phi) || forwarded_reference(phi) || payload_address(phi)
                 phis[phi] = (condition, preds, sides, mixed)
             end
         end
@@ -809,44 +820,155 @@ function record_conditioned_tests!(tests, predecessors, fn::LLVM.Function)
     return
 end
 
-# The select of two addresses that `value` is loaded through, behind any casts.
-function conditioned_select_load(@nospecialize(value::LLVM.Value), depth::Int = 8)
+# A test that decides which edge `phi` is entered on, the blocks of its edges, and the outcome of the test on each:
+# a PHI beside it that holds a known outcome on every edge, as Julia marks the type in a union, or else the branch
+# that `record_conditioned_phis!` found. That one can choose between edges that read the same type.
+function address_edges(phi::LLVM.PHIInst, phis)
+    for test in phi.parent.instructions
+        test isa LLVM.PHIInst || break
+        test.value_type == LLVM.Int1Type() || continue
+        blocks = LLVM.BasicBlock[]
+        sides = Bool[]
+        for (outcome, block) in test.incoming
+            outcome isa LLVM.ConstantInt || break
+            push!(blocks, block)
+            push!(sides, convert(Bool, outcome))
+        end
+        length(sides) == length(test.incoming) && any(sides) && !all(sides) && return test, blocks, sides
+    end
+    haskey(phis, phi) || return nothing
+    condition, blocks, sides, _ = phis[phi]
+    return condition, blocks, sides
+end
+
+# The object that all addresses of `phi` point into at a known offset, and these offsets; `nothing` if there are two.
+function phi_field_offsets(phi::LLVM.PHIInst)
+    object = nothing
+    offsets = Int[]
+    for (address, _) in phi.incoming
+        base, offset = get_base_and_offset(address; addrcast = false)
+        object === nothing || object == base || return nothing
+        object = base
+        push!(offsets, offset)
+    end
+    object isa LLVM.Value || return nothing
+    ty = object.value_type
+    ty isa LLVM.PointerType && ty.addrspace == (phi.value_type).addrspace || return nothing
+    return object, offsets
+end
+
+# The test that decides which address `ld` reads: the condition of a select of two addresses, or of the selects of
+# their offsets, as LLVM writes the read of one of two fields of the same object, or the test of a PHI of the
+# addresses of its fields.
+function selected_address_test(ld::LLVM.LoadInst, phis)
+    address = ld.operands[1]
+    if address isa LLVM.SelectInst
+        test = address.operands[1]
+        return test.value_type == LLVM.Int1Type() && constant_select_load(address) == ld ? test : nothing
+    end
+    (Bool(LLVM.API.LLVMGetVolatile(ld)) || LLVM.isatomic(ld)) && return nothing
+    if address isa LLVM.PHIInst
+        edges = address_edges(address, phis)
+        return edges === nothing || phi_field_offsets(address) === nothing ? nothing : edges[1]
+    end
+    address isa LLVM.GetElementPtrInst || return nothing
+    test = nothing
+    for index in 2:length(address.operands)
+        offset = address.operands[index]
+        offset isa LLVM.SelectInst && (offset.operands[1]).value_type == LLVM.Int1Type() || continue
+        test === nothing || test == offset.operands[1] || return nothing
+        test = offset.operands[1]
+    end
+    return test
+end
+
+# The address that `ld` reads through `address`, a PHI or a GEP with selected offsets, for one outcome of its test. A
+# PHI becomes one of offsets: the reverse pass can need it, and cannot keep an address inside an object. The edges
+# of the other outcome have no offset, as nothing reads there.
+function address_on_outcome!(builder, address::LLVM.PHIInst, ld::LLVM.LoadInst, phis, outcome::Bool)
+    _, blocks, sides = address_edges(address, phis)
+    object, offsets = phi_field_offsets(address)
+    position!(builder, LLVM.before(address))
+    offset = phi!(builder, LLVM.Int64Type(), "phi.offset")
+    for (index, (_, pred)) in enumerate(address.incoming)
+        read = conditioned_edge_side(blocks, sides, pred) == outcome
+        push!(offset.incoming, (read ? LLVM.ConstantInt(offsets[index]) : LLVM.UndefValue(LLVM.Int64Type()), pred))
+    end
+    position!(builder, LLVM.before(ld))
+    bytes = pointercast!(builder, object, LLVM.PointerType(LLVM.Int8Type(), (address.value_type).addrspace))
+    field = gep!(builder, LLVM.Int8Type(), bytes, LLVM.Value[offset])
+    return pointercast!(builder, field, address.value_type)
+end
+function address_on_outcome!(builder, address::LLVM.GetElementPtrInst, ld::LLVM.LoadInst, phis, outcome::Bool)
+    test = selected_address_test(ld, phis)
+    operands = LLVM.Value[]
+    for operand in address.operands
+        selected = operand isa LLVM.SelectInst && operand.operands[1] == test
+        push!(operands, selected ? operand.operands[outcome ? 2 : 3] : operand)
+    end
+    position!(builder, LLVM.before(ld))
+    return reoperand_conditioned_value!(builder, address, operands)
+end
+
+# The select of two addresses that `ld`, which has a `selected_address_test`, reads through. If there is none yet,
+# it is added right before the load, and other users keep the old address.
+function select_loaded_address!(ld::LLVM.LoadInst, phis)
+    address = ld.operands[1]
+    address isa LLVM.SelectInst && return address
+    test = selected_address_test(ld, phis)
+    builder = IRBuilder()
+    taken = address_on_outcome!(builder, address, ld, phis, true)
+    other = address_on_outcome!(builder, address, ld, phis, false)
+    selected = select!(builder, test, taken, other, "select.address")
+    dispose(builder)
+    LLVM.API.LLVMSetOperand(ld, 0, selected)
+    return selected
+end
+
+# The load of a number that `value` is, behind any casts, if a test decides which address it reads, and that test.
+function conditioned_select_load(@nospecialize(value::LLVM.Value), phis, depth::Int = 8)
     while depth > 0 && value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
         value = value.operands[1]
         depth -= 1
     end
     value isa LLVM.LoadInst || return nothing
-    sel = value.operands[1]
-    sel isa LLVM.SelectInst && (sel.operands[1]).value_type == LLVM.Int1Type() || return nothing
-    return constant_select_load(sel) == value && number_payload(value) ? sel : nothing
+    test = selected_address_test(value, phis)
+    return test !== nothing && number_payload(value) ? (value, test) : nothing
 end
 
 # LLVM folds two reads that a branch chooses between into one load through a
 # select of their addresses, as for `c ? ks[i] : xs[i]` with an integer and a
-# floating-point array. Where the loaded number is read as both classes and uses
+# floating-point array, or of their offsets, as for `c ? x[1] : x[2]` with a
+# tuple of an `Int64` and a `Float64`, or through a PHI of the addresses of a
+# longer tuple. Where the loaded number is read as both classes and uses
 # prove both outcomes of the condition, it has one layout per outcome, and no
 # single load can carry both. Put the load back on a branch, one load per side:
 # its PHI is then read one outcome at a time like any other payload. Loading
 # both sides instead would read an address the program does not read.
-function split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs)
-    selects = LLVM.SelectInst[]
-    outcomes = Dict{LLVM.SelectInst, Int}()
+function split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs, phis)
+    loads = LLVM.LoadInst[]
+    outcomes = Dict{LLVM.LoadInst, Int}()
     for user in original_instructions
         user isa LLVM.PHIInst && continue
         for index in 1:length(user.operands)
-            sel = conditioned_select_load(user.operands[index])
-            sel === nothing && continue
+            found = conditioned_select_load(user.operands[index], phis)
+            found === nothing && continue
+            ld, test = found
             local_condition = user isa LLVM.SelectInst && index in (2, 3) &&
                 (user.operands[1]).value_type == LLVM.Int1Type() ? user.operands[1] : nothing
-            known = known_condition_at_use(sel.operands[1], user, local_condition, index == 2, tree, tests, domains, proofs)
+            known = known_condition_at_use(test, user, local_condition, index == 2, tree, tests, domains, proofs)
             known === nothing && continue
-            haskey(outcomes, sel) || push!(selects, sel)
-            outcomes[sel] = get(outcomes, sel, 0) | (known ? 1 : 2)
+            haskey(outcomes, ld) || push!(loads, ld)
+            outcomes[ld] = get(outcomes, ld, 0) | (known ? 1 : 2)
         end
+    end
+    # `phis` names blocks that the splits below replace.
+    selects = LLVM.SelectInst[]
+    for ld in loads
+        outcomes[ld] == 3 && push!(selects, select_loaded_address!(ld, phis))
     end
     split = 0
     for sel in selects
-        outcomes[sel] == 3 || continue
         split += unselect_constant_load!(sel)
     end
     return split
@@ -884,13 +1006,6 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool, enz
     tree = isempty(tests) ? nothing : LLVM.DomTree(fn)
     domains = Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}()
     proofs = Dict{Tuple{LLVM.Value, LLVM.Value, Bool}, Union{Nothing, Bool}}()
-    if split_loads
-        split = split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs)
-        if split != 0
-            tree === nothing || dispose(tree)
-            return (split, 0, false)
-        end
-    end
     phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, Vector{LLVM.BasicBlock}, Vector{Bool}, Bool}}()
     edge_phis = Dict{Tuple{LLVM.PHIInst, Bool}, LLVM.PHIInst}()
     # One list of proposed edges per predecessor of a merge: merges with more
@@ -900,6 +1015,13 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool, enz
     if tree !== nothing
         for bb in fn.blocks
             record_conditioned_phis!(phis, bb, predecessors, edges, tree, enzyme_ctx)
+        end
+    end
+    if split_loads
+        split = split_conditioned_select_loads!(original_instructions, tree, tests, domains, proofs, phis)
+        if split != 0
+            tree === nothing || dispose(tree)
+            return (split, 0, false)
         end
     end
     changed = 0

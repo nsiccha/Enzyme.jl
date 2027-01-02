@@ -30,6 +30,7 @@ function enzyme_attributor_pass!(mod::LLVM.Module)
         (LLVM.API.LLVMModuleRef,),
         mod,
     )
+    forget_caught_writes!(mod)
     return true
 end
 
@@ -248,7 +249,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
         # LLVM `memory` attributes, which lets LICM hoist loads (e.g. of an array's
         # `Memory` pointer) past calls to such functions instead of Enzyme having
         # to cache them per loop iteration.
-        API.EnzymeDetectReadonlyOrThrow(mod)
+        detect_readonly_or_throw!(mod)
         return @dispose pb = PassBuilder() begin
             if tti !== nothing
                 LLVM.target_transform_info!(pb, tti)
@@ -416,7 +417,7 @@ function optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}, enz
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
-    API.EnzymeDetectReadonlyOrThrow(mod)
+    detect_readonly_or_throw!(mod)
 
     run!(GCInvariantVerifierPass(strong = false), mod)
 
@@ -784,9 +785,11 @@ function preserve_safepoint_effects!(mod::LLVM.Module)::Bool
 end
 
 PreserveSafepointEffectsPass() = ModulePass("preserve_safepoint_effects", preserve_safepoint_effects!)
+DecayTrackedGEPsPass() = ModulePass("decay_tracked_geps", decay_tracked_geps!)
 
 function addJuliaLegalizationPasses!(mpm::LLVM.PassManager, lower_intrinsics::Bool = true)
     return if lower_intrinsics
+        add!(mpm, DecayTrackedGEPsPass())
         add!(mpm, FunctionPassManager()) do fpm
             add!(fpm, ReinsertGCMarkerPass())
             if VERSION < v"1.13.0-DEV.36"
@@ -1058,6 +1061,7 @@ function post_optimize!(mod::LLVM.Module, tm::Union{LLVM.TargetMachine, Nothing}
         register!(pb, StripUnsafeLoadInvariantGroups())
         register!(pb, MarkReturnRootsPass())
         register!(pb, PreserveSafepointEffectsPass())
+        register!(pb, DecayTrackedGEPsPass())
         register!(pb, RemoveAlwaysInlineRootsPass())
         register!(pb, IndexCastMemsetDestsPass())
         register!(pb, RestoreMemsetLengthTypesPass())

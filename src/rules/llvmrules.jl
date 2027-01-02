@@ -576,6 +576,7 @@ end
 end
 
 @register_aug function lost_update_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    raise_unknown_update!(B, orig)
     noted = note_lost_shadows!(B, gutils, orig)
     noted === nothing || unsafe_store!(tapeR, noted.ref)
     return true
@@ -587,10 +588,25 @@ end
 end
 
 @register_diffuse function lost_update_diffuse(orig::LLVM.CallInst, gutils::GradientUtils, @nospecialize(val::LLVM.Value), isshadow::Bool, mode::API.CDerivativeMode)
-    # Of an object, the forward pass notes the shadow, also that of a function which another one calls. Only that of a
-    # number is read in the reverse pass.
-    pass = names_object(orig) ? API.DEM_ReverseModePrimal : API.DEM_ReverseModeGradient
-    return ((mode == pass || mode == API.DEM_ReverseModeCombined) && (isshadow || get_runtime_activity(gutils)), false)
+    # Of an object, the forward pass notes the shadow and compares it with the object, also that of a function which
+    # another one calls. Only that of a number is read in the reverse pass.
+    object = names_object(orig)
+    pass = object ? API.DEM_ReverseModePrimal : API.DEM_ReverseModeGradient
+    return ((mode == pass || mode == API.DEM_ReverseModeCombined) && (isshadow || object || get_runtime_activity(gutils)), false)
+end
+
+@register_fwd function lost_shadows_fwd(B, orig, gutils, normalR, shadowR)
+    match_tangents!(B, gutils, orig, false)
+    return true
+end
+
+@register_aug function lost_shadows_augfwd(B, orig, gutils, normalR, shadowR, tapeR)
+    match_tangents!(B, gutils, orig, true)
+    return true
+end
+
+@register_rev function lost_shadows_rev(B, orig, gutils, tape)
+    return nothing
 end
 
 # The distance of a data pointer from the start of its memory (`separate_data_distances!`). The shadow is the distance between the
@@ -3197,6 +3213,12 @@ end
         @revfunc(lost_update_rev),
         @fwdfunc(noop_fwd),
         @diffusefunc(lost_update_diffuse),
+    )
+    register_handler!(
+        (LOST_SHADOWS,),
+        @augfunc(lost_shadows_augfwd),
+        @revfunc(lost_shadows_rev),
+        @fwdfunc(lost_shadows_fwd),
     )
     register_handler!(
         (CONSTANT_STORAGE_CHECK,),

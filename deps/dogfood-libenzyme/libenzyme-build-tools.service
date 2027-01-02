@@ -1,0 +1,6 @@
+[Unit]
+Description=Install the published libEnzyme build tools
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/.local/state/kb-agents/libenzyme-dogfood/sync-build-tools.sh

@@ -2524,7 +2524,7 @@ function julia_error(
         data::Ptr{Cvoid},
         data2::LLVM.API.LLVMValueRef,
         B::LLVM.API.LLVMBuilderRef,
-        enzyme_ctx::Union{EnzymeContext, Nothing},
+        @nospecialize(enzyme_ctx::Union{EnzymeContext, Nothing}),
     )::LLVM.API.LLVMValueRef
     # The closures below capture `bt`, so without its type every use of it has an unknown one.
     bt::Union{Nothing, Vector{Base.StackTraces.StackFrame}} = nothing
@@ -3400,7 +3400,7 @@ function julia_error(
                 return make_batched(ncur, prevbb)
             end
 
-            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
+            if isa(cur, LLVM.LoadInst) || isa(cur, LLVM.BitCastInst) || isa(cur, LLVM.AddrSpaceCastInst) || (isa(cur, LLVM.GetElementPtrInst) && all(Base.Fix2(isa, LLVM.ConstantInt), @view cur.operands[2:end])) || (isa(cur, LLVM.ConstantExpr) &&  cur.opcode in (LLVM.Opcode.BitCast, LLVM.Opcode.AddrSpaceCast, LLVM.Opcode.GetElementPtr))
                 lhs = make_replacement(cur.operands[1], prevbb)
                 if illegal
                     return ncur

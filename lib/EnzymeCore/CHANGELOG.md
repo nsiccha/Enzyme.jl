@@ -5,6 +5,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For releases up to and including v0.8.28, see the [GitHub releases](https://github.com/EnzymeAD/Enzyme.jl/releases).
 
+## v0.8.33
+
+### Changed
+
+- Document cycle-only tracking for `make_zero!` and `remake_zero!` and adopt
+  the upstream rule signature and invalidation checks.
+
 ## v0.8.32
 
 ### Changed

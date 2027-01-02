@@ -972,8 +972,11 @@ end
 # split-mode derivative lead to the same one. Guarded by `cache_publish_lock`.
 const derivative_records = Dict{Ptr{Cvoid}, DerivativeRecord}()
 
-# The record of each derivative compiled for inlining into its caller, by the type of the
-# `Val` its thunk holds in place of an address. Guarded by `cache_publish_lock`.
+# Both forms carry the LLVM module and entry name in the type. The image form
+# can also hold Julia values, which the report need not retain.
+const InlinedDerivativeCode = Union{Val, InlineThunk}
+
+# Key by the code type, guarded by `cache_publish_lock`.
 const inlined_derivative_records = IdDict{Any, DerivativeRecord}()
 
 # Derivatives handed to a caller under a report that Enzyme has no record of. There should be
@@ -989,7 +992,7 @@ function derivative_record(ptr::Ptr{Cvoid})::Union{Nothing, DerivativeRecord}
     end
 end
 
-function inlined_derivative_record(@nospecialize(code::Val))::Union{Nothing, DerivativeRecord}
+function inlined_derivative_record(@nospecialize(code::InlinedDerivativeCode))::Union{Nothing, DerivativeRecord}
     lock(cache_publish_lock)
     try
         return get(inlined_derivative_records, typeof(code), nothing)
@@ -999,7 +1002,7 @@ function inlined_derivative_record(@nospecialize(code::Val))::Union{Nothing, Der
 end
 
 # Keep `record` for the derivative whose thunk holds `code`: the address of its compiled code,
-# or the `Val` that stands for a module compiled for inlining.
+# or the code of a module compiled for inlining.
 function register_derivative!(ptr::Ptr{Cvoid}, record::DerivativeRecord)
     ptr == C_NULL && return nothing
     lock(cache_publish_lock)
@@ -1011,7 +1014,7 @@ function register_derivative!(ptr::Ptr{Cvoid}, record::DerivativeRecord)
     return nothing
 end
 
-function register_derivative!(@nospecialize(code::Val), record::DerivativeRecord)
+function register_derivative!(@nospecialize(code::InlinedDerivativeCode), record::DerivativeRecord)
     lock(cache_publish_lock)
     try
         inlined_derivative_records[typeof(code)] = record
@@ -1136,10 +1139,10 @@ end
     publish_derivative_record!(record, ir, adjoint, primal)
 
 Keep `record` for the derivative whose thunks hold `adjoint` and `primal` (addresses the JIT
-gave out, or the `Val`s of a derivative compiled for inlining), and tell a running report
+gave out, or the code of a derivative compiled for inlining), and tell a running report
 that it was compiled.
 """
-function publish_derivative_record!(record::DerivativeRecord, ir::Union{Nothing, Vector{UInt8}}, @nospecialize(adjoint::Union{Nothing, Ptr{Cvoid}, Val}), @nospecialize(primal::Union{Nothing, Ptr{Cvoid}, Val}))
+function publish_derivative_record!(record::DerivativeRecord, ir::Union{Nothing, Vector{UInt8}}, @nospecialize(adjoint::Union{Nothing, Ptr{Cvoid}, InlinedDerivativeCode}), @nospecialize(primal::Union{Nothing, Ptr{Cvoid}, InlinedDerivativeCode}))
     register_derivative!(adjoint, record)
     register_derivative!(primal, record)
     collector = current_derivative_collector()
@@ -1210,7 +1213,7 @@ end
 end
 
 # A derivative compiled for inlining into its caller has no code of its own to inspect.
-function used_inlined_derivative(@nospecialize(code::Val))
+function used_inlined_derivative(@nospecialize(code::InlinedDerivativeCode))
     collector = DERIVATIVE_COLLECTOR[]
     collector === nothing && return nothing
     record = inlined_derivative_record(code)
@@ -1223,13 +1226,13 @@ function used_inlined_derivative(@nospecialize(code::Val))
 end
 
 # The first field of a thunk is what its call runs: the address of the compiled code, or
-# for a derivative compiled for inlining the `Val` of its module and function.
+# for a derivative compiled for inlining the code of its module and function.
 function used_thunk(@nospecialize(thunk))
     thunk isa AbstractThunk || return nothing
     code = getfield(thunk, 1)
     if code isa Ptr
         used_derivative(Ptr{Cvoid}(code))
-    elseif code isa Val
+    elseif code isa InlinedDerivativeCode
         used_inlined_derivative(code)
     end
     return nothing

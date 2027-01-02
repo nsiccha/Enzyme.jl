@@ -7,6 +7,17 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Enzyme no longer raises a `TypeError` such as "expected `T`, got a value of type `T`" in a correct program that makes an
+  object from a raw address and names its type, as in `unsafe_pointer_to_objref(p)::T`. If a called function had returned
+  `p` as a part of a tuple, Enzyme took the type of the address, `Ptr{Nothing}`, for that of the object
+  (`raw_object_types`). If the program holds the address as a `UInt`, or as a pointer to another type such as
+  `Ptr{Float64}`, the `TypeError` is gone too, but Enzyme can still refuse the program with an
+  `IllegalTypeAnalysisException`.
+- On Julia 1.12 and 1.13, Forward and Reverse now work where a test picks an integer or a float of the same size, as in
+  `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int64, Float64}`, also in a loop, for the fields of a struct and for a tuple with
+  more members. They stopped with an `IllegalTypeAnalysisException`, because LLVM reads both numbers through one load. Check
+  for `selected_field_reads` with `Enzyme.has_dogfood_repair`. Some choices within a choice, and a tuple that mixes integers
+  of two sizes with a float, such as `Tuple{Int64, Float64, Int32, Float64}`, still raise this error.
 - On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
   `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
   bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
@@ -18,6 +29,50 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `C` that stays symmetric whatever the inputs are was not affected. If `C` has a derivative, Enzyme now computes the full
   product, and the result is still exactly symmetric, as `cholesky` needs it. Check for `symmetric_output_slopes` with
   `Enzyme.has_dogfood_repair`.
+- Enzyme no longer returns a wrong derivative, or ends Julia, if a called function changes something and then throws an
+  error that the program catches:
+  - `Forward` once **lost the derivative of such a change without an error** if the function always throws, also in
+    `Forward` over `Forward`. That includes functions that throw on a condition whose value is known to the compiler, as
+    `k > 1` in a call with `k = 2`, functions that Julia only finds when the program runs, as in `f = functions[1]; f(x)`,
+    and those on other threads or tasks. It also includes changes that the `try` itself made before such a call. The
+    derivative is now right, or there is an `EnzymeCaughtExceptionError`, as in some loops. It can still be wrong without
+    an error if a rule throws after it has changed its argument, as that of `cholesky!` does for a matrix that is not
+    positive definite. With `@atomicswap` before the error, there now is an `EnzymeNoDerivativeError`, as there is without
+    a `try`.
+  - `Forward` and `Reverse` once **returned a wrong value and a wrong derivative without an error** if the `try` was in a
+    called function, because Enzyme took that function for one that only reads.
+  - `Reverse` once read and wrote beyond the end of a derivative if the function made an array longer or put another array
+    in its place. It **returned the derivative of only one factor without an error**, or ended Julia with a segmentation
+    fault. The derivative is now right if the function stored only constants, or an array of the program itself.
+    Otherwise there is an `EnzymeCaughtExceptionError`. That error now also comes in a few programs that were right
+    before: if the function changes an element of an `Any` or `Real` array that is an argument of the differentiated
+    function, pushes a tuple of constants onto an array of tuples, or has the `try` itself and stores a constant there
+    that it got as an argument.
+  - `Reverse` once **lost derivatives without an error** if the function made an array shorter, as with `empty!`, and the
+    program then added elements to it. In loops, this ended in a `BoundsError` on Julia 1.10.
+  - `Reverse` over `Reverse` once crashed for each function that changed an active array and then threw.
+  - `Reverse` once refused a program with an `EnzymeCaughtExceptionError` if the function that throws only read an element
+    of an `Any` array.
+  - `Forward` and `Reverse` once **lost a derivative without an error** if the function stored a number in a global array,
+    `Dict` or object and then always threw, and the program read it there afterwards. The same went for `Reverse` and an
+    array in an argument marked `Const`, also inside another object. There now is an `EnzymeRuntimeActivityError`, as
+    there is without an exception. Logs that nothing differentiated reads, counters and stored times still work
+    (`constant_stores_before_throw`). Enzyme can now refuse a few programs that were right before. All that we found are
+    refused without the exception as well, such as a function that puts the old number back before it throws, or on Julia
+    1.12 and later one that passes the global array on to a function that checks the bounds.
+  - `Forward` once **lost a write without an error** if the function wrote to a new object that another function had put
+    into an older one, as in `l[1] = wrap(p); fill!(p, x)` with a `fill!` that always throws.
+  - **Still wrong without an error**, with and without an exception: a number that the program reads back from a global,
+    if it got there by `push!` onto a list of tuples, by an atomic exchange, or by a function that Julia only finds when
+    the program runs.
+- `Reverse` over `Reverse` once **lost part of a second derivative without an error** on Julia 1.11 and later if a function
+  that is not inlined made a vector longer and stored an active number in the new element, as with `push!`. For
+  `b = [x, 4.0]; f!(b, x); b[3] * x`, with a function `f!` that calls `push!(b, x)`, it gave 1 instead of 2.
+- `Reverse` over `Reverse` no longer ends Julia with a segmentation fault, or raises a `BoundsError` that the program does
+  not, if the program copies an array of structs that hold both numbers and references, such as
+  `struct P; w::Float64; v::Vector{Float64}; end`.
+- The same crash is gone for `Reverse` over `Reverse` on Julia 1.11 and later if the program makes a vector of structs longer,
+  as with `push!`, and a struct holds an integer or a reference beside its number.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now
@@ -6981,6 +7036,16 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   depend on what had been differentiated before, so a gradient could work alone and fail later in
   the same session. Check for `field_readers` with `Enzyme.has_dogfood_repair`.
 
+## 0.13.248
+
+- Merge upstream through `9b238952` with EnzymeCore 0.8.33 and Enzyme_jll 0.0.325.
+  The native build is unchanged. The compiler and its JIT initialize on first use.
+- Sparse `mul!` adds a forward rule and supports transposed and adjoint matrices.
+  Reverse keeps the check for a constant destination and reuses a disjoint
+  sparse matrix when its storage is known to be unchanged.
+- `make_zero!` and `remake_zero!` accept `deduplicate = Val(false)` for cycle-only
+  tracking. Keep shared ownership and runtime object checks in `make_zero`.
+
 ## 0.13.234
 
 - Merge upstream through `f52fcc15`. CPU compilation and reflection use GPUCompiler's
@@ -7077,7 +7142,12 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 
 ### Changed
 
+- On Julia 1.13.6 and later 1.13 releases, a derivative that Julia compiles into an image (a package image, or a program compiled by `juliac`) no longer stores the Julia values it refers to into globals each time it is called: Julia binds them to the code when it compiles it, and the thunk of the derivative no longer holds them. A program compiled with `--trim` is smaller, since its image no longer holds the LLVM IR of its derivatives. A thunk from `autodiff_thunk` that a package creates while it precompiles has to be called there as well: called first by a process that loads the package image, it throws an error that says so.
 - Forward mode with runtime activity now uses the native BLAS derivatives from Enzyme_jll, as forward mode without runtime activity already does. Enzyme no longer replaces these calls with the fallback implementations in this mode [#4292].
+
+### Fixed
+
+- Differentiating device code that can throw compiles again with GPU back-ends that report exceptions by throw site, such as CUDA.jl 6.6 and AMDGPU.jl 2.13. It failed with an unsupported call to `gpu_report_exception` [#4154].
 
 
 ## v0.13.224 - 2026-12-16
@@ -7212,6 +7282,7 @@ For releases up to and including v0.13.221, see the [GitHub releases](https://gi
 [#4144]: https://github.com/EnzymeAD/Enzyme.jl/issues/4144
 [#4150]: https://github.com/EnzymeAD/Enzyme.jl/issues/4150
 [#4151]: https://github.com/EnzymeAD/Enzyme.jl/issues/4151
+[#4154]: https://github.com/EnzymeAD/Enzyme.jl/issues/4154
 [#4156]: https://github.com/EnzymeAD/Enzyme.jl/issues/4156
 [#4157]: https://github.com/EnzymeAD/Enzyme.jl/issues/4157
 [#4164]: https://github.com/EnzymeAD/Enzyme.jl/issues/4164

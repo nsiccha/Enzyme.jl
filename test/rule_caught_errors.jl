@@ -1525,7 +1525,8 @@ end
 
 @testset "The rule and the later read get the array without a shadow ($how)" for how in (rce_with_number, rce_in_constant_ref)
     for f in (rce_bounds, rce_own, rce_helper_writes, rce_passed_untyped)
-        @test rce_run(how, f)[1] === RCEStorageError
+        # Enzyme can also see that the rule's function writes to the array, and give it a shadow.
+        @test rce_run(how, f)[1] in (RCEStorageError, [1.5, 5.5, 0.0])
     end
     @test rce_run(how, rce_ignores)[1] == [60.0, 1.0, 0.0]
 end

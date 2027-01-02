@@ -753,6 +753,20 @@ ces_counts_in_state(x) = (
         r = ces_count_state!(e.a::CESState, x[2])
     end; r * m.y[1] * (@atomic m.n)
 )
+# The function that throws only reads a list of anything, with a call of Julia's runtime.
+ces_kept_in_list(x) = (
+    l = Any[x[1], 4.0]; try
+        ces_get(l, 5)
+    catch
+    end; (l[1]::Float64) * x[1]
+)
+ces_replaced_in_list(x) = (
+    l = Any[3.0, 4.0]; try
+        ces_get(l, 5)
+    catch
+        l[1] = x[1]
+    end; (l[1]::Float64) * x[1]
+)
 const CES_RIGHT = (
     ces_read, ces_copy, ces_copy_dynamic, ces_other, ces_not_thrown, ces_other_chosen, ces_fallback, ces_rethrow,
     ces_not_picked, ces_new_array, ces_wrapped, ces_with_report, ces_grown_copy, ces_other_grown, ces_grown_with_constant,
@@ -760,6 +774,7 @@ const CES_RIGHT = (
     ces_collected, ces_repaired, ces_copy_and_own, ces_copy_and_own_grown, ces_copy_and_own_nested, ces_copy_below,
     ces_copy_recursive, ces_calls_itself, ces_counted, ces_notes_text, ces_notes_integers, ces_notes_in_state,
     ces_counts_in_state, ces_length_after_growth, ces_sum_after_growth, ces_grown_by_callee,
+    ces_kept_in_list, ces_replaced_in_list,
     # libEnzyme cannot differentiate this exchange on Julia 1.10.
     (VERSION >= v"1.11" ? (ces_exchanged,) : ())...,
 )
@@ -785,7 +800,13 @@ ces_logged(x) = (
         ces_log(io, e, x[1])
     end; x[1] * x[2] + 0 * position(io)
 )
-const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged)
+ces_constants_in_list(x) = (
+    l = Any[3.0, 4.0]; try
+        ces_get(l, 5)
+    catch
+    end; (l[1]::Float64) * x[1]
+)
+const CES_RIGHT_WITH_RUNTIME_ACTIVITY = (ces_constant, ces_message, ces_logged, ces_constants_in_list)
 
 function ces_differences(f, x)
     d = zero(x)
@@ -815,6 +836,7 @@ ces_forward(mode, f, x, dx) = autodiff(mode, Const(f), Duplicated, Duplicated(co
 const CES_REVERSE = (Reverse, set_runtime_activity(Reverse))
 const CES_FORWARD = (Forward, set_runtime_activity(Forward))
 const CES_RAISES = Enzyme.Compiler.EnzymeRuntimeActivityError
+const CES_CAUGHT = Enzyme.Compiler.EnzymeCaughtExceptionError
 
 # An atomic addition also reads the number that the error has, which raises first on some versions of Julia.
 const CES_READS_OR_RAISES = Union{CES_RAISES, Enzyme.Compiler.EnzymeExceptionPayloadError}
@@ -1078,6 +1100,95 @@ ces_from_rule(x) = (
     @test autodiff(Forward, ces_slope, Const(ces_from_struct), Duplicated(0.7, 1.0))[1] ≈ 6
     @test ces_slope(ces_from_rule, 0.7) ≈ 3 * 0.7^2 + 22 * 0.7
     @test autodiff(Forward, ces_slope, Const(ces_from_rule), Duplicated(0.7, 1.0))[1] ≈ 6 * 0.7 + 22
+end
+
+# A called function changes the length of an active array, or replaces a field, and then throws. The reverse pass once
+# read and wrote beyond the end of the derivative, or gave the derivative of only one factor. Now the value is right if
+# what the function stored can only be a constant, and otherwise there is an error.
+struct CESAnyError <: Exception
+    b::Any
+end
+mutable struct CESVectorField
+    w::Vector{Float64}
+end
+@noinline ces_push_and_throw(b, v) = (push!(b, v); throw(CESAnyError(b)))
+@noinline ces_push_and_fail(b, v) = (push!(b, v); error("no"))
+@noinline ces_push_scaled(b, v) = (push!(b, 2v + 1); throw(CESAnyError(b)))
+@noinline ces_push_first(b) = (push!(b, b[1]); throw(CESAnyError(b)))
+@noinline ces_resize_and_throw(b, n) = (resize!(b, n); throw(CESAnyError(b)))
+@noinline ces_pop_and_throw(b) = (pop!(b); throw(CESAnyError(b)))
+@noinline ces_empty_and_throw(b) = (empty!(b); throw(CESAnyError(b)))
+@noinline ces_pushfirst_and_throw(b) = (pushfirst!(b, 7.0); throw(CESAnyError(b)))
+@noinline ces_double_and_throw(b) = (append!(b, b); throw(CESAnyError(b)))
+@noinline ces_overwrite_and_throw(b) = (b[2] = 7.0; throw(CESAnyError(b)))
+@noinline ces_fill_and_throw(d, v) = (
+    for i in 1:40
+        d[i] = v
+    end; throw(CESAnyError(d))
+)
+@noinline ces_swap_and_throw(h, n) = (h.w = fill(2.0, n); throw(CESAnyError(h)))
+macro ces_try(call)
+    return esc(
+        :(
+            try
+                $call
+            catch
+            end
+        )
+    )
+end
+
+ces_shape_constant(x) = (b = [3.0, 4.0]; @ces_try(ces_push_and_throw(b, 7.0)); b[3] * x^2)
+ces_shape_scaled(x) = (b = [3.0, 4.0]; @ces_try(ces_push_scaled(b, 3.0)); b[3] * x^2)
+ces_shape_length(x) = (b = [x, 4.0]; @ces_try(ces_push_and_throw(b, 7.0)); length(b) * x^2)
+ces_shape_error(x) = (b = [x, 4.0]; @ces_try(ces_push_and_fail(b, 7.0)); length(b) * x^2)
+ces_shape_same(x) = (b = [x, 4.0]; @ces_try(ces_overwrite_and_throw(b)); length(b) * x^2)
+ces_shape_before(x) = (b = [x, 4.0]; y = b[1]^2; @ces_try(ces_push_and_throw(b, 7.0)); y * length(b))
+ces_shape_loop(x) = (
+    b = [x, 4.0]; s = 0.0; for _ in 1:5
+        @ces_try(ces_push_and_throw(b, 7.0)); s += length(b) * x
+    end; s
+)
+ces_shape_refilled(x) = (b = [3.0, 4.0]; @ces_try(ces_resize_and_throw(b, 3)); b[3] = x; b[3] * x)
+ces_shape_popped(x) = (b = [3.0, 4.0]; @ces_try(ces_pop_and_throw(b)); push!(b, x); b[2] * x)
+ces_shape_emptied(x) = (b = [3.0, 4.0]; @ces_try(ces_empty_and_throw(b)); push!(b, x); b[1] * x)
+
+ces_shape_pushed(x) = (b = [3.0, 4.0]; @ces_try(ces_push_and_throw(b, x)); b[3] * x)
+ces_shape_computed(x) = (b = [3.0, 4.0]; @ces_try(ces_push_scaled(b, x)); b[3] * x)
+ces_shape_copied(x) = (b = [x, 4.0]; @ces_try(ces_push_first(b)); b[3] * x)
+ces_shape_moved(x) = (b = [x, 5.0]; @ces_try(ces_pushfirst_and_throw(b)); b[2] * x)
+ces_shape_doubled(x) = (b = [x, 4.0]; @ces_try(ces_double_and_throw(b)); b[3] * x)
+ces_shape_list(x) = (l = [[1.0]]; w = [x]; @ces_try(ces_push_and_throw(l, w)); l[2][1] * x)
+ces_shape_dict(x) = (d = Dict(1 => 2.0); @ces_try(ces_fill_and_throw(d, x)); d[33] * x)
+ces_shape_dict_after(x) = (d = Dict(1 => 2.0); @ces_try(ces_fill_and_throw(d, 1.0)); d[33] = x; d[33] * x)
+ces_shape_swapped(x) = (h = CESVectorField([x, x]); @ces_try(ces_swap_and_throw(h, 9)); h.w[9] * x^2)
+
+@testset "A called function changes the length and throws: $f" for (f, first_want, second_want) in (
+        (ces_shape_constant, 9.8, 14.0), (ces_shape_scaled, 9.8, 14.0), (ces_shape_length, 4.2, 6.0), (ces_shape_error, 4.2, 6.0),
+        (ces_shape_same, 2.8, 4.0), (ces_shape_before, 4.2, 6.0), (ces_shape_loop, 25.0, 0.0), (ces_shape_refilled, 1.4, nothing),
+        (ces_shape_popped, 1.4, nothing), (ces_shape_emptied, 1.4, nothing),
+    )
+    for mode in CES_REVERSE
+        @test autodiff(mode, f, Active, Active(0.7))[1][1] ≈ first_want
+    end
+    second_want === nothing && continue
+    @test autodiff(Forward, ces_slope, Const(f), Duplicated(0.7, 1.0))[1] ≈ second_want atol = 1.0e-12
+    # LLVM once dropped the end of this derivative, and the program ran on into other code.
+    second = try
+        autodiff(Reverse, ces_slope, Active, Const(f), Active(0.7))[1][2]
+    catch err
+        err
+    end
+    @test second isa CES_CAUGHT || isapprox(second, second_want; atol = 1.0e-12)
+end
+
+@testset "A called function changes the length and throws, not supported: $f" for f in (
+        ces_shape_pushed, ces_shape_computed, ces_shape_copied, ces_shape_moved, ces_shape_doubled, ces_shape_list,
+        ces_shape_dict, ces_shape_dict_after, ces_shape_swapped,
+    )
+    for mode in CES_REVERSE
+        @test_throws CES_CAUGHT autodiff(mode, f, Active, Active(0.7))
+    end
 end
 
 @testset "A function that calls itself, differentiated directly" begin

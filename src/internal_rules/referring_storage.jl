@@ -16,8 +16,12 @@
 
     struct ReferringStorage{T}
         shadow::Vector{T}
-        before::MemoryRef{T}
-        after::MemoryRef{T}
+        # Where the elements began and begin, each as a `Memory` and a place in it. The outer derivative of a second one loses the
+        # address in a `MemoryRef` on its way from here to the reverse pass.
+        before::Memory{T}
+        old_start::Int
+        after::Memory{T}
+        new_start::Int
         length::Int
         # The elements after the first `prefix` ones have moved by `width` positions. Those between are new, or deleted.
         prefix::Int
@@ -107,7 +111,10 @@
     function change_referring_storage!(shadow::Vector{T}, f, args, (old, new), inactive::Bool) where {T}
         before, n = shadow.ref, length(shadow)
         prefix, width = storage_change(f, n, args)
-        inactive && return ReferringStorage{T}(shadow, before, before, n, prefix, width, 1, Memory{T}(undef, 0), true)
+        if inactive
+            mem, start = before.mem, Base.memoryrefoffset(before)
+            return ReferringStorage{T}(shadow, mem, start, mem, start, n, prefix, width, 1, Memory{T}(undef, 0), true)
+        end
         rest, count = prefix - min(width, 0), n + width
         0 <= prefix && rest <= n || throw(DimensionMismatch("the shadow of a vector has only $n elements, too few for this operation"))
         width < 0 && Enzyme.Compiler.hide_output_seeds!(shadow, nothing, -width)
@@ -150,30 +157,30 @@
             clear_numbers!(after.mem, offset + kept, count - kept)
         end
         width > 0 && Enzyme.Compiler.restore_output_seeds!(shadow, nothing, width)
-        return ReferringStorage{T}(shadow, before, after, n, prefix, width, first(changed), saved, false)
+        return ReferringStorage{T}(shadow, mem, start, after.mem, offset, n, prefix, width, first(changed), saved, false)
     end
 
-    function restore_array_storage_shadow(change::ReferringStorage{T}, final_length) where {T}
+    @noinline function restore_array_storage_shadow(change::ReferringStorage{T}, final_length) where {T}
         change.inactive && return nothing
         shadow, before, after, n = change.shadow, change.before, change.after, change.length
+        dst, src = change.old_start, change.new_start
         prefix, width, saved = change.prefix, change.width, change.saved
         # The vector can be longer at the end than it was before. The new elements at its end then need what they refer to.
         # That is known before the first operation is undone. Without references, they are zero.
-        grown = isbitstype(T) ? n < final_length || before.mem !== after.mem : length(shadow) == final_length
+        grown = isbitstype(T) ? n < final_length || before !== after : length(shadow) == final_length
         grown && Enzyme.Compiler.remember_grown_vector!(shadow, final_length)
         rest = prefix - min(width, 0)
-        dst, src = Base.memoryrefoffset(before), Base.memoryrefoffset(after)
         # Inside one `Memory`, at most one of the two parts has moved. The derivatives at the places of the new elements belong to the
         # elements of another array that were there before. A store of a new element has taken its own.
-        return_numbers!(before.mem, dst, after.mem, src, prefix)
-        return_numbers!(before.mem, dst + rest, after.mem, src + rest + width, n - rest)
+        return_numbers!(before, dst, after, src, prefix)
+        return_numbers!(before, dst + rest, after, src + rest + width, n - rest)
         # The deleted elements have not had a derivative since then, unless another array can still read them.
-        isbitstype(T) || clear_numbers!(before.mem, dst + prefix, rest - prefix)
+        isbitstype(T) || clear_numbers!(before, dst + prefix, rest - prefix)
         if !isempty(saved)
-            move_numbers!(saved, 1, before.mem, change.first, length(saved))
-            Base.unsafe_copyto!(before.mem, change.first, saved, 1, length(saved))
+            move_numbers!(saved, 1, before, change.first, length(saved))
+            Base.unsafe_copyto!(before, change.first, saved, 1, length(saved))
         end
-        setfield!(shadow, :ref, before)
+        setfield!(shadow, :ref, place_in_memory(before, dst))
         setfield!(shadow, :size, (n,))
         return nothing
     end

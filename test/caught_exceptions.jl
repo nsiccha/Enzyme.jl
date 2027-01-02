@@ -1303,7 +1303,9 @@ as_view(x) = view([x, 0.3, x], 1:2)
         (InCalled.number_in_catch, as_struct, false), (InCalled.number_in_catch, as_named_tuple, false),
     )
     reverse(g, k) = autodiff(Reverse, g, Active, Const(f), Const(make), Active(0.7), Const(k))[1][3]
-    slope(g, k) = (g(f, make, 0.7 + 1.0e-6, k) - g(f, make, 0.7 - 1.0e-6, k)) / 2.0e-6
+    # If Julia 1.10 knows the value of `k`, it can drop the `catch` and return a wrong value.
+    value(g, x, k) = Base.invokelatest(g, f, make, x, k)
+    slope(g, k) = (value(g, 0.7 + 1.0e-6, k) - value(g, 0.7 - 1.0e-6, k)) / 2.0e-6
     @test reverse(in_called, 1) ≈ slope(in_called, 1) atol = 1.0e-7
     if changes
         @test_throws LostUpdate reverse(in_called, 5)
@@ -1312,7 +1314,7 @@ as_view(x) = view([x, 0.3, x], 1:2)
         @test reverse(unneeded, 5) ≈ slope(unneeded, 5) atol = 1.0e-7
         both = autodiff(ReverseWithPrimal, unneeded, Active, Const(f), Const(make), Active(0.7), Const(5))
         @test both[1][3] ≈ slope(unneeded, 5) atol = 1.0e-7
-        @test both[2] ≈ unneeded(f, make, 0.7, 5)
+        @test both[2] ≈ value(unneeded, 0.7, 5)
     end
     @test autodiff(Forward, in_called, Const(f), Const(make), Duplicated(0.7, 1.0), Const(5))[1] ≈ slope(in_called, 5) atol = 1.0e-7
 end
