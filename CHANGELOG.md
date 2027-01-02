@@ -7,6 +7,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Reverse with runtime activity no longer stops with "UndefVarError: `fwd` not defined" where a program puts a constant array
+  next to one with a derivative in a tuple whose type Julia does not know, as in `(Base.inferencebarrier(x), y)` with
+  `Const(x)`. The merge of upstream's forward rule for tuples on January 2 had left a part of the old one in the reverse rule.
 - Reverse now differentiates a loop that makes an object and then tests its type, as in `E = c .* Diagonal(u); s += E[end, end]` on
   Julia 1.10, where the type of `E` is only known when the program runs, if the loop is in a function that is called and not inlined,
   or if the forward and the reverse pass are separate (`autodiff_thunk`). The reverse pass tested the type before it had made the object
