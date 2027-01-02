@@ -194,6 +194,12 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   with a symmetric sparse `A` stays as it is: Julia itself leaves out too many terms there, so the value is wrong too if
   only one of `x` and `y` is zero in a place. Write `dot(x, A * y)`. Check for `zero_factor_slopes` with
   `Enzyme.has_dogfood_repair`.
+- The gradient of a view with gaps times its own transpose or adjoint, as in `transpose(G) * G` or `G * G'` with
+  `G = view(F, 1:2:10, :)`, no longer has a call that Enzyme differentiates only when it runs (Julia 1.12). The same holds for
+  `transpose(G) * H` with two views of one type, since Julia tests whether both are one matrix when the product runs. For a
+  matrix times its own transpose, the call made the gradient of a small product slower, about four times for a 4×4 result, and
+  code that checks `Enzyme.derivative_report` for calls of this kind refused both gradients. The gradients were right. Check for
+  `self_product_calls` with `Enzyme.has_dogfood_repair`.
 - Enzyme no longer refuses a function that only reads the data it holds, passed without `Const`, because the function asks
   about a type that Julia cannot infer. It stopped with an `EnzymeMutabilityException` if such a type, or a value of such a
   type, reached a method with static parameters that Julia inlined (Julia 1.12), `T <: S`, `x::AbstractVector` or another

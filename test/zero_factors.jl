@@ -130,6 +130,51 @@ end
     end
 end
 
+# The calls of a derivative that Enzyme differentiates only when they run.
+function calls_at_run_time(run)
+    found = String[]
+    for derivative in Enzyme.derivative_report(run).derivatives
+        for finding in something(derivative.findings, ())
+            finding.kind === :enzyme_runtime_fallback && push!(found, finding.callee)
+        end
+    end
+    return found
+end
+
+# LinearAlgebra has functions of its own for a matrix times its transpose or adjoint. It tests whether
+# both are one matrix when the product runs, so the code for two views of one type has these calls too.
+@testset "A matrix times its own transpose" begin
+    weights = reshape(1.0:16.0, 4, 4)
+    own(A) = real(sum(weights .* (transpose(A) * A)))
+    own_adjoint(A) = real(sum(weights .* (A' * A)))
+    own_reversed(A) = real(sum(weights .* (A * transpose(A))))
+    other(A, B) = real(sum(weights .* (transpose(A) * B)))
+    W = weights + transpose(weights)
+    rows = [sin(i + 2j) for i in 1:5, j in 1:4]
+    rows[1, 2] = rows[5, 3] = 0
+    complex_rows = complex.(rows, cos.(rows))
+    complex_rows[2, 2] = 0
+    shadow(A) = view(zeros(eltype(A), 2 * size(A, 1), size(A, 2)), 1:2:(2 * size(A, 1)), :)
+    for (loss, M, slope) in (
+            (own, rows, rows * W), (own_adjoint, rows, rows * W),
+            (own_reversed, permutedims(rows), W * permutedims(rows)),
+            (own, complex_rows, conj.(complex_rows) * W),
+            (own_adjoint, complex_rows, complex_rows * W),
+        )
+        for (A, dA) in ((gapped(M), shadow(M)), (M, zero(M)))
+            found = calls_at_run_time(() -> autodiff(Reverse, loss, Active, Duplicated(A, dA)))
+            @test isempty(found)
+            @test dA ≈ slope
+        end
+    end
+    A, B = gapped(rows), gapped(rows .+ 1)
+    dA, dB = shadow(rows), shadow(rows)
+    found = calls_at_run_time(() -> autodiff(Reverse, other, Active, Duplicated(A, dA), Duplicated(B, dB)))
+    @test isempty(found)
+    @test dA ≈ B * transpose(weights)
+    @test dB ≈ A * weights
+end
+
 form(A, y) = dot([1.0, 2.0, 3.0], A, y)
 
 @testset "dot(x, A, y) with $(nameof(typeof(A)))" for A in (
