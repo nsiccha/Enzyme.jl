@@ -30,7 +30,7 @@ else
 end
 
 # `make_zero(x)` and `make_zero!(x)` without a `seen` table, for a tuple or named
-# tuple (nested to any depth) of floating-point numbers, integers, and Arrays and
+# tuple (nested to any depth) of numbers, type objects, and Arrays and
 # `Ref`s of floating-point numbers, or for such a `Ref` itself: the active point a
 # gradient of several arguments takes. Only Base types qualify, so no package can
 # give a part of such a value a `make_zero` method of its own.
@@ -42,7 +42,7 @@ end
 # zeroing one array twice is harmless, and nothing in such a value can reach
 # itself. Any other value keeps the general path below.
 const MakeZeroFloat = Union{Base.IEEEFloat, Complex{Float16}, Complex{Float32}, Complex{Float64}}
-const MakeZeroInactive = Union{Base.BitInteger, Bool, Nothing}
+const MakeZeroInactive = Union{Base.BitInteger, Bool, Nothing, DataType}
 
 # The most Arrays and `Ref`s a copy compares pairwise instead of using a table
 # (at 32 `Ref`s of one type the 496 comparisons cost less than half of what the
@@ -104,7 +104,11 @@ end
 struct MakeZeroFlatField{P}
     prev::P
 end
-@inline (f::MakeZeroFlatField)(i::Int) = make_zero_flat(getfield(f.prev, i))
+@inline function (f::MakeZeroFlatField{P})(i::Int) where {P}
+    x = getfield(f.prev, i)
+    # Dispatch on a type object can widen the inferred field on Julia 1.10.
+    return fieldtype(P, i) === DataType ? x : make_zero_flat(x)
+end
 
 # The Arrays and `Ref`s of such a value, as a tuple.
 @inline make_zero_flat_refs(x::Union{Array, Base.RefValue}) = (x,)
@@ -583,6 +587,9 @@ end
     # The only value of its type is its own shadow. This saves the lookup of `guaranteed_const`
     # at run time for most values without derivatives.
     Base.issingletontype(RT) && return prev::RT
+    # A bits value contains no references. Reconstruct it field by field
+    # without boxing its fields or walking an object graph.
+    Base.isbitstype(RT) && return make_zero_immutable!(prev, nothing)::RT
     # A mutable struct is looked up in `seen`, where it is found by its address. An immutable one
     # would be found by its contents, and two fields with equal contents would share one shadow.
     # `deepcopy` does not look it up either.
@@ -1473,6 +1480,9 @@ end
         prev::T;
         deduplicate::Union{Val{true}, Val{false}} = Val(true),
     )::Nothing where {T}
+    if T <: Union{Tuple, NamedTuple} && make_zero_flat_leaves(T, false) >= 0
+        return make_zero_flat!(prev)
+    end
     return _make_zero_inplace!(EnzymeCore.make_zero!, prev, deduplicate)
 end
 
@@ -1480,6 +1490,9 @@ end
         prev::T;
         deduplicate::Union{Val{true}, Val{false}} = Val(true),
     )::Nothing where {T}
+    if T <: Union{Tuple, NamedTuple} && make_zero_flat_leaves(T, false) >= 0
+        return make_zero_flat!(prev)
+    end
     return _make_zero_inplace!(EnzymeCore.remake_zero!, prev, deduplicate)
 end
 

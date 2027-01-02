@@ -449,6 +449,7 @@ end
         @test tt(Vector{Array{Float64}}) == tt(Vector{Matrix{Float64}})
         @test tt(Vector{VecOrMat{Float64}}) == tt(Vector{Matrix{Float64}})
         @test tt(Vector{Array{Matrix{Float64}}}) == tt(Vector{Vector{Matrix{Float64}}})
+        @test tt(Union{Vector{Float64}, Matrix{Int}}) == "{}"
     end
 end
 

@@ -544,9 +544,16 @@ end
 @static if VERSION < v"1.11-"
     function typetree_inner(@nospecialize(AT::Type{<:Array}), ctx, dl, seen::TypeTreeTable)
         uAT = Base.unwrap_unionall(AT)
+        # VecOrMat{T} has no single dimension, but every arm has the same
+        # array header and element layout. Check that the first arm's
+        # element type describes the whole union before using its layout.
+        while uAT isa Union
+            uAT = Base.unwrap_unionall(uAT.a)
+        end
         uAT isa DataType || return TypeTree()
         T = (uAT.parameters::Core.SimpleVector)[1]
         Base.has_free_typevars(T) && return TypeTree()
+        AT <: Array{T} || return TypeTree()
         offset = 0
 
         tt = element_storage_typetree(T, ctx, dl, seen)

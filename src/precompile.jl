@@ -45,8 +45,7 @@ end
 
 # What a derivative larger than those of the workload is compiled through besides: the handlers
 # of calls with a rule and of arrays that grow or are copied, and the passes over the caches of
-# such a derivative. Enzyme registers the handlers as it loads (`Compiler.__init__`), so its own
-# image cannot take a derivative that needs them, and names them here instead. None of them
+# such a derivative. Name the handlers that the workload does not exercise here. None of them
 # specializes on the kind of LLVM value it is given, so each needs one signature.
 function precompile_handlers()
     C = Compiler
@@ -320,8 +319,7 @@ end
     precompile(Compiler.first_disjoint_trial!, (Compiler.DisjointTrial, Any, Any))
 end
 
-# Enzyme makes C entry points for these as it loads (`JIT.__init__`), which would compile them
-# then. The workload takes no derivative that uses a pool.
+# The JIT takes C entry points for these. The workload takes no derivative that uses a pool.
 @setup_workload begin
     precompile(Compiler.tape_pool_malloc, (Csize_t,))
     precompile(Compiler.tape_pool_free, (Ptr{Cvoid},))

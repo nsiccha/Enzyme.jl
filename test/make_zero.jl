@@ -1462,6 +1462,7 @@ end
 _allocs_of(f, x) = (f(x); @allocated f(x))
 _allocs_of2(f, x, s) = (f(x, s); @allocated f(x, s))
 _allocs_of_kw(f, x, dedup) = (f(x; deduplicate = dedup); @allocated f(x; deduplicate = dedup))
+generic_remake_zero!(x) = Enzyme.Compiler._make_zero_inplace!(Enzyme.remake_zero!, x, Val(true))
 
 @testset "generated make_zero!/remake_zero! zero allocations and edge cases" begin
     @testset "alias-free acyclic 1-arg zero allocations" begin
@@ -1771,8 +1772,10 @@ _allocs_of_kw(f, x, dedup) = (f(x; deduplicate = dedup); @allocated f(x; dedupli
         for f in (Enzyme.make_zero!, Enzyme.remake_zero!)
             @test _allocs_of_kw(f, deep, Val(false)) == 0
         end
-        # Even with `deduplicate = Val(true)`, immutable wrappers are not heap-boxed into `seen`
-        @test _allocs_of(Enzyme.remake_zero!, deep) == _allocs_of(Enzyme.remake_zero!, t_pair)
+        # A flat pair skips the set. Compare the generic path on the same pair
+        # to check that immutable wrappers add no heap boxes to the set.
+        @test _allocs_of(Enzyme.remake_zero!, t_pair) == 0
+        @test _allocs_of(Enzyme.remake_zero!, deep) == _allocs_of(generic_remake_zero!, t_pair)
 
         mixed = Wrapper((1.5, Wrapper([2.0]), Wrapper([3.0])))
         @test_throws ArgumentError Enzyme.make_zero!(mixed; deduplicate = Val(false))

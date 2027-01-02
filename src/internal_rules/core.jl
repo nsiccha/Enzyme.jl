@@ -1007,9 +1007,19 @@ function EnzymeRules.reverse(
         func::Const{typeof(Base.deepcopy)},
         dret::Active,
         tape,
-        x::Active,
+        x::Annotation,
     )
-    return (dret.val,)
+    return (x isa Active ? dret.val : nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        dret::NTuple{N, Active},
+        tape,
+        x::Annotation,
+    ) where {N}
+    return (x isa Active ? map(Base.Fix2(getfield, :val), dret) : nothing,)
 end
 
 # The copy of a value that holds numbers beside references, made by a rule compiled for

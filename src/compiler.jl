@@ -625,7 +625,7 @@ import ..Enzyme: @safe_debug, @safe_info, @safe_warn, @safe_error
 include("compiler/kernel_rules.jl")
 include("compiler/utils.jl")
 
-# Before the JIT, whose `__init__` takes the pool's functions as C function pointers.
+# Before the JIT, which takes the pool's functions as C function pointers.
 include("compiler/tape_pool.jl")
 include("compiler/tape_workspace.jl")
 include("compiler/tape_frame_chunk.jl")
@@ -633,7 +633,7 @@ include("compiler/unread_tapes.jl")
 include("compiler/zero_fills.jl")
 include("compiler/tracked_tape_pool.jl")
 include("compiler/unread_call_records.jl")
-# The JIT's `__init__` takes these too. `compiler/arrays_behind_objects.jl`, `compiler/swallowed_errors.jl`
+# The JIT takes these too. `compiler/arrays_behind_objects.jl`, `compiler/swallowed_errors.jl`
 # and `compiler/exception_edges.jl` define them.
 function enter_overwrites_behind end
 function enter_overwrites_between end
