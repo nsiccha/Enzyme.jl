@@ -502,9 +502,17 @@ end
 
 # Whether `call` calls Julia code that has no derivative or only writes a text, as a logging macro does.
 function writes_message(call::LLVM.CallInst)::Bool
+    is_message_call(call) && return true
+    return is_inactive_call(call) && (dynamic_call_operands(call) !== nothing || called_method(call) !== nothing)
+end
+
+# Whether `call` calls a function that only writes a text about its arguments.
+function is_message_call(call::LLVM.CallInst)::Bool
     operands = dynamic_call_operands(call)
-    operands === nothing && return calls_message_method(call)
-    is_inactive_call(call) && return true
+    if operands === nothing
+        mi = called_method(call)
+        return mi !== nothing && is_message_method(mi)
+    end
     i, splat = operands
     splat && return false
     args = call.arguments
@@ -525,13 +533,14 @@ function writes_message(call::LLVM.CallInst)::Bool
     return false
 end
 
-# The same for a call of a compiled method.
-function calls_message_method(call::LLVM.CallInst)::Bool
+function called_method(call::LLVM.CallInst)::Union{Nothing, Core.MethodInstance}
     callee = called_function_name(call) in BUILTIN_CALLS ? call.arguments[1] : call.called_operand
-    isa(callee, LLVM.Function) || return false
+    isa(callee, LLVM.Function) || return nothing
     mi, _ = enzyme_custom_extract_mi(callee, false)
-    isa(mi, Core.MethodInstance) || return false
-    is_inactive_call(call) && return true
+    return isa(mi, Core.MethodInstance) ? mi : nothing
+end
+
+function is_message_method(mi::Core.MethodInstance)::Bool
     types = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
     F = types[1]
     F === typeof(Core.kwcall) && length(types) >= 3 && (F = types[3])
