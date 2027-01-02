@@ -1286,17 +1286,25 @@ end
 # need a tape in callers of storage-changing rules, including callers that
 # reach one through a helper. Keep recomputation in read-only callees such
 # as pairwise reductions.
+# The reverse of such a rule changes the header, too: it sets the shadow back.
+# If that is differentiated again, nothing undoes this for the shadow of the
+# shadow, and a reloaded header leads to the wrong Memory.
 function storage_change_callers(mod::LLVM.Module)
     callers = Set{LLVM.Function}()
     @static if VERSION >= v"1.11-"
         work = LLVM.Function[]
         for f in mod.functions
-            haskey(f.function_attributes, "enzyme_math") || continue
             mi = function_method_instance(f)
             mi === nothing && continue
             params = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters::Core.SimpleVector
             isempty(params) && continue
             F = params[1]
+            if F === typeof(Enzyme.restore_array_storage_shadow)
+                push!(callers, f)
+                push!(work, f)
+                continue
+            end
+            haskey(f.function_attributes, "enzyme_math") || continue
             if F === typeof(Core.kwcall) && length(params) >= 3
                 F = params[3]
             end
@@ -6049,7 +6057,7 @@ function removeDeadArgs!(
     propagate_returned!(mod; keep_return_roots = post_gc_fixup)
     pre_attr!(mod, attributor)
     if attributor
-        API.EnzymeDetectReadonlyOrThrow(mod)
+        detect_readonly_or_throw!(mod)
         LLVM.@dispose pb = PassBuilder() begin
             register!(pb, EnzymeAttributorPass())
             add!(pb, ModulePassManager()) do mpm
@@ -6082,7 +6090,7 @@ function removeDeadArgs!(
         end
         LLVM.run!(pb, mod)
     end
-    API.EnzymeDetectReadonlyOrThrow(mod)
+    detect_readonly_or_throw!(mod)
     post_attr!(mod, attributor)
     propagate_returned!(mod; keep_return_roots = post_gc_fixup)
 

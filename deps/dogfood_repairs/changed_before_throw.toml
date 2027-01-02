@@ -1,0 +1,2 @@
+summary = "Return the right derivative, or raise `EnzymeCaughtExceptionError`, if a called function changes something and then throws an error that the program catches: Forward once left out what a function changed that always throws, a function with the `try` in it counted as read-only, and Reverse did not follow an array that grew or was replaced"
+tests = ["test/changes_before_a_throw.jl", "test/caught_error_storage.jl", "test/caught_exceptions.jl"]

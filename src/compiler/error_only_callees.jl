@@ -12,7 +12,7 @@
 const FunctionRef = LLVM.API.LLVMValueRef
 
 """
-    invoke_error_only_callees!(mod, job, meta, interp, enzyme_ctx)::Nothing
+    invoke_error_only_callees!(mod, job, meta, interp, enzyme_ctx, tangents = false)::Nothing
 
 Replace the body of each callee in `mod` that runs only before an error by a call of the same
 method through `jl_invoke`, and erase the functions that only those bodies used. Such a callee
@@ -26,15 +26,19 @@ These keep their body:
 - a callee that calls no other compiled function, which is about as small as its replacement,
 - a callee that code in this module may call inside a `try`: what it wrote before the error is
   then read, and Enzyme has to see it,
+- with `tangents`, for a derivative in Forward, a callee with an argument in which it can change
+  something that has a derivative: a `try` in another module may call this function,
 - a callee that returns something else when it is not differentiated ([`within_autodiff`](@ref)),
 - a callee with a custom rule, one from an overlay method table, and an opaque closure,
 - every callee in code that runs without Julia's runtime, as on a GPU.
 """
-function invoke_error_only_callees!(mod::LLVM.Module, @nospecialize(job::CompilerJob), meta, interp, enzyme_ctx::EnzymeContext)::Nothing
+function invoke_error_only_callees!(
+        mod::LLVM.Module, @nospecialize(job::CompilerJob), meta, interp, enzyme_ctx::EnzymeContext, tangents::Bool = false,
+    )::Nothing
     GPUCompiler.uses_julia_runtime(job) || return nothing
 
     entry = (meta.entry::LLVM.Function).ref
-    search = ErrorOnlySearch(interp, job.world)
+    search = ErrorOnlySearch(interp, job.world, tangents)
     names = mod.functions
     for (mi, k) in meta.compiled
         name = GPUCompiler.safe_name(k.specfunc)
@@ -114,14 +118,15 @@ end
 struct ErrorOnlySearch
     interp::Any
     world::UInt
+    tangents::Bool
     methods::Dict{FunctionRef, Core.MethodInstance}
     used::Dict{FunctionRef, Vector{FunctionRef}}
     bodies::Set{FunctionRef}
     doomed::Dict{FunctionRef, Set{LLVM.BasicBlock}}
     required::Dict{FunctionRef, Set{FunctionRef}}
 end
-ErrorOnlySearch(@nospecialize(interp), world::UInt) = ErrorOnlySearch(
-    interp, world, Dict{FunctionRef, Core.MethodInstance}(), Dict{FunctionRef, Vector{FunctionRef}}(), Set{FunctionRef}(),
+ErrorOnlySearch(@nospecialize(interp), world::UInt, tangents::Bool) = ErrorOnlySearch(
+    interp, world, tangents, Dict{FunctionRef, Core.MethodInstance}(), Dict{FunctionRef, Vector{FunctionRef}}(), Set{FunctionRef}(),
     Dict{FunctionRef, Set{LLVM.BasicBlock}}(), Dict{FunctionRef, Set{FunctionRef}}(),
 )
 
@@ -195,6 +200,8 @@ function is_invocable(search::ErrorOnlySearch, fn::LLVM.Function, mi::Core.Metho
     table = Core.Compiler.method_table(search.interp)
     cached_has_frule(specTypes, search.world, table) && return false
     cached_has_rrule(specTypes, search.world, table) && return false
+    # Enzyme makes no derivative of a function that an `inactive` rule names, such as those that print.
+    search.tangents && can_change_derivatives(mi, search.world) && !cached_is_inactive(specTypes, search.world, table) && return false
     # `within_autodiff()` is `true` only in code that Enzyme compiles, so a method may raise an
     # error there and return in the code that Julia compiles.
     return native_return_type(search.world, mi) <: method_return_type(search, fn.ref)
@@ -203,6 +210,17 @@ end
 function calls_compiled(search::ErrorOnlySearch, ref::FunctionRef)::Bool
     for callee in get(search.used, ref, FunctionRef[])
         callee != ref && haskey(search.methods, callee) && return true
+    end
+    return false
+end
+
+# Whether an argument of `mi` can lead to memory that has a derivative.
+function can_change_derivatives(mi::Core.MethodInstance, world::UInt)::Bool
+    sig = Base.unwrap_unionall(mi.specTypes)
+    sig isa DataType || return true
+    for T in sig.parameters
+        T isa Type || return true
+        isbitstype(T) || guaranteed_const_nongen(T, world) || return true
     end
     return false
 end

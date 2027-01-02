@@ -24,6 +24,41 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   `C` that stays symmetric whatever the inputs are was not affected. If `C` has a derivative, Enzyme now computes the full
   product, and the result is still exactly symmetric, as `cholesky` needs it. Check for `symmetric_output_slopes` with
   `Enzyme.has_dogfood_repair`.
+- Enzyme no longer returns a wrong derivative, or ends Julia, if a called function changes something and then throws an
+  error that the program catches:
+  - `Forward` once **lost the derivative of such a change without an error** if the function always throws, also in
+    `Forward` over `Forward`. That includes functions that throw on a condition whose value is known to the compiler, as
+    `k > 1` in a call with `k = 2`, functions that Julia only finds when the program runs, as in `f = functions[1]; f(x)`,
+    and those on other threads or tasks. It also includes changes that the `try` itself made before such a call. The
+    derivative is now right, or there is an `EnzymeCaughtExceptionError`, as in some loops. It can still be wrong without
+    an error if a rule throws after it has changed its argument, as that of `cholesky!` does for a matrix that is not
+    positive definite. With `@atomicswap` before the error, there now is an `EnzymeNoDerivativeError`, as there is without
+    a `try`.
+  - `Forward` and `Reverse` once **returned a wrong value and a wrong derivative without an error** if the `try` was in a
+    called function, because Enzyme took that function for one that only reads.
+  - `Reverse` once read and wrote beyond the end of a derivative if the function made an array longer or put another array
+    in its place. It **returned the derivative of only one factor without an error**, or ended Julia with a segmentation
+    fault. The derivative is now right if the function stored only constants, or an array of the program itself.
+    Otherwise there is an `EnzymeCaughtExceptionError`. That error now also comes in a few programs that were right
+    before: if the function changes an element of an `Any` or `Real` array that is an argument of the differentiated
+    function, pushes a tuple of constants onto an array of tuples, or has the `try` itself and stores a constant there
+    that it got as an argument.
+  - `Reverse` once **lost derivatives without an error** if the function made an array shorter, as with `empty!`, and the
+    program then added elements to it. In loops, this ended in a `BoundsError` on Julia 1.10.
+  - `Reverse` over `Reverse` once crashed for each function that changed an active array and then threw.
+  - `Reverse` once refused a program with an `EnzymeCaughtExceptionError` if the function that throws only read an element
+    of an `Any` array.
+  - **Still wrong without an error**, in `Forward` and `Reverse`: the function stores a number in a global array before it
+    throws, and the program reads it there afterwards. The same goes for `Reverse` if the function always throws and the
+    array is an argument marked `Const`.
+- `Reverse` over `Reverse` once **lost part of a second derivative without an error** on Julia 1.11 and later if a function
+  that is not inlined made a vector longer and stored an active number in the new element, as with `push!`. For
+  `b = [x, 4.0]; f!(b, x); b[3] * x`, with a function `f!` that calls `push!(b, x)`, it gave 1 instead of 2.
+- `Reverse` over `Reverse` no longer ends Julia with a segmentation fault, or raises a `BoundsError` that the program does
+  not, if the program copies an array of structs that hold both numbers and references, such as
+  `struct P; w::Float64; v::Vector{Float64}; end`.
+- The same crash is gone for `Reverse` over `Reverse` on Julia 1.11 and later if the program makes a vector of structs longer,
+  as with `push!`, and a struct holds an integer or a reference beside its number.
 - Reverse gradients no longer get slower by a step when a function reads many constant arrays and writes many others. Before
   each call, Enzyme checks that the written arrays share no memory with the constant ones. Past 256 pairs of arrays, such
   as 40 constant and 7 written ones, that check went through all objects in every call, and could also allocate. It now

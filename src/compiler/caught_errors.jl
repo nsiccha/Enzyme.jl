@@ -833,11 +833,13 @@ const HOLDS_MEMORY_OF = "enzymejl_holds_memory_of"
 # A function in `mod` that calls `f` with an object, unless that is null, and with another object or an address. It gives
 # what `f` returns: a number for `caught_share`, else whether it is `true`.
 function origin_test!(mod::LLVM.Module, name::String, f::Function)::LLVM.Function
-    haskey(mod.functions, name) && return mod.functions[name]
     by_address, counts = name == LEADS_TO_ADDRESS, name == CAUGHT_SHARE
     result = counts ? LLVM.Int64Type() : LLVM.Int1Type()
-    test = LLVM.Function(mod, name, LLVM.FunctionType(result, [object_type(), by_address ? LLVM.Int64Type() : object_type()]))
+    type = LLVM.FunctionType(result, [object_type(), by_address ? LLVM.Int64Type() : object_type()])
+    haskey(mod.functions, name) && return mod.functions[name]
+    test = LLVM.Function(mod, name, type)
     test.linkage = LLVM.Linkage.Internal
+    push!(test.function_attributes, StringAttribute(HELPER))
     push!(test.function_attributes, EnumAttribute(:noinline))
     push!(test.function_attributes, StringAttribute("enzyme_inactive"))
     push!(test.function_attributes, StringAttribute("enzyme_no_escaping_allocation"))

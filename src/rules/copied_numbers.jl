@@ -89,8 +89,9 @@ function load_stored_number!(B::LLVM.IRBuilder, @nospecialize(T::LLVM.LLVMType),
 end
 
 function store_stored_number!(B::LLVM.IRBuilder, @nospecialize(value::LLVM.Value), @nospecialize(address::LLVM.Value), alignment::Int)
-    store!(B, value, address).alignment = alignment
-    return nothing
+    store = store!(B, value, address)
+    store.alignment = alignment
+    return store
 end
 
 # The bytes of a number that `keep_stored_numbers!` puts aside.
@@ -131,6 +132,7 @@ function stored_numbers_function!(
 
     f = LLVM.Function(mod, name, FT)
     f.linkage = LLVM.Linkage.Internal
+    push!(f.function_attributes, StringAttribute(HELPER))
     push!(f.function_attributes, EnumAttribute(:nounwind))
     push!(f.function_attributes, EnumAttribute(:nofree))
     # GC lowering takes a call that only accesses its arguments for no safepoint, which is right.
@@ -172,7 +174,9 @@ function stored_numbers_function!(
                 element = stored_number_address!(builder, elements, index, numbers.stride, offset, F)
                 if gives
                     value = load_stored_number!(builder, T, element, alignment)
-                    store_stored_number!(builder, LLVM.null(T), element, alignment)
+                    cleared = store_stored_number!(builder, LLVM.null(T), element, alignment)
+                    # An outer derivative cannot see what the zero is: where there is no original, nothing reads the number.
+                    cleared.metadata["enzyme_truetype"] = fullmd_entries_to_md([(Enzyme.typetree_primitive(F), 0)])
                     block === loop || continue
                     original = stored_number_address!(builder, other, index, numbers.stride, offset, F)
                     sum = fadd!(builder, load_stored_number!(builder, T, original, alignment), value)

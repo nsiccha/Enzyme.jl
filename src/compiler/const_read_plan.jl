@@ -307,6 +307,8 @@ function reaches_return(bb::LLVM.BasicBlock)::Bool
         b in seen && continue
         push!(seen, b)
         term = LLVM.terminator(b)
+        # A derivative that libEnzyme is still building has blocks without an end: they can go anywhere.
+        term === nothing && return true
         isa(term, LLVM.RetInst) && return true
         for succ in LLVM.successors(term)
             push!(todo, succ)
