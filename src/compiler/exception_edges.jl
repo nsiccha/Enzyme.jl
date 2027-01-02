@@ -426,8 +426,11 @@ Address(@nospecialize(value::LLVM.Value), deep::Bool)::Address = Address(value, 
 const ArgumentParts = Vector{Tuple{Int, Int}}
 
 # Which parts of the arguments of a function to find: behind which it may write (`:written`), and that a number
-# (`:numbers`) or in place of a reference (`:replaced`), which it may return (`:returned`), or which it may put in
-# the memory for a result, at a position and a byte (`:result`).
+# (`:numbers`), a number that depends on more than its arguments (`:computed`) or in place of a reference
+# (`:replaced`), which it may return (`:returned`), or which it may put in the memory for a result, at a position and a
+# byte (`:result`). And the arguments from which it computes numbers that it puts anywhere (`:given`), and those that it
+# may put into an older object (`:kept`), with `ANYWHERE` for what it has loaded from one. Also behind which it may put a
+# number or an object that holds one (`:shown`), and all arguments if it may put one into a global array (`:global`).
 const PartsKey = Tuple{Symbol, LLVM.Function, Int, Int}
 
 # What the pass knows of the functions that a `try` calls.
@@ -479,7 +482,7 @@ function known_parts!(known::KnownFunctions, key::PartsKey)::ArgumentParts
     end
     parts = known.parts[key] = Tuple{Int, Int}[]
     push!(known.open, key)
-    union!(parts, find_parts(known, key))
+    union!(parts, look_for_parts(known, key))
     pop!(known.open)
     if isempty(known.open) && known.cyclic[]
         # A function in a cycle was read before all was known of the others. Repeat until nothing is new.
@@ -500,16 +503,23 @@ function add_parts!(known::KnownFunctions)::Bool
         parts = known.parts[key]
         before = length(parts)
         push!(known.open, key)
-        union!(parts, find_parts(known, key))
+        union!(parts, look_for_parts(known, key))
         pop!(known.open)
         added |= length(parts) > before
     end
     return added || length(known.parts) > count
 end
 
+# Most functions here lead back to `known_parts!`. In such a circle, Julia 1.10 can infer that a function always returns
+# `true` although it does not, and then leaves the other branch out. So hide the way back.
+look_for_parts(known::KnownFunctions, key::PartsKey)::ArgumentParts = Base.inferencebarrier(find_parts)(known, key)::ArgumentParts
+
 function find_parts(known::KnownFunctions, key::PartsKey)::ArgumentParts
     what, fn, i, inside = key
     what == :returned && return find_returned(known, fn)
+    what == :given && return find_given(known, fn)
+    what == :kept && return find_kept(known, fn)
+    what == :global && return find_global_stores(known, fn)
     what == :result || return find_written(known, fn, what)
     return find_result(known, fn, i, inside)
 end
@@ -712,6 +722,9 @@ end
 
 is_passed_by_reference(arg::LLVM.Argument)::Bool = passed_type(arg.parent, LLVM.index(arg)) !== nothing
 
+# Functions of Julia's runtime that return an element or a field, in a new object if it is stored inline.
+const ELEMENT_READS = ("jl_arrayref", "jl_genericmemoryref", "jl_get_nth_field_checked")
+
 # Whether `store` puts a new handler in the task, as compiled code does from Julia 1.11 on.
 function sets_handler(store::LLVM.StoreInst)::Bool
     value = store.operands[1]
@@ -720,8 +733,17 @@ function sets_handler(store::LLVM.StoreInst)::Bool
         called_function_name(value.operands[1]) == "julia.except_enter"
 end
 
-# The addresses that `inst` may write to.
-function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool = false)::Vector{Address}
+# The addresses that `inst` may write to, with `on_throw` only if it may then still throw. Nothing that `written_addresses`
+# calls may call this method, for the reason at `look_for_parts`.
+function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool)::Vector{Address}
+    if on_throw && isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
+        fn = inst.called_operand
+        !isempty(fn.blocks) && writes_only_on_return(known, fn) && return Address[]
+    end
+    return written_addresses(inst, known)
+end
+
+function written_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Address}
     if isa(inst, LLVM.StoreInst)
         return sets_handler(inst) ? Address[] : Address[Address(inst.operands[2], false)]
     end
@@ -734,12 +756,12 @@ function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_thr
     (writes_memory(inst) && root_path_may_write(inst)) || return Address[]
     # Julia 1.10 reshapes an array by making a header that shares its data. A later
     # store through the new header still reaches the data (see `returned_origins`).
-    called_function_name(inst) in ARRAY_RESHAPES && return Address[]
+    name in ARRAY_RESHAPES && return Address[]
+    public_runtime_name(name) in ELEMENT_READS && return Address[]
     makes_exception(inst) && return Address[]
     has_no_method(inst) && return Address[]
     callee = inst.called_operand
     isa(callee, LLVM.Function) || return argument_addresses(inst, [(0, ITSELF)])
-    on_throw && !isempty(callee.blocks) && writes_only_on_return(known, callee) && return Address[]
     return argument_addresses(inst, known_parts!(known, (:written, callee, 0, 0)))
 end
 
@@ -854,7 +876,9 @@ function find_written(known::KnownFunctions, fn::LLVM.Function, what::Symbol)::A
     written = Tuple{Int, Int}[]
     for bb in fn.blocks, inst in bb.instructions
         found = what == :written ? written_addresses(inst, known) :
-            what == :numbers ? number_addresses(inst, known) : replaced_addresses(inst, known)
+            what == :numbers ? number_addresses(inst, known) :
+            what == :shown ? shown_addresses(inst, known) :
+            what == :computed ? computed_addresses(inst, known) : replaced_addresses(inst, known)
         union!(written, argument_parts(address_sources(found, known)))
     end
     return written
@@ -892,6 +916,13 @@ struct ChangedPlace
     offset::Int
     type::Union{Nothing, LLVM.LLVMType}
 end
+
+# The objects from before a call, or a `try`, that code there may have put into another one, and whether there can be more.
+struct OlderObjects
+    named::Vector{LLVM.Value}
+    unnamed::Bool
+end
+OlderObjects()::OlderObjects = OlderObjects(LLVM.Value[], false)
 
 # For the `offset` of an object: raise too if a reference in it can have been replaced, by the type of the object.
 const OR_REPLACED = -1
@@ -1297,6 +1328,97 @@ function number_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector
     return written_addresses(inst, known)
 end
 
+# The operations on numbers whose result is a constant if those numbers are.
+const NUMBER_OPERATIONS = (
+    LLVM.Opcode.FAdd, LLVM.Opcode.FSub, LLVM.Opcode.FMul, LLVM.Opcode.FDiv, LLVM.Opcode.FNeg, LLVM.Opcode.FPExt,
+    LLVM.Opcode.FPTrunc, LLVM.Opcode.SIToFP, LLVM.Opcode.UIToFP, LLVM.Opcode.BitCast, LLVM.Opcode.Select, LLVM.Opcode.PHI,
+)
+
+# Add what the number `value` is computed from, other than constants, to `sources`.
+function add_number_sources!(sources::Vector{LLVM.Value}, @nospecialize(value::LLVM.Value))::Nothing
+    seen, todo = Set{LLVM.Value}(), LLVM.Value[value]
+    while !isempty(todo)
+        val = pop!(todo)
+        (isa(val, LLVM.Constant) || val in seen) && continue
+        push!(seen, val)
+        if isa(val, LLVM.PHIInst)
+            append!(todo, LLVM.Value[from for (from, _) in val.incoming])
+        elseif isa(val, LLVM.Instruction) && val.opcode in NUMBER_OPERATIONS
+            append!(todo, collect(LLVM.Value, val.operands))
+        else
+            push!(sources, val)
+        end
+    end
+    return nothing
+end
+
+# What the numbers that `inst` stores, or that the function it calls computes only from its arguments and stores, are
+# computed from.
+function stored_number_sources(inst::LLVM.Instruction, known::KnownFunctions)::Vector{LLVM.Value}
+    sources = LLVM.Value[]
+    if isa(inst, LLVM.StoreInst)
+        may_hold_address(inst.operands[1].value_type) || add_number_sources!(sources, inst.operands[1])
+    elseif isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function) && !isempty(inst.called_operand.blocks)
+        for (i, _) in known_parts!(known, (:given, inst.called_operand, 0, 0))
+            add_number_sources!(sources, inst.arguments[i])
+        end
+    end
+    return sources
+end
+
+function find_given(known::KnownFunctions, fn::LLVM.Function)::ArgumentParts
+    given = Tuple{Int, Int}[]
+    for bb in fn.blocks, inst in bb.instructions, source in stored_number_sources(inst, known)
+        isa(source, LLVM.Argument) && union!(given, [(Int(LLVM.index(source)), ITSELF)])
+    end
+    return given
+end
+
+function has_other_source(sources::Vector{LLVM.Value})::Bool
+    for source in sources
+        isa(source, LLVM.Argument) || return true
+    end
+    return false
+end
+
+# The addresses where `inst` may put a number that is computed from more than constants and arguments, or a reference
+# to one. An array that only gets longer at its end has none there yet.
+function computed_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Address}
+    if isa(inst, LLVM.StoreInst)
+        value = inst.operands[1]
+        may_hold_address(value.value_type) && return written_addresses(inst, known)
+        # Nor is the length of an array one.
+        is_array(first(get_base_and_offset(inst.operands[2]))) && return Address[]
+        has_other_source(stored_number_sources(inst, known)) || return Address[]
+    elseif isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
+        callee = inst.called_operand
+        (startswith(callee.name, "llvm.memset.") || only_grows_at_end(callee)) && return Address[]
+        if !isempty(callee.blocks)
+            writes_memory(inst) || return Address[]
+            what = has_other_source(stored_number_sources(inst, known)) ? :numbers : :computed
+            return argument_addresses(inst, known_parts!(known, (what, callee, 0, 0)))
+        end
+    end
+    return written_addresses(inst, known)
+end
+
+# Whether `inst` may put a number that is not a constant in memory that it did not make itself.
+puts_computed_numbers(inst::LLVM.Instruction, known::KnownFunctions)::Bool =
+    !isempty(stored_number_sources(inst, known)) || !isempty(computed_addresses(inst, known))
+
+# Whether `fn` is the function of Julia that makes a vector longer at its end, or one that only makes room, also in a `Dict`.
+# These keep the place of the elements.
+function only_grows_at_end(fn::LLVM.Function)::Bool
+    @static if VERSION >= v"1.11-"
+        mi = first(enzyme_custom_extract_mi(fn, false))
+        isa(mi, Core.MethodInstance) || return false
+        F = Base.unwrap_unionall(mi.specTypes).parameters[1]
+        return F === typeof(Base._growend!) || F === typeof(sizehint!) && mi.def.module === Base
+    else
+        return public_runtime_name(fn.name) in ("jl_array_grow_end", "jl_array_sizehint")
+    end
+end
+
 function is_array(@nospecialize(val::LLVM.Value))::Bool
     is_tracked_reference(val) || return false
     found, T, _ = abs_typeof(val, enzyme_context())
@@ -1385,11 +1507,12 @@ end
 # The addresses that are stored in the slot or the object `memory`, at the byte `inside` or anywhere. Do not
 # change the result: it is kept for the next time.
 function stored_references(@nospecialize(memory::LLVM.Value), inside::Int, deep::Bool, known::KnownFunctions)::Vector{Address}
-    # While a function is looked at, not all is known of those that it calls.
-    isempty(known.open) || return find_stored_references(memory, inside, deep, known)
     key = Address(memory, inside, deep)
     haskey(known.stored, key) && return known.stored[key]
-    return known.stored[key] = find_stored_references(memory, inside, deep, known)
+    found = find_stored_references(memory, inside, deep, known)
+    # Not all is known yet of functions that call each other.
+    known.cyclic[] || (known.stored[key] = found)
+    return found
 end
 
 function find_stored_references(@nospecialize(memory::LLVM.Value), inside::Int, deep::Bool, known::KnownFunctions)::Vector{Address}
@@ -1540,9 +1663,35 @@ function marked_bytes(@nospecialize(ref::LLVM.Value))::Int
     return 0
 end
 
-# The value of `val`, which `is_available` at the start of the `try`, loaded anew if need be.
+# `val`, which is available at the start of the `try`, for code in the `catch` that only an exception from this entry
+# reaches. Another entry of the same `try`, as in an unrolled loop, can lead to the `catch` without `val`.
+function value_in_catch(t::TryAnalysis, @nospecialize(val::LLVM.Value))::LLVM.Value
+    handler, entry = t.region.handler, t.region.enter.parent
+    isa(val, LLVM.Instruction) || return val
+    instruction_dominates(t.tree, val, first(handler.instructions)) && return val
+    none = LLVM.null(val.value_type)
+    for phi in handler.instructions
+        isa(phi, LLVM.PHIInst) || break
+        phi.value_type == val.value_type || continue
+        found = true
+        for (value, from) in phi.incoming
+            found &= value == (from == entry ? val : none)
+        end
+        found && return phi
+    end
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(first(handler.instructions)))
+    phi = phi!(B, val.value_type)
+    for pred in handler.predecessors
+        push!(phi.incoming, (pred == entry ? val : none, pred))
+    end
+    dispose(B)
+    return phi
+end
+
+# The value of `val`, which `is_available` at the start of the `try`, for the `catch`, loaded anew if need be.
 function rebuild!(B::LLVM.IRBuilder, t::TryAnalysis, @nospecialize(val::LLVM.Value))::LLVM.Value
-    (isa(val, LLVM.Instruction) && !instruction_dominates(t.tree, val, t.region.enter)) || return val
+    (isa(val, LLVM.Instruction) && !instruction_dominates(t.tree, val, t.region.enter)) || return value_in_catch(t, val)
     from = rebuild!(B, t, isa(val, LLVM.LoadInst) ? first(get_base_and_offset(val.operands[1])) : val.operands[1])
     isa(val, LLVM.BitCastInst) && return bitcast!(B, from, val.value_type)
     isa(val, LLVM.AddrSpaceCastInst) && return addrspacecast!(B, from, val.value_type)
@@ -1646,6 +1795,155 @@ function renew_preserves!(call::LLVM.CallInst, region::TryRegion)::Vector{LLVM.C
     return fresh
 end
 
+# The parts of the arguments of `fn` that it may put into an older object.
+function find_kept(known::KnownFunctions, fn::LLVM.Function)::ArgumentParts
+    parts, places = Tuple{Int, Int}[], Dict{LLVM.Value, LLVM.Value}()
+    for bb in fn.blocks, inst in bb.instructions
+        moves_references(inst, known) && push!(parts, (0, ANYWHERE))
+        for (val, loaded) in kept_sources(inst, known)
+            if isa(val, LLVM.Argument)
+                push!(parts, (LLVM.index(val), loaded ? ANYWHERE : ITSELF))
+            elseif isa(inst, LLVM.StoreInst) && isa(val, LLVM.CallInst) && !loaded
+                # Two places for one new object: each would get a shadow of its own.
+                get!(places, val, inst.operands[2]) == inst.operands[2] || push!(parts, (0, ANYWHERE))
+            end
+        end
+    end
+    return unique!(parts)
+end
+
+# The values that `inst` may put into an object that is older than its function, each with whether it is only a part of the
+# value, or what a call returns that got it.
+function kept_sources(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Tuple{LLVM.Value, Bool}}
+    todo = Tuple{Address, Bool}[]
+    if isa(inst, LLVM.StoreInst)
+        if may_hold_address(inst.operands[1].value_type)
+            is_from_argument(replaced_addresses(inst, known), known) && push!(todo, (Address(inst.operands[1], true), false))
+        end
+    elseif isa(inst, LLVM.CallInst)
+        for (i, inside) in kept_parts(inst, known)
+            i == 0 || append!(todo, kept_argument(inst.arguments[i], inside))
+        end
+    end
+    return whole_sources(todo, known)
+end
+
+# The parts of its arguments that `call` may put into an older object. A vector that gets longer at its end does so with its
+# own memory, and each element keeps its place.
+function kept_parts(call::LLVM.CallInst, known::KnownFunctions)::ArgumentParts
+    callee = call.called_operand
+    (isa(callee, LLVM.Function) && !isempty(callee.blocks) && !only_grows_at_end(callee)) || return Tuple{Int, Int}[]
+    return known_parts!(known, (:kept, callee, 0, 0))
+end
+
+# Whether one of `addresses` leads to an argument, but for the memory where a function puts its result.
+function is_from_argument(addresses::Vector{Address}, known::KnownFunctions)::Bool
+    for address in address_sources(addresses, known)
+        base = first(get_base_and_offset(address.value))
+        isa(base, LLVM.Argument) && !is_result_slot(base) && return true
+    end
+    return false
+end
+
+# Functions of the runtime that move or copy the elements of an array.
+const MOVES_ELEMENTS = (
+    "jl_array_grow_beg", "jl_array_grow_at", "jl_array_del_beg", "jl_array_del_at", "jl_array_ptr_copy",
+    "jl_genericmemory_copyto",
+)
+
+# Whether `inst` moves or copies references in an array that is older than its function. Nothing tells afterwards which
+# shadow belongs to which of them.
+function moves_references(inst::LLVM.Instruction, known::KnownFunctions)::Bool
+    isa(inst, LLVM.CallInst) || return false
+    isa(inst.called_operand, LLVM.Function) && public_runtime_name(inst.called_operand.name) in MOVES_ELEMENTS || return false
+    for arg in inst.arguments
+        isa(arg.value_type, LLVM.PointerType) || continue
+        if is_tracked_reference(arg)
+            found, T, _ = abs_typeof(arg, enzyme_context())
+            found && isa(T, DataType) && stored_type(T) !== nothing && !has_references(stored_type(T)) && continue
+        end
+        is_from_argument(Address[Address(arg, true)], known) && return true
+    end
+    return false
+end
+
+# What an argument `arg` stands for of which a function keeps the part `inside`: itself, or what Julia passes in memory of
+# the caller.
+function kept_argument(arg::LLVM.Value, inside::Int)::Vector{Tuple{Address, Bool}}
+    is_tracked_reference(arg) && return Tuple{Address, Bool}[(Address(arg, true), inside != ITSELF)]
+    return Tuple{Address, Bool}[(Address(arg, ANYWHERE, true), false)]
+end
+
+# As `address_sources`, but tell the objects themselves from what is only loaded from them.
+function whole_sources(todo::Vector{Tuple{Address, Bool}}, known::KnownFunctions)::Vector{Tuple{LLVM.Value, Bool}}
+    sources, seen = Tuple{LLVM.Value, Bool}[], Set{Tuple{Address, Bool}}()
+    while !isempty(todo)
+        step = pop!(todo)
+        step in seen && continue
+        push!(seen, step)
+        address, loaded = step
+        val = address.value
+        base = first(get_base_and_offset(val))
+        from = address_origins(address, known)
+        if isempty(from) || address.inside == ITSELF && makes_new_object(val)
+            push!(sources, (base, loaded || address.inside != ITSELF))
+        end
+        for next in from
+            # `address_origins` names the whole object where a part of it is loaded, and all that a call has got.
+            part = address.inside == ITSELF ? isa(val, LLVM.CallInst) && !is_address_call(val) && !makes_new_object(val) :
+                next.value == base && !makes_new_object(base)
+            part |= isa(val, LLVM.CallInst) && called_function_name(val) in ARRAY_COPIES
+            push!(todo, (next, loaded || part))
+        end
+    end
+    return sources
+end
+
+# The arguments of `call` that it may put into an object.
+function older_objects(call::LLVM.CallInst, known::KnownFunctions)::OlderObjects
+    named, unnamed = LLVM.Value[], moves_references(call, known)
+    for (i, inside) in kept_parts(call, known)
+        if i == 0 || inside != ITSELF && is_tracked_reference(call.arguments[i])
+            unnamed = true
+        elseif is_tracked_reference(call.arguments[i])
+            call.arguments[i] in named || push!(named, call.arguments[i])
+        else
+            for (val, loaded) in whole_sources(kept_argument(call.arguments[i], inside), known)
+                isa(val, LLVM.Constant) && continue
+                if loaded || !is_tracked_reference(val)
+                    unnamed = true
+                else
+                    val in named || push!(named, val)
+                end
+            end
+        end
+    end
+    return OlderObjects(named, unnamed)
+end
+
+# The same for all calls of a `try`, named by values that are available in its `catch`, where `B` adds code.
+function older_objects(B::LLVM.IRBuilder, t::TryAnalysis)::OlderObjects
+    places, unnamed = ChangedPlace[], false
+    for bb in t.region.enter.parent.parent.blocks
+        haskey(t.depths, bb) || continue
+        for inst in bb.instructions
+            isa(inst, LLVM.CallInst) || continue
+            older = older_objects(inst, t.known)
+            unnamed |= older.unnamed
+            for arg in older.named
+                add_objects!(places, t, Address(arg, false), t.region.enter)
+            end
+        end
+    end
+    named = LLVM.Value[]
+    for place in unique!(places)
+        place.type === nothing && !is_unknown(place) ? push!(named, rebuild!(B, t, place.base)) : (unnamed = true)
+    end
+    # With an abstract element type, unique! can depend on iteration of an arbitrary
+    # dictionary's keys. Extending iterate then invalidates the whole compiler.
+    return OlderObjects(unique(named), unnamed)
+end
+
 # The calls of a `try` that get a handler of their own, and what the reverse pass must check:
 # after a call, what that call changed itself, and after any other exception, what the `try` did.
 struct ThrowingCalls
@@ -1653,16 +1951,29 @@ struct ThrowingCalls
     others::Vector{ChangedPlace}
     # The calls whose exceptions Forward cannot follow.
     lost::Vector{LLVM.CallInst}
+    # The calls that change something and then always throw. Forward differentiates one only if the program goes on after it.
+    writers::Vector{LLVM.CallInst}
+end
+
+# Whether the `try` may put a number that is not a constant in memory that is older than this instruction of it.
+function puts_computed_numbers(t::TryAnalysis)::Bool
+    for bb in keys(t.depths), inst in bb.instructions
+        puts_computed_numbers(inst, t.known) && return true
+    end
+    return false
 end
 
 function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
-    found = ThrowingCalls(Pair{LLVM.CallInst, Vector{ChangedPlace}}[], ChangedPlace[], LLVM.CallInst[])
+    found = ThrowingCalls(Pair{LLVM.CallInst, Vector{ChangedPlace}}[], ChangedPlace[], LLVM.CallInst[], LLVM.CallInst[])
     # In the order of the function, so that the derivative is the same every time.
     blocks = LLVM.BasicBlock[bb for bb in t.region.enter.parent.parent.blocks if haskey(t.depths, bb)]
     # What each block may change.
     changes = Dict{LLVM.BasicBlock, Vector{ChangedPlace}}()
     replaced, numbers = ChangedPlace[], false
+    # The blocks that store a number in a global array, which no place names.
+    globals = Set{LLVM.BasicBlock}()
     for bb in blocks, inst in bb.instructions
+        stores_in_global(inst, t.known) && push!(globals, bb)
         places = changed_places(t, inst, t.region.enter)
         isempty(places) && continue
         append!(get!(Vector{ChangedPlace}, changes, bb), places)
@@ -1677,9 +1988,10 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
     shared = false
     for bb in blocks
         depth = t.depths[bb]
-        before = ChangedPlace[]
+        before, stored = ChangedPlace[], false
         for from in blocks
             haskey(changes, from) && bb in reached_blocks(t, from) && append!(before, changes[from])
+            stored = stored || from in globals && bb in reached_blocks(t, from)
         end
         for inst in bb.instructions
             if isa(inst, LLVM.CallInst)
@@ -1692,12 +2004,25 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                     forward || push!(inst.function_attributes, StringAttribute("enzyme_split_reverse"))
                     if forward
                         # Next to the program, only the code that always throws is missing.
-                        isempty(before) || !never_returns(inst) ||
-                            (can_install_handler(t, inst) ? push!(found.calls, inst => ChangedPlace[]) : push!(found.lost, inst))
+                        if ends_block(inst)
+                            writes = !isempty(changed_places(t, inst, t.region.enter, true)) || stores_in_global(inst, t.known)
+                            if !writes && isempty(before) && !stored
+                                # The `catch` finds everything as it was.
+                            elseif can_install_handler(t, inst)
+                                push!(found.calls, inst => ChangedPlace[])
+                                writes && push!(found.writers, inst)
+                            else
+                                push!(found.lost, inst)
+                            end
+                        end
                     elseif !can_install_handler(t, inst) || leaves_loop(t, bb) || splits_preserve(t, inst)
                         shared = true
                         union!(found.others, before, changed_places(t, inst, t.region.enter, true))
                         isempty(before) || union!(found.others, lost)
+                    elseif ends_block(inst) && (stored || shows_numbers(inst, t.known))
+                        # Without a handler, its block never reaches a `ret`, and Enzyme does not see these stores.
+                        push!(found.calls, inst => changed_places(t, inst, inst, true))
+                        shows_numbers(inst, t.known) && push!(found.writers, inst)
                     elseif isempty(before)
                         push!(isempty(changed_places(t, inst, t.region.enter, true)) ? harmless : first_changes, inst)
                     else
@@ -1706,6 +2031,7 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                 end
             end
             append!(before, changed_places(t, inst, t.region.enter))
+            stored = stored || stores_in_global(inst, t.known)
         end
     end
     # What a later call changed does not matter after such an exception, as from a test of the arguments. A handler
@@ -1801,7 +2127,7 @@ end
 # `before` is the block after which the `catch` runs for any other exception.
 # Returns the entry of that handler and the block that branches to the `catch`.
 function add_exception_edge!(
-        call::LLVM.CallInst, region::TryRegion, places::Vector{ChangedPlace},
+        call::LLVM.CallInst, region::TryRegion, places::Vector{ChangedPlace}, computed::Bool, older::OlderObjects,
     )::Tuple{LLVM.CallInst, LLVM.BasicBlock}
     enter = region.enter
     fn = call.parent.parent
@@ -1844,7 +2170,7 @@ function add_exception_edge!(
 
     position!(B, LLVM.at_end(lands))
     pop_handler!(B, setup, true).debug_location = loc
-    mark_lost_updates!(B, places)
+    mark_lost_updates!(B, places, computed, false, older)
     br!(B, region.handler)
     add_incoming_like!(region.handler, enter.parent, lands)
     return own, lands
@@ -1932,11 +2258,17 @@ end
 is_unknown(place::ChangedPlace)::Bool = place.type == LLVM.VoidType()
 
 # A call of this function asks the reverse pass to raise if the shadow of its argument is not zero: that
-# of an object, or, with a zero as a second argument, that of the float at an address. With a null reference as a
-# second argument, also if the object may have lost a reference, and without an argument, always.
+# of the float at an address, with a zero as a second argument, or that of an object. After an object there are three flags:
+# whether to raise also if it may have lost a reference, whether what is new in it can be more than constants, and whether
+# it may refer now to an older object that is not named. After these, the older objects that it may refer to now. With a
+# constant alone, always raise, and without an argument too, but already in the forward pass.
 const LOST_UPDATE_CHECK = "julia.enzyme.lost_update_check"
 
-function mark_lost_updates!(B::LLVM.IRBuilder, places::Vector{ChangedPlace})::Nothing
+# With `inside`, only the reverse pass raises, since the handler of the `try` would take an error from here. `computed` is whether what is new in the
+# `places` can be more than constants.
+function mark_lost_updates!(
+        B::LLVM.IRBuilder, places::Vector{ChangedPlace}, computed::Bool, inside::Bool = false, older::OlderObjects = OlderObjects(),
+    )::Nothing
     isempty(places) && return nothing
     # Variadic, so that it takes a pointer of any type.
     check, FT = get_function!(
@@ -1944,17 +2276,24 @@ function mark_lost_updates!(B::LLVM.IRBuilder, places::Vector{ChangedPlace})::No
         LLVM.Attribute[EnumAttribute(:nounwind), EnumAttribute(:willreturn), only_inaccessible_memory()],
     )
     if any(is_unknown, places)
-        call!(B, FT, check, LLVM.Value[])
+        call!(B, FT, check, inside ? LLVM.Value[unknown_place().base] : LLVM.Value[])
         return nothing
     end
     for place in places
-        args = LLVM.Value[place.base]
-        place.offset == OR_REPLACED && push!(args, LLVM.null(place.base.value_type))
-        if place.type !== nothing
-            args = place.type == tracked_reference_type() ? LLVM.Value[object_now!(B, place)] :
-                LLVM.Value[variable_address!(B, place), LLVM.null(place.type)]
+        if place.type !== nothing && place.type != tracked_reference_type()
+            call!(B, FT, check, LLVM.Value[variable_address!(B, place), LLVM.null(place.type)])
+            continue
         end
-        call!(B, FT, check, args)
+        object = place.type === nothing ? place.base : object_now!(B, place)
+        bool, replaced = LLVM.Int1Type(), place.type === nothing && place.offset == OR_REPLACED
+        arguments = LLVM.Value[object]
+        for flag in (replaced, computed, older.unnamed)
+            push!(arguments, LLVM.ConstantInt(bool, flag ? 1 : 0))
+        end
+        for other in older.named
+            other == object || push!(arguments, other)
+        end
+        call!(B, FT, check, arguments)
     end
     return nothing
 end
@@ -1980,10 +2319,11 @@ end
 function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::Vector{LLVM.BrInst}
     branches = LLVM.BrInst[]
     isempty(places) && return branches
+    computed = puts_computed_numbers(t)
     handler = t.region.handler
     first_inst, left = first_non_phi(handler), after_pop(handler)
     if left === nothing || any(is_unknown, places)
-        left, places = nothing, ChangedPlace[unknown_place()]
+        places = ChangedPlace[unknown_place()]
     end
     # The variables first: Julia 1.10 reads them before it leaves the handler, and the reverse pass has to check them
     # after it has undone that. Of the objects, the shadows are noted, which allocates. Only where the handler is gone
@@ -1991,7 +2331,7 @@ function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::V
     T = tracked_reference_type()
     variables, objects = ChangedPlace[], ChangedPlace[]
     for p in places
-        push!(p.type === nothing && !is_unknown(p) ? objects : variables, p)
+        push!((is_unknown(p) ? left !== nothing : p.type === nothing) ? objects : variables, p)
     end
     B = LLVM.IRBuilder()
     after = left === nothing ? nothing : LLVM.split_block!(left, "caught")
@@ -2005,7 +2345,7 @@ function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::V
         held = LLVM.Value[]
         for p in variables
             place = is_unknown(p) ? p : ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type)
-            p.type == T ? push!(held, object_now!(B, place)) : mark_lost_updates!(B, ChangedPlace[place])
+            p.type == T ? push!(held, object_now!(B, place)) : mark_lost_updates!(B, ChangedPlace[place], computed, true)
         end
         br!(B, rest)
         position!(B, LLVM.before(first(rest.instructions)))
@@ -2020,8 +2360,8 @@ function mark_other_exceptions!(t::TryAnalysis, places::Vector{ChangedPlace})::V
         notes = LLVM.BasicBlock(handler.parent, "notes")
         push!(branches, branch_to!(B, only(leaves), notes, after))
         position!(B, LLVM.at_end(notes))
-        append!(found, ChangedPlace[ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type) for p in objects])
-        mark_lost_updates!(B, found)
+        append!(found, ChangedPlace[is_unknown(p) ? p : ChangedPlace(rebuild!(B, t, p.base), p.offset, p.type) for p in objects])
+        mark_lost_updates!(B, found, computed, false, older_objects(B, t))
         br!(B, after)
     end
     dispose(B)
@@ -2079,47 +2419,64 @@ phi_builder(phi::LLVM.PHIInst)::LLVM.IRBuilder = (B = LLVM.IRBuilder(); position
 
 # Whether `orig`, a call of `LOST_UPDATE_CHECK`, names an object, and whether to raise too if that may have lost a
 # reference.
-names_object(orig::LLVM.CallInst)::Bool =
-    length(orig.arguments) == 1 || length(orig.arguments) == 2 && isa(orig.arguments[2].value_type, LLVM.PointerType)
+names_object(orig::LLVM.CallInst)::Bool = length(orig.arguments) >= 4
+may_have_replaced(orig::LLVM.CallInst)::Bool = convert(Bool, orig.arguments[2]::LLVM.ConstantInt)
 
 # Where the exception reaches the `catch`, note which shadows with numbers the shadow of the object that `orig` names
-# leads to. The program may replace the references to them before the reverse pass comes back here.
+# leads to. The program may replace the references to them before the reverse pass comes back here. Also give the
+# shadow the shape that the object has now (`match_shape!`).
 function note_lost_shadows!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst)::Union{Nothing, LLVM.Value}
     names_object(orig) || return nothing
     ptr = orig.arguments[1]
     is_constant_value(gutils, ptr) && return nothing
     T = tracked_reference_type()
     note, FT = get_function!(
-        B.insert_block.parent.parent, LOST_SHADOWS, LLVM.FunctionType(T, [T, T, T]),
+        B.insert_block.parent.parent, LOST_SHADOWS, LLVM.FunctionType(T, [T, T, T, LLVM.Int64Type()]),
         LLVM.Attribute[EnumAttribute(:nofree), StringAttribute("enzyme_inactive")],
     )
-    none = unsafe_to_llvm(B, nothing)
-    shadows, noted = invert_pointer(gutils, ptr, B), none
+    none, runtime = unsafe_to_llvm(B, nothing), get_runtime_activity(gutils)
+    noted, flags = none, runtime ? NOTE_RUNTIME : 0
+    convert(Bool, orig.arguments[3]::LLVM.ConstantInt) && (flags |= NOTE_COMPUTED)
+    convert(Bool, orig.arguments[4]::LLVM.ConstantInt) && (flags |= NOTE_UNNAMED)
+    # The object itself last: its shadow may get those of the others.
+    objects = LLVM.Value[orig.arguments[i] for i in 5:length(orig.arguments) if !is_constant_value(gutils, orig.arguments[i])]
+    push!(objects, ptr)
     width = get_width(gutils)
-    for i in 1:width
-        shadow = width == 1 ? shadows : extract_value!(B, shadows, i - 1)
-        # With runtime activity, the shadow of constant data is the data itself, also inside an object.
-        runtime = get_runtime_activity(gutils)
-        data = runtime ? new_from_original(gutils, ptr) : LLVM.null(shadow.value_type)
-        skipped = icmp!(B, LLVM.IntPredicate.EQ, shadow, data)
-        x, own = select!(B, skipped, none, bitcast!(B, shadow, T)), runtime ? bitcast!(B, data, T) : none
-        noted = call!(B, FT, note, LLVM.Value[x, own, noted])
+    for object in objects
+        data, shadows = new_from_original(gutils, object), invert_pointer(gutils, object, B)
+        for i in 1:width
+            shadow = width == 1 ? shadows : extract_value!(B, shadows, i - 1)
+            # With runtime activity, the shadow of constant data is the data itself, also inside an object.
+            skipped = icmp!(B, LLVM.IntPredicate.EQ, shadow, runtime ? data : LLVM.null(shadow.value_type))
+            x, own = select!(B, skipped, none, bitcast!(B, shadow, T)), select!(B, skipped, none, bitcast!(B, data, T))
+            all_flags = LLVM.ConstantInt(flags | (object == ptr ? 0 : NOTE_OLDER) | Int(i) * NOTE_LANE)
+            noted = call!(B, FT, note, LLVM.Value[x, own, noted, all_flags])
+        end
     end
     return noted
+end
+
+# If `orig` does not name what the `try` changed, always raise, and do so where the exception reaches the `catch`. The
+# shadow of what changed may no longer fit it, and the code after the `catch` could write behind its end. If the handler of
+# the `try` takes this error, the `catch` of the program has begun once more before the check there raises it again.
+function raise_unknown_update!(B::LLVM.IRBuilder, orig::LLVM.CallInst)::Nothing
+    isempty(orig.arguments) && call_lost_update_check!(B, raise_unknown_change, LLVM.ConstantInt(LLVM.Int1Type(), 1))
+    return nothing
 end
 
 # In the reverse pass, raise if what comes later in the program depends on the memory that `orig`,
 # a call of `LOST_UPDATE_CHECK`, names. For an object, `noted` is what `note_lost_shadows!` returned.
 function check_lost_update!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, @nospecialize(noted::Union{Nothing, LLVM.Value}))::Nothing
-    if isempty(orig.arguments)
-        always = LLVM.ConstantInt(LLVM.Int1Type(), 1)
-        call_lost_update_check!(B, raise_lost_update, always)
+    # `raise_unknown_update!` has raised in the forward pass.
+    isempty(orig.arguments) && return nothing
+    ptr = orig.arguments[1]
+    if isa(ptr, LLVM.ConstantInt)
+        call_lost_update_check!(B, raise_lost_update, ptr)
         return nothing
     end
-    ptr = orig.arguments[1]
     is_constant_value(gutils, ptr) && return nothing
     if names_object(orig)
-        call_lost_update_check!(B, raise_lost_update, noted::LLVM.Value, length(orig.arguments) == 2)
+        call_lost_update_check!(B, raise_lost_update, noted::LLVM.Value, may_have_replaced(orig))
         return nothing
     end
     shadows = lookup_value(gutils, invert_pointer(gutils, ptr, B), B)
@@ -2146,6 +2503,7 @@ function call_lost_update_check!(B::LLVM.IRBuilder, @nospecialize(raise), given:
     if !haskey(mod.functions, name)
         fn = LLVM.Function(mod, name, FT)
         fn.linkage = LLVM.Linkage.Internal
+        push!(fn.function_attributes, StringAttribute(HELPER))
         push!(fn.function_attributes, EnumAttribute(:noinline))
         push!(fn.function_attributes, StringAttribute("enzyme_inactive"))
         inner = LLVM.IRBuilder()
@@ -2181,6 +2539,43 @@ end
 raise_lost_update()::Union{} = throw(EnzymeCaughtExceptionError())
 raise_lost_forward()::Union{} = throw(EnzymeCaughtExceptionError(true))
 
+# The same where the exception reaches the `catch`. If that is an error of Enzyme, it says more about the program.
+function raise_unknown_change()::Union{}
+    caught = exception_stack(current_task())
+    !isempty(caught) && is_enzyme_error(first(caught)) && raise_swallowed_error(first(caught))
+    return raise_lost_update()
+end
+
+# In a derivative of a derivative, the shadow `x` that a call `orig` of `LOST_SHADOWS` changes can have a shadow, too.
+# Give that one the same shape. The inner reverse pass undoes both changes. The outer one would need them again: with
+# `reverse`, the inner one raises instead if there is a change (`lost_derivative`). An error raised here could end in the
+# `catch` of the program.
+function match_tangents!(B::LLVM.IRBuilder, gutils::GradientUtils, orig::LLVM.CallInst, reverse::Bool)::Nothing
+    x = orig.arguments[1]
+    noted = new_from_original(gutils, orig)
+    position!(B, LLVM.after(noted))
+    if is_constant_value(gutils, x)
+        # Nothing in the code tells that this shadow can lead to an older one, which can have a derivative.
+        none, flags = unsafe_to_llvm(B, nothing), unsafe_to_llvm(B, Val(NOTE_LINKS))
+        emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, match_tangent!), none, none, noted, flags])
+        return nothing
+    end
+    own, tangents = new_from_original(gutils, x), invert_pointer(gutils, x, B)
+    width = get_width(gutils)
+    for i in 1:width
+        tangent = width == 1 ? tangents : extract_value!(B, tangents, i - 1)
+        flags = convert(Int, orig.arguments[4]::LLVM.ConstantInt) + Int(i) * NOTE_TANGENT_LANE
+        reverse && (flags |= NOTE_REVERSE)
+        emit_apply_generic!(B, LLVM.Value[unsafe_to_llvm(B, match_tangent!), tangent, own, noted, unsafe_to_llvm(B, Val(flags))])
+    end
+    return nothing
+end
+
+function match_tangent!(@nospecialize(tangent), @nospecialize(x), @nospecialize(noted), ::Val{flags})::Nothing where {flags}
+    (tangent === x && flags & NOTE_LINKS == 0) || lost_shadows(tangent, x, noted, flags)
+    return nothing
+end
+
 const LOST_SHADOWS = "enzyme_lost_shadows"
 const LOST_DERIVATIVE = "enzyme_lost_derivative"
 
@@ -2190,21 +2585,81 @@ mutable struct LostShadows
     const holders::Vector{Any}
     # Whether a reference to numbers may be missing, by the type of the object.
     may_lose::Bool
+    # Which of the `NOTE_` flags are set.
+    const flags::Int
+    # What `match_shape!` changed in the shadows.
+    const changes::Vector{ShapeChange}
+    # Older objects that a changed one may refer to now, and their shadows, with the lane of a batch.
+    const older::Vector{Tuple{Int, Any, Any}}
+    # Whether a changed object may refer to an older one that the derivative could not name.
+    unnamed::Bool
+    # Whether an outer reverse pass differentiates this one, and whether an outer derivative takes a shadow for a constant,
+    # which is wrong if that got the shadow of an older object.
+    nested::Bool
+    nested_links::Bool
+    linked::Bool
+end
+LostShadows(flags::Int)::LostShadows = LostShadows(Any[], false, flags, ShapeChange[], Tuple{Int, Any, Any}[], false, false, false, false)
+
+# With runtime activity, the shadow of constant data is the data itself.
+const NOTE_RUNTIME = 1
+# Data that got longer or was replaced can hold more there than constants.
+const NOTE_COMPUTED = 2
+# A changed object may refer to an older one that the derivative could not name.
+const NOTE_UNNAMED = 4
+# This object did not change, but a changed one may refer to it now.
+const NOTE_OLDER = 8
+# This is the shadow of a shadow, for an outer reverse pass.
+const NOTE_REVERSE = 16
+const NOTE_LINKS = 32
+# The rest of the flags counts the lanes, also those of an outer derivative.
+const NOTE_LANE = 1 << 8
+const NOTE_TANGENT_LANE = 1 << 24
+
+# Add what the shadow `x` of `data` leads to now to `noted`, or to a new note. With `nothing` for `data`, the shape of `x`
+# stays as it is. The derivative calls this by name.
+function lost_shadows(@nospecialize(x), @nospecialize(data), @nospecialize(noted), flags::Int = 0)::LostShadows
+    lost = isa(noted, LostShadows) ? noted : LostShadows(flags)
+    try
+        note_shadows!(lost, x, data, flags)
+    catch
+        # In a derivative, a `catch` of the program can take this error. The reverse pass raises one instead.
+        flags == 0 && rethrow()
+        lost.unnamed = true
+    end
+    return lost
 end
 
-# Add what the shadow `x` leads to now to `noted`, or to a new note. With runtime activity, `data` is what `x` is the
-# shadow of, and `nothing` without. The derivative calls this by name.
-function lost_shadows(@nospecialize(x), @nospecialize(data), @nospecialize(noted))::LostShadows
-    lost = isa(noted, LostShadows) ? noted : LostShadows(Any[], false)
-    x === nothing && return lost
+function note_shadows!(lost::LostShadows, @nospecialize(x), @nospecialize(data), flags::Int)::Nothing
+    lost.nested_links |= flags & NOTE_LINKS != 0
+    x === nothing && return nothing
+    lost.unnamed |= flags & NOTE_UNNAMED != 0
+    lost.nested |= flags & NOTE_REVERSE != 0
+    if flags & NOTE_OLDER != 0
+        data === nothing || push!(lost.older, (flags ÷ NOTE_LANE, data, x))
+        return nothing
+    end
     lost.may_lose |= may_lose_reference(typeof(x), 0)
-    # Each shadow, and behind it what it is the shadow of.
-    seen, todo = Base.IdSet{Any}(), Any[data, x]
+    todo = Any[]
+    add_pair!(todo, flags & NOTE_RUNTIME == 0 ? nothing : data, x)
+    add_holders!(lost, todo)
+    data === nothing || add_holders!(lost, match_shape!(lost, x, data, flags))
+    return nothing
+end
+
+# Add the objects and arrays that hold numbers and that the shadows in `todo` lead to. Behind each shadow there is what
+# it is the shadow of, or `nothing`.
+function add_holders!(lost::LostShadows, todo::Vector{Any})::Nothing
+    seen = Base.IdSet{Any}()
     # The objects themselves, and never copies of them: the reverse pass changes them later.
     while !isempty(todo)
         object, own = pop!(todo), pop!(todo)
         T = typeof(object)
         T <: Union{Type, Module, Symbol, String, Task, Core.MethodInstance} && continue
+        if T === ShadowSlot
+            push!(lost.holders, object)
+            continue
+        end
         if ismutabletype(T)
             object in seen && continue
             push!(seen, object)
@@ -2221,7 +2676,7 @@ function lost_shadows(@nospecialize(x), @nospecialize(data), @nospecialize(noted
             has_references(E) && add_elements!(todo, object, own, E)
         end
     end
-    return lost
+    return nothing
 end
 
 # Whether a value of the type `T` itself has a float or a `Ptr` to one in it, not behind a reference.
@@ -2249,7 +2704,9 @@ function add_fields!(todo::Vector{Any}, @nospecialize(object), @nospecialize(own
         F = fieldtype(T, i)
         has_references(F) && is_field_defined(object, i) || continue
         data = isa(own, T) && is_field_defined(own, i) ? read_field(own, i) : nothing
-        add_shadow!(todo, read_field(object, i), data, F)
+        x = read_field(object, i)
+        add_shadow!(todo, x, data, F)
+        Base.allocatedinline(F) || !ismutabletype(T) || add_slot!(todo, object, i, x)
     end
     return nothing
 end
@@ -2259,7 +2716,9 @@ function add_elements!(todo::Vector{Any}, @nospecialize(array), @nospecialize(ow
     for i in 1:(length(array)::Int)
         isassigned(array, i)::Bool || continue
         data = isa(own, typeof(array)) && isassigned(own, i)::Bool ? own[i] : nothing
-        add_shadow!(todo, array[i], data, E)
+        x = array[i]
+        add_shadow!(todo, x, data, E)
+        Base.allocatedinline(E) || add_slot!(todo, array, i, x)
     end
     return nothing
 end
@@ -2269,7 +2728,7 @@ function add_shadow!(todo::Vector{Any}, @nospecialize(x), @nospecialize(data), @
     Base.allocatedinline(F) && return add_fields!(todo, x, data)
     # Constant data. Not one that is only equal, as the shadow of a boxed number can be to that number.
     ismutable(x) && x === data && return nothing
-    push!(todo, data, x)
+    add_pair!(todo, data, x)
     return nothing
 end
 
@@ -2284,19 +2743,24 @@ is_field_defined(@nospecialize(x), i::Int)::Bool =
     Base.isfieldatomic(typeof(x), i) ? isdefined(x, i, :monotonic) : isdefined(x, i)
 read_field(@nospecialize(x), i::Int) = Base.isfieldatomic(typeof(x), i) ? getfield(x, i, :monotonic) : getfield(x, i)
 
-# 1 if one of the shadows in `noted` holds a derivative, 2 if a reference to one may be missing, or 0. The
-# derivative calls this by name.
+# 1 if one of the shadows in `noted` holds a derivative, 2 if a reference to one may be missing, or 0. If none holds
+# one, the shadows get back the shape they had before the exception. The derivative calls this by name.
 function lost_derivative(@nospecialize(noted))::Int
     lost = noted::LostShadows
+    (lost.unnamed || lost.nested && !isempty(lost.changes) || lost.nested_links && lost.linked) && return 1
+    move_back!(lost.changes)
+    lost.flags & NOTE_COMPUTED == 0 && drop_new_elements!(lost.changes)
     for holder in lost.holders
         is_nonzero(holder)::Bool && return 1
     end
+    undo_shape!(lost.changes)
     return lost.may_lose ? 2 : 0
 end
 
 # Whether a float in `x` itself, not behind a reference, is not zero.
 is_nonzero(x::AbstractFloat)::Bool = !iszero(x)
 is_nonzero(x::Ptr)::Bool = x != C_NULL && has_own_number(typeof(x))
+is_nonzero(x::ShadowSlot)::Bool = has_part(x.object, x.place) && is_nonzero(read_part(x.object, x.place))
 function is_nonzero(@nospecialize(x))::Bool
     T = typeof(x)
     stored_type(T) === nothing || return !is_plain_array(x) || has_nonzero(x)::Bool
@@ -2321,15 +2785,16 @@ end
 ## Both passes together
 
 """
-    exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
+    exception_edges!(mod::LLVM.Module, forward::Bool, called_in_try::Bool)::Nothing
 
 Give the calls of each `try` in `mod` that may throw a handler of their own, which branches to the
 `catch`. In Reverse, the reverse pass then undoes what the `try` did before the exception.
-In Forward, Enzyme then differentiates the code that always ends in a throw.
+In Forward, Enzyme then differentiates the code that always ends in a throw, with `called_in_try` also
+in the functions that no `try` in `mod` calls.
 """
-function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
+function exception_edges!(mod::LLVM.Module, forward::Bool, called_in_try::Bool)::Nothing
     enters = handler_entries(mod)
-    isempty(enters) && return nothing
+    (isempty(enters) && !called_in_try) && return nothing
     known = KnownFunctions(mod)
     regions = TryRegion[]
     for enter in enters
@@ -2339,6 +2804,8 @@ function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
     # From the inside out: an exception that an inner `catch` throws again takes what the inner `try`
     # did to the outer `catch`.
     regions = inner_first!(join_entries!(regions))
+    forward && (regions = split_shared_ends!(regions))
+    exposed, seen = Set{LLVM.Function}(), Set{LLVM.Function}()
     for region in regions
         # The one before has changed the code.
         empty!(known.stored)
@@ -2346,9 +2813,12 @@ function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
         found = throwing_calls(t, forward)
         others = mark_other_exceptions!(t, found.others)
         dispose(t.tree)
+        # Before the calls get blocks of their own, which `t` does not know.
+        expose_writes_before_throws!(exposed, t, seen, forward)
         lands = Tuple{LLVM.CallInst, LLVM.BasicBlock}[]
         for (call, places) in found.calls
-            push!(lands, add_exception_edge!(call, region, places))
+            call in found.writers && go_on_to_catch!(call, region)
+            push!(lands, add_exception_edge!(call, region, places, puts_computed_numbers(call, known), older_objects(call, known)))
         end
         follow_other_exceptions!(region, others)
         update_entry_result!(region, lands)
@@ -2358,8 +2828,33 @@ function exception_edges!(mod::LLVM.Module, forward::Bool)::Nothing
             call_lost_update_check!(B, raise_lost_forward, LLVM.ConstantInt(LLVM.Int1Type(), 1))
             dispose(B)
         end
-        forward && expose_writes_before_throws!(t)
     end
+    if called_in_try
+        empty!(known.stored)
+        expose_writes_before_throws!(exposed, mod, known, seen)
+    end
+    # Last, since a `try` further out asks which calls never return. What the `exposed` functions write before they throw
+    # now matters to all that call them.
+    isempty(exposed) || forget_writes_before_throws!(collect(LLVM.Function, exposed), exposed)
+    return nothing
+end
+
+# Let the block of `call`, which always throws, go on to the `catch` of `region`. It never does, but Enzyme leaves out the
+# derivative of a block that ends there.
+function go_on_to_catch!(call::LLVM.CallInst, region::TryRegion)::Nothing
+    bb = call.parent
+    stop = bb.terminator
+    isa(stop, LLVM.UnreachableInst) || return nothing
+    # Julia puts a trap after a call that it cannot name. LLVM would take the new branch away again.
+    for inst in collect(LLVM.Instruction, bb.instructions)
+        called_function_name(inst) == "llvm.trap" && LLVM.erase!(inst)
+    end
+    add_incoming_like!(region.handler, region.enter.parent, bb)
+    B = LLVM.IRBuilder()
+    position!(B, LLVM.before(stop))
+    br!(B, region.handler)
+    dispose(B)
+    LLVM.API.LLVMInstructionEraseFromParent(stop)
     return nothing
 end
 
@@ -2378,44 +2873,349 @@ end
 
 nesting_depth(region::TryRegion)::Int = length(region.around)
 
-# In the functions that a `try` calls, give code that writes to the arguments and always throws a path
-# to a `ret`. Enzyme leaves out the derivative of a block that never reaches one.
-function expose_writes_before_throws!(t::TryAnalysis)::Nothing
-    seen, todo = Set{LLVM.Function}(), LLVM.BasicBlock[bb for bb in keys(t.depths)]
+# Whether nothing of the program runs after `inst`, a call that always throws. LLVM can remove what follows such a call
+# without marking the function.
+function ends_block(inst::LLVM.Instruction)::Bool
+    isa(inst, LLVM.CallInst) || return false
+    never_returns(inst) && return true
+    (may_throw(inst) && isa(inst.parent.terminator, LLVM.UnreachableInst)) || return false
+    next = LLVM.next(inst)
+    while next !== nothing
+        isa(next, LLVM.CallInst) && may_throw(next) && return false
+        next = LLVM.next(next)
+    end
+    return true
+end
+
+# LLVM lets several `try`s end in one block if they end in the same call that never returns, as the copies of an unrolled
+# loop do. The exceptions of such a call have several `catch`es. Give each its own block again, and return the new regions.
+function split_shared_ends!(regions::Vector{TryRegion})::Vector{TryRegion}
+    shared = Set{LLVM.BasicBlock}()
+    for region in regions
+        for bb in without_handler(region, handler_depths(region), regions)
+            isa(bb.terminator, LLVM.UnreachableInst) && any(ends_block, bb.instructions) && push!(shared, bb)
+        end
+    end
+    isempty(shared) && return regions
+    enters = LLVM.CallInst[region.enter for region in regions]
+    for fn in unique(LLVM.Function[enter.parent.parent for enter in enters]), bb in collect(fn.blocks)
+        bb in shared && tail_duplicate_block!(bb)
+    end
+    # A `try` can begin with such a block.
+    return inner_first!(TryRegion[try_region(enter)::TryRegion for enter in enters])
+end
+
+# In the functions that a `try` calls, except those in `seen`, give code that throws a path to a `ret`: Enzyme leaves out
+# the derivative of a block that never reaches one. That matters for what the function has written to its arguments, and
+# for what the `try` did before the call. Whether the code always throws may only show later, as for `k > 1` once LLVM has
+# put in a constant for `k`. Adds the functions that write to their arguments to `exposed`.
+#
+# Reverse needs this only for numbers that end up in constant memory, so that the checks for such stores see them. It asks
+# for other changes in the `catch` (`mark_lost_updates!`).
+function expose_writes_before_throws!(exposed::Set{LLVM.Function}, t::TryAnalysis, seen::Set{LLVM.Function}, forward::Bool)::Nothing
+    return expose_writes_before_throws!(exposed, LLVM.BasicBlock[bb for bb in keys(t.depths)], t.known, seen, forward)
+end
+
+# The same for the functions that the blocks `todo` call.
+function expose_writes_before_throws!(exposed::Set{LLVM.Function}, todo::Vector{LLVM.BasicBlock}, known::KnownFunctions, seen::Set{LLVM.Function}, forward::Bool = true)::Nothing
     while !isempty(todo)
         for inst in pop!(todo).instructions
             isa(inst, LLVM.CallInst) || continue
             fn = inst.called_operand
             (isa(fn, LLVM.Function) && !(fn in seen)) || continue
+            # Another call of `fn` may have other arguments.
+            forward || isempty(fn.blocks) || shows_numbers(inst, known) || continue
             push!(seen, fn)
-            (isempty(fn.blocks) || isempty(known_parts!(t.known, (:written, fn, 0, 0)))) && continue
+            isempty(fn.blocks) && continue
+            writes = writes_arguments(fn, known) || stores_in_global(fn, known)
+            # The calls of a function that is known to throw always get a handler, if anything was written before.
+            writes || !is_noreturn(fn) || continue
             append!(todo, fn.blocks)
-            writers = LLVM.BasicBlock[bb for bb in dead_ends(fn) if writes_arguments(bb, t.known)]
-            reached = Set{LLVM.BasicBlock}(writers)
-            while !isempty(writers)
-                bb = pop!(writers)
-                for succ in bb.terminator.successors
-                    succ in reached && continue
-                    push!(reached, succ)
-                    push!(writers, succ)
-                end
-                isa(bb.terminator, LLVM.UnreachableInst) && add_return_path!(bb)
+            if forward
+                add_return_paths!(exposed, fn, known, false, writes)
+            elseif add_paths_after_numbers!(fn, known) && writes
+                push!(exposed, fn)
             end
         end
     end
     return nothing
 end
 
-# Branch around the call in `bb` that never returns, to a `ret`, on a flag that is never set. LLVM
-# removes a `ret` right after such a call.
-function add_return_path!(bb::LLVM.BasicBlock)::Nothing
-    fn = bb.parent
+# The same for the functions of `mod` that no `try` there calls. One in another module may: a call that Julia dispatches
+# at run time, and the loop of a `Threads.@threads`, get a derivative of their own.
+function expose_writes_before_throws!(exposed::Set{LLVM.Function}, mod::LLVM.Module, known::KnownFunctions, seen::Set{LLVM.Function})::Nothing
+    for fn in collect(LLVM.Function, mod.functions)
+        (isempty(fn.blocks) || fn in seen) && continue
+        (has_throwing_block(fn) && writes_for_caller(fn, known)) || continue
+        push!(seen, fn)
+        todo = collect(LLVM.BasicBlock, fn.blocks)
+        add_return_paths!(exposed, fn, known, true, true) || continue
+        expose_writes_before_throws!(exposed, todo, known, seen)
+    end
+    return nothing
+end
+
+function has_throwing_block(fn::LLVM.Function)::Bool
+    for bb in fn.blocks
+        isa(bb.terminator, LLVM.UnreachableInst) && return true
+    end
+    return false
+end
+
+# Whether `fn` writes to its arguments. Nobody can read the result of a call that threw.
+function writes_for_caller(fn::LLVM.Function, known::KnownFunctions)::Bool
+    for (i, _) in known_parts!(known, (:written, fn, 0, 0))
+        is_result(fn, i) || return true
+    end
+    return false
+end
+
+# Whether the parameter `i` of `fn` is memory of the caller for the result, or for the references in it.
+function is_result(fn::LLVM.Function, i::Int)::Bool
+    return i != 0 && any(is_result_slot_attr, collect(fn.parameter_attributes[i]))
+end
+
+writes_arguments(fn::LLVM.Function, known::KnownFunctions)::Bool = !isempty(known_parts!(known, (:written, fn, 0, 0)))
+
+# Give the code of `fn` that throws paths to a `ret`, with `after_writes` only where `fn` may have written something
+# before. Code that does nothing but build the error gets its path at the start, so Enzyme still leaves it out: it needs no
+# derivative, and may have none. Return whether there is a new path, even if it exposes no new writes.
+function add_return_paths!(exposed::Set{LLVM.Function}, fn::LLVM.Function, known::KnownFunctions, after_writes::Bool, writes::Bool)::Bool
+    dead = dead_ends(fn)
+    isempty(dead) && return false
+    writing = LLVM.BasicBlock[bb for bb in fn.blocks if writes_visibly(bb, dead, known)]
+    # A write on a path that already returned is already in the memory effects of the
+    # function. Keep those effects if all we bypass is the construction of an error.
+    # In particular, losing readonly on the closure that grows an array can make
+    # Enzyme treat an append to a constant log as a write to active memory.
+    exposes_write = writes && (is_noreturn(fn) || !isdisjoint(dead, writing))
+    add_return_paths!(fn, known, dead, writing, after_writes) || return false
+    exposes_write && push!(exposed, fn)
+    return true
+end
+
+# The same for Reverse, which only needs to see where `fn` shows a number (`shows_numbers`) and then always throws. Other
+# paths, such as for a bounds check in a loop, would only make the reverse pass slower.
+function add_paths_after_numbers!(fn::LLVM.Function, known::KnownFunctions)::Bool
+    dead = dead_ends(fn)
+    writing = LLVM.BasicBlock[bb for bb in fn.blocks if bb in dead && shows_numbers(bb, known)]
+    return !isempty(writing) && add_return_paths!(fn, known, dead, writing, true)
+end
+
+function shows_numbers(bb::LLVM.BasicBlock, known::KnownFunctions)::Bool
+    for inst in bb.instructions
+        shows_numbers(inst, known) && return true
+    end
+    return false
+end
+
+# The same, where the blocks `dead` never return and the blocks `todo` write something.
+function add_return_paths!(fn::LLVM.Function, known::KnownFunctions, dead::Set{LLVM.BasicBlock}, todo::Vector{LLVM.BasicBlock}, after_writes::Bool)::Bool
+    # The blocks that a write may come before, and those that never return but may still write.
+    after, before = after_writes ? reached_blocks(todo) : Set{LLVM.BasicBlock}(fn.blocks), Set{LLVM.BasicBlock}()
+    while !isempty(todo)
+        bb = pop!(todo)
+        (bb in dead && !(bb in before)) || continue
+        push!(before, bb)
+        append!(todo, bb.predecessors)
+    end
+    # A new path splits a block, so find all places first.
+    places = LLVM.Instruction[]
+    for bb in fn.blocks
+        (bb in dead && bb in after) || continue
+        if bb in before
+            isa(bb.terminator, LLVM.UnreachableInst) && push!(places, start_of_throw(bb, known))
+        elseif bb == fn.entry || starts_error(bb, dead, before)
+            push!(places, first_of_program(bb))
+        end
+    end
+    isempty(places) && return false
+    result = unused_result(fn)
+    for at in places
+        add_return_path!(at, result)
+    end
+    return true
+end
+
+# What a path that the program never takes returns from `fn`. If `fn` returns a union, that has a type index that `fn` also
+# returns elsewhere. With another one, Enzyme would keep the callers' tests for a union in a box, which `fn` never returns
+# (`fold_union_tag_tests!`).
+function unused_result(fn::LLVM.Function)::Union{LLVM.Value, Nothing}
+    T = fn.function_type.return_type
+    T == LLVM.VoidType() && return nothing
+    (T isa LLVM.StructType && union_slot_parameter(fn) !== nothing) || return LLVM.null(T)
+    for bb in fn.blocks
+        stop = bb.terminator
+        isa(stop, LLVM.RetInst) || continue
+        indices = finite_select_values(stop.operands[1], (Cuint(1),))
+        indices === nothing || return LLVM.ConstantStruct(T, LLVM.Constant[LLVM.null(T.elements[1]), first(indices)])
+    end
+    return LLVM.null(T)
+end
+
+# Whether one can come to `bb`, which only builds an error, from other code.
+function starts_error(bb::LLVM.BasicBlock, dead::Set{LLVM.BasicBlock}, before::Set{LLVM.BasicBlock})::Bool
+    for other in bb.predecessors
+        (other in dead && !(other in before)) || return true
+    end
+    return false
+end
+
+# The first instruction of `bb` that can go to another block.
+function first_of_program(bb::LLVM.BasicBlock)::LLVM.Instruction
+    for inst in bb.instructions
+        (isa(inst, LLVM.PHIInst) || belongs_to_entry(inst)) || return inst
+    end
+    return bb.terminator
+end
+
+# `from` and the blocks that one can reach from there.
+function reached_blocks(from::Vector{LLVM.BasicBlock})::Set{LLVM.BasicBlock}
+    reached, todo = Set{LLVM.BasicBlock}(), copy(from)
+    while !isempty(todo)
+        bb = pop!(todo)
+        bb in reached && continue
+        push!(reached, bb)
+        append!(todo, bb.terminator.successors)
+    end
+    return reached
+end
+
+# Whether `address` is only in the slot or the object of `address.value`. A reference in there can lead to an older object,
+# such as an array that a closure has captured.
+is_object_itself(address::Address)::Bool = address.inside == ITSELF && !address.deep
+
+# Whether `bb` writes to anything but the stack and objects that only the code in the blocks `dead`, which never return, has.
+function writes_visibly(bb::LLVM.BasicBlock, dead::Set{LLVM.BasicBlock}, known::KnownFunctions)::Bool
+    for inst in bb.instructions
+        (writes_older_memory(inst, known) || stores_in_global(inst, known)) && return true
+        for address in written_addresses(inst, known)
+            holder = pointed_memory(address.value)
+            isa(holder, LLVM.AllocaInst) || holder.parent in dead && !is_published(holder, known) || return true
+        end
+    end
+    return false
+end
+
+# Whether `inst` writes to anything but the stack and new objects.
+function writes_older_memory(inst::LLVM.Instruction, known::KnownFunctions)::Bool
+    for address in written_addresses(inst, known)
+        is_object_itself(address) || return true
+        holder = pointed_memory(address.value)
+        isa(holder, LLVM.AllocaInst) || is_fresh_object(holder) || return true
+    end
+    return false
+end
+
+# Whether an older object may refer to `made`, a new object or the result of a call. The code may store it there, also as a
+# part of another new object, or pass it to a function that writes to an older one. A call that never returns does not count:
+# nothing here writes to the object after that.
+function is_published(@nospecialize(made::LLVM.Value), known::KnownFunctions)::Bool
+    seen, todo = Set{LLVM.Value}(), LLVM.Value[made]
+    while !isempty(todo)
+        ptr = pop!(todo)
+        ptr in seen && continue
+        push!(seen, ptr)
+        for use in ptr.uses
+            user = use.user
+            if isa(user, LLVM.StoreInst)
+                user.operands[1] == ptr || continue
+                holder = pointed_memory(user.operands[2])
+                isa(holder, LLVM.AllocaInst) || is_fresh_object(holder) || return true
+                push!(todo, holder)
+            elseif is_address_call(user) || is_address_step(user) || isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)
+                push!(todo, user)
+            elseif isa(user, LLVM.CallInst)
+                ends_block(user) && continue
+                writes_older_memory(user, known) && return true
+                append!(todo, holders_after(user, ptr, known))
+            end
+        end
+    end
+    return false
+end
+
+# The new objects and slots that lead to `ptr`, an argument of `call`, after that call: what it returns, its memory for a result,
+# and where it copies `ptr` to.
+function holders_after(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), known::KnownFunctions)::Vector{LLVM.Value}
+    if is_block_copy(call)
+        return call.arguments[2] == ptr ? LLVM.Value[pointed_memory(call.arguments[1])] : LLVM.Value[]
+    end
+    found = LLVM.Value[]
+    for address in returned_origins(call, known)
+        address.value == ptr && push!(found, call)
+    end
+    callee = call.called_operand
+    isa(callee, LLVM.Function) && !isempty(callee.blocks) || return found
+    for (i, arg) in enumerate(call.arguments)
+        any(is_result_slot_attr, call_argument_attributes(call, i)) || continue
+        for (position, _) in known_parts!(known, (:result, callee, i, ANYWHERE))
+            (position == 0 || call.arguments[position] == ptr) && push!(found, pointed_memory(arg))
+        end
+    end
+    return found
+end
+
+# Whether `inst` computes an address from another or picks one of several.
+function is_address_step(@nospecialize(inst::LLVM.Value))::Bool
+    isa(inst, Union{LLVM.BitCastInst, LLVM.AddrSpaceCastInst, LLVM.GetElementPtrInst, LLVM.PHIInst, LLVM.SelectInst}) && return true
+    isa(inst, Union{LLVM.PtrToIntInst, LLVM.IntToPtrInst, LLVM.InsertValueInst, LLVM.ExtractValueInst}) && return true
+    return isa(inst, LLVM.Instruction) && inst.opcode in (LLVM.Opcode.Add, LLVM.Opcode.Sub, LLVM.Opcode.Freeze)
+end
+
+# Whether `inst` writes to an object that the function has made, or got from a call, and has put into an older one.
+function writes_published(inst::LLVM.Instruction, known::KnownFunctions)::Bool
+    for source in address_sources(written_addresses(inst, known), known)
+        isa(source.value, LLVM.CallInst) && is_published(source.value, known) && return true
+    end
+    return false
+end
+
+# Where the block of `at` starts to do nothing but build the error that it throws at `at`: from there on, it only writes to
+# objects that it makes there. This needs no derivative. And the error can name an array, as Julia 1.12 does with a
+# `GenericMemoryRef` if bounds checks are forced. In a block that returns, that would look as if the array went elsewhere.
+function start_of_error(at::LLVM.Instruction, known::KnownFunctions)::LLVM.Instruction
+    before = LLVM.Instruction[]
+    for inst in at.parent.instructions
+        inst == at && break
+        push!(before, inst)
+    end
+    start, holders = at, Set{LLVM.Instruction}()
+    for inst in Iterators.reverse(before)
+        (isa(inst, LLVM.PHIInst) || belongs_to_entry(inst)) && break
+        stores_in_global(inst, known) && return start
+        for address in written_addresses(inst, known)
+            holder = pointed_memory(address.value)
+            (is_object_itself(address) && is_fresh_object(holder) && holder.parent == inst.parent) || return start
+            push!(holders, holder)
+        end
+        delete!(holders, inst)
+        isempty(holders) && (start = inst)
+    end
+    return start
+end
+
+# Whether `inst` has to stay in the first block of its function.
+belongs_to_entry(inst::LLVM.Instruction)::Bool =
+    isa(inst, LLVM.AllocaInst) || isa(inst, LLVM.CallInst) && called_function_name(inst) in OWN_MEMORY
+
+# Where to branch around the call in `bb` that never returns. LLVM removes a `ret` right after such a call. If the call
+# writes to the arguments itself, or to a new object in one of them, it gets such a path too, so branch after it.
+# Otherwise branch before the code that builds the error.
+function start_of_throw(bb::LLVM.BasicBlock, known::KnownFunctions)::LLVM.Instruction
     at = bb.terminator
     for inst in bb.instructions
-        isa(inst, LLVM.CallInst) && never_returns(inst) || continue
+        ends_block(inst) && !writes_arguments(inst, known) && !writes_published(inst, known) && !stores_in_global(inst, known) || continue
         at = inst
         break
     end
+    return start_of_error(at, known)
+end
+
+# Branch around the code from `at` on, to a `ret` of `result`, on a flag that is never set.
+function add_return_path!(at::LLVM.Instruction, result::Union{LLVM.Value, Nothing})::Nothing
+    bb = at.parent
+    fn = bb.parent
     B = LLVM.IRBuilder()
     byte = LLVM.Int8Type()
     position!(B, LLVM.at_begin(fn.entry))
@@ -2430,8 +3230,7 @@ function add_return_path!(bb::LLVM.BasicBlock)::Nothing
     test.volatile = true
     br!(B, icmp!(B, LLVM.IntPredicate.EQ, test, LLVM.ConstantInt(byte, 0)), throws, returns)
     position!(B, LLVM.at_end(returns))
-    T = fn.function_type.return_type
-    T == LLVM.VoidType() ? ret!(B) : ret!(B, LLVM.null(T))
+    result === nothing ? ret!(B) : ret!(B, result)
     return nothing
 end
 

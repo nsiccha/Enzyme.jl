@@ -956,8 +956,9 @@ function runtime_newtask_fwd(
     ) where {FT1, FT2, width, RuntimeActivity, StrongZero}
     fn isa Union{TangentTask, NestedTangentTask, LaneTask} && return nested_tangent_tasks(fn, dfn, post, ssize, Val(width))
     tfn, tdfn = rederived_task(fn, dfn)
-    ft = annotated_task_body(tfn, tdfn, Val(width))
-    annotation = task_result_activity(callee_primal_return_type(Forward, tfn, Tuple{}), API.DEM_ForwardMode, Int(width))
+    rt = callee_primal_return_type(Forward, tfn, Tuple{})
+    ft = forward_callee(rt, annotated_task_body(tfn, tdfn, Val(width)), ())
+    annotation = task_result_activity(ft.val isa MayReturn ? Nothing : rt, API.DEM_ForwardMode, Int(width))
     forward = thunk(
         Val(0),
         Core.Typeof(ft),

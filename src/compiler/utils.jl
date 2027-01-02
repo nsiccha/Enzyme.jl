@@ -1107,6 +1107,24 @@ end
 # a call that reads no memory and returns. Julia declares them with none.
 const PGCSTACK_GETTER_ATTRIBUTES = (:memory, :readnone, :nounwind, :nosync, :nofree, :willreturn)
 
+# Marks the functions that Enzyme.jl builds for the derivative it is making, and then finds again by their name.
+const HELPER = "enzymejl_helper"
+
+# Give another name to the helpers of an inner derivative, whose code is a part of `mod`. LLVM has optimized it together with
+# them. They can have another calling convention now, and LLVM drops a call that does not have the same. A constant that all
+# calls there pass can also have replaced an argument. So the outer derivative needs helpers of its own.
+function rename_inner_helpers!(mod::LLVM.Module)::Nothing
+    inner = LLVM.Function[]
+    for f in mod.functions
+        haskey(f.function_attributes, HELPER) && push!(inner, f)
+    end
+    for f in inner
+        # Some passes know what a helper does by the start of its name, see `is_storage_neutral_call`.
+        f.name = string(f.name, ".inner")
+    end
+    return nothing
+end
+
 """
     julia_pgcstack_getters!(mod::LLVM.Module)
 

@@ -112,8 +112,8 @@ function drop_select_prefix(path::SelectPath, n::Int)::SelectPath
     return path
 end
 
-function finite_select_values(@nospecialize(root::LLVM.Value))
-    todo = Tuple{LLVM.Value, SelectPath}[(root, ())]
+function finite_select_values(@nospecialize(root::LLVM.Value), part::SelectPath = ())
+    todo = Tuple{LLVM.Value, SelectPath}[(root, part)]
     seen = Set{Tuple{LLVM.Value, SelectPath}}()
     result = LLVM.ConstantInt[]
     budget = 256

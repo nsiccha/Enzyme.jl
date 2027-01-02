@@ -92,8 +92,10 @@ function constant_type_test(@nospecialize(root::LLVM.Value), target::UInt, enzym
             budget >= 0 || return nothing
             push!(todo, v.operands[1])
         else
-            legal, T, _ = abs_typeof(v, enzyme_ctx)
-            legal && isconcretetype(T) || return nothing
+            legal, T, cc = abs_typeof(v, enzyme_ctx)
+            # A plain value here is an address that `unsafe_pointer_to_objref` makes an object of. Its type, such as
+            # `Ptr{Nothing}` or `UInt`, is not that of the object.
+            legal && isconcretetype(T) && cc != GPUCompiler.BITS_VALUE || return nothing
             answer = type_test_tag(T) == target
             result === nothing || result == answer || return nothing
             result = answer
@@ -393,8 +395,9 @@ function possible_types(
     end
     found = Union{}
     for v in sources
-        legal, T, _ = abs_typeof(v, enzyme_ctx, true, merged)
-        legal || return Any
+        legal, T, cc = abs_typeof(v, enzyme_ctx, true, merged)
+        # The type of an address is not that of the object there, see `constant_type_test`.
+        legal && cc != GPUCompiler.BITS_VALUE || return Any
         found = Union{found, T}
     end
     return found

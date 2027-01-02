@@ -4388,7 +4388,10 @@ include("compiler/world_calls.jl")
 include("compiler/swallowed_errors.jl")
 include("compiler/error_only_callees.jl")
 include("compiler/unread_try_slots.jl")
+include("compiler/caught_shapes.jl")
 include("compiler/exception_edges.jl")
+include("compiler/caught_globals.jl")
+include("compiler/caught_writes.jl")
 
 function enzyme!(
         job::CompilerJob,
@@ -8699,7 +8702,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     else
         Enzyme._invoke_current_world(GPUCompiler.get_interpreter, rule_job)::Core.Compiler.AbstractInterpreter
     end
-    invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx)
+    invoke_error_only_callees!(mod, primal_job, meta, primal_interp, enzyme_ctx, params.run_enzyme && mode == API.DEM_ForwardMode)
     prepare_llvm(primal_interp, mod, primal_job, meta, enzyme_ctx)
     for f in mod.functions
         permit_inlining!(f)
@@ -9316,10 +9319,12 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
     end
 
     if params.run_enzyme
+        rename_inner_helpers!(mod)
         # After the readonly check, which can copy functions and follows the reads of caught
         # exceptions in the module.
         raise_swallowed_errors!(mod)
-        exception_edges!(mod, params.mode == API.DEM_ForwardMode)
+        forward = params.mode == API.DEM_ForwardMode
+        exception_edges!(mod, forward, forward && GPUCompiler.uses_julia_runtime(primal_job))
         # Generate the adjoint
         erase_memcpy_from_undef!(mod)
         # Before Julia 1.12 an `sret` buffer holds its GC-tracked pointers inline, and a
@@ -9335,7 +9340,7 @@ function compile_unhooked_impl(output::Symbol, job::CompilerJob{<:EnzymeTarget})
         split_record_copies!(mod, job.world, enzyme_ctx)
         memcpy_alloca_to_loadstore(mod, job.world, enzyme_ctx)
         has_growth_rule = force_recompute!(mod)
-        API.EnzymeDetectReadonlyOrThrow(mod)
+        detect_readonly_or_throw!(mod)
         mark_field_readers!(mod, enzyme_ctx)
 
         adjointf, augmented_primalf, TapeType = enzyme!(

@@ -625,7 +625,7 @@ function f(x, n)
 end
 ```
 
-Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` has no such limit.
+Don't change in the `try` what the code after it uses. Here, put the `try` inside the loop, or compute the new value first and assign it after the `try`. `Forward` computes most of these cases and raises the same error in the others.
 
 Tasks are a fourth case. If the `try` starts a task or waits for one, also through `@sync`, `fetch` or `Threads.@threads`, and the task fails or the `try` throws later, `Reverse` always raises this error. Put the `try` inside the task instead of around it.
 
