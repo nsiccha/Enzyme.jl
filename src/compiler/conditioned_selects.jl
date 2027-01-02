@@ -581,7 +581,7 @@ function specialize_forwarded_reference!(phi::LLVM.PHIInst, phis, edge_phis, tre
             selected = user.parent == taken
             value = conditioned_edge_value(phi, blocks, sides, selected)
             if value === nothing || (value isa LLVM.Instruction && !instruction_dominates(tree, value, term))
-                value = conditioned_edge_phi!(edge_phis, phi, blocks, sides, selected)
+                value = conditioned_edge_phi!(edge_phis, phi, condition, blocks, sides, selected)
             end
             LLVM.API.LLVMSetOperand(user, index - 1, value)
             changed += 1
@@ -645,8 +645,8 @@ end
 # did. The edges of the other outcome contribute a placeholder, which no use that
 # proved the selection observes, so the new PHI carries one layout where the
 # original merged two.
-function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM.BasicBlock}, sides::Vector{Bool}, selected::Bool)
-    key = (phi, selected)
+function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, @nospecialize(condition::LLVM.Value), blocks::Vector{LLVM.BasicBlock}, sides::Vector{Bool}, selected::Bool)
+    key = (phi, condition, selected)
     haskey(edge_phis, key) && return edge_phis[key]
     ty = phi.value_type
     # A null reference is safe for the garbage collector to visit.
@@ -662,26 +662,51 @@ function conditioned_edge_phi!(edge_phis, phi::LLVM.PHIInst, blocks::Vector{LLVM
     return edge
 end
 
-# Loop rotation can move the selection to each incoming edge. The loop then
-# carries both the selected bits and their test:
+# A loop can carry the bits of a union beside the test of which member they are. Loop rotation
+# can move the selection to each incoming edge:
 #   bits = phi(select(a, x, i), select(b, y, j))
 #   test = phi(a, b)
 # A use on the true arm of test reads phi(x, y), and the false arm reads
-# phi(i, j). Match the edges by predecessor, not by their order. Keep the
-# PHI even on a backedge whose operand is also available in this iteration.
+# phi(i, j). On an edge whose member is known, the test is a constant, as where a sum starts from
+# the integer 0 and is a float from then on:
+#   bits = phi(0, x)
+#   test = phi(true, false)
+# Here the true arm reads the 0, and the false arm reads x. Match the edges by predecessor,
+# not by their order. Keep the PHI even on a backedge whose operand is also available in this
+# iteration.
 function conditioned_select_phi!(edge_phis, phi::LLVM.PHIInst, test::LLVM.PHIInst, taken::Bool)
     phi.parent == test.parent && 2 <= length(phi.incoming) <= 8 || return phi
     number_payload(phi) || return phi
-    for (input, pred) in phi.incoming
-        input isa LLVM.SelectInst && input.operands[1] == phi_value_from(test, pred) || return phi
-    end
-    key = (phi, taken)
+    # Two tests can read one payload, such as "is it an integer" and "is it a float".
+    key = (phi, test, taken)
     haskey(edge_phis, key) && return edge_phis[key]
+    inputs = LLVM.Value[]
+    kept = nothing
+    several = false
+    for (input, pred) in phi.incoming
+        tested = phi_value_from(test, pred)
+        if tested isa LLVM.ConstantInt
+            if convert(Bool, tested) != taken
+                # No use that proved the outcome observes this edge.
+                push!(inputs, LLVM.UndefValue(phi.value_type))
+                continue
+            end
+        elseif input isa LLVM.SelectInst && input.operands[1] == tested
+            input = input.operands[taken ? 2 : 3]
+        else
+            return phi
+        end
+        several |= kept !== nothing && kept != input
+        kept = input
+        push!(inputs, input)
+    end
+    # The 0 is the only integer that the sum ever is.
+    !several && kept isa LLVM.Constant && return kept
     @dispose builder = IRBuilder() begin
         position!(builder, LLVM.before(phi))
         edge = phi!(builder, phi.value_type, "phi.selected")
-        for (input, pred) in phi.incoming
-            push!(edge.incoming, (input.operands[taken ? 2 : 3], pred))
+        for (input, (_, pred)) in zip(inputs, phi.incoming)
+            push!(edge.incoming, (input, pred))
         end
         edge_phis[key] = edge
         return edge
@@ -759,14 +784,14 @@ function specialize_conditioned_select!(builder, @nospecialize(value), @nospecia
         # A backedge can carry the previous iteration's result of an instruction
         # that also dominates the use in this iteration. Keep the PHI in that case.
         if condition isa LLVM.PHIInst && condition.parent == value.parent
-            return conditioned_edge_phi!(edge_phis, value, blocks, sides, selected)
+            return conditioned_edge_phi!(edge_phis, value, condition, blocks, sides, selected)
         end
         input = conditioned_edge_value(value, blocks, sides, selected)
         if input !== nothing
             replacement = available_conditioned_value!(builder, input, user, tree, depth - 1)
             replacement === nothing || return replacement
         end
-        return payload ? conditioned_edge_phi!(edge_phis, value, blocks, sides, selected) : value
+        return payload ? conditioned_edge_phi!(edge_phis, value, condition, blocks, sides, selected) : value
     elseif value isa LLVM.PHIInst && local_condition isa LLVM.PHIInst
         return conditioned_select_phi!(edge_phis, value, local_condition, local_taken)
     elseif value isa LLVM.Instruction && LLVM.API.LLVMIsACastInst(value) != C_NULL
@@ -1007,7 +1032,7 @@ function simplify_conditioned_selects!(fn::LLVM.Function, split_loads::Bool, enz
     domains = Dict{LLVM.Value, Union{Nothing, Vector{LLVM.ConstantInt}}}()
     proofs = Dict{Tuple{LLVM.Value, LLVM.Value, Bool}, Union{Nothing, Bool}}()
     phis = Dict{LLVM.PHIInst, Tuple{LLVM.Value, Vector{LLVM.BasicBlock}, Vector{Bool}, Bool}}()
-    edge_phis = Dict{Tuple{LLVM.PHIInst, Bool}, LLVM.PHIInst}()
+    edge_phis = Dict{Tuple{LLVM.PHIInst, LLVM.Value, Bool}, LLVM.PHIInst}()
     # One list of proposed edges per predecessor of a merge: merges with more
     # predecessors than this are left alone.
     edges = [Tuple{LLVM.BrInst, Bool}[] for _ in 1:8]

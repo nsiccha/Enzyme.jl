@@ -197,6 +197,56 @@ end
     end
 end
 
+@testset "A loop carries a number that is an integer only at its start" begin
+    LLVM.Context() do ctx
+        # Two tests read one number: one asks for the integer, the other for the float. An edge whose
+        # test is not known leaves the number as it is.
+        for known in (true, false)
+            first = known ? "true" : "%first"
+            mod = parse(
+                LLVM.Module, """
+                define double @test(i1 %first, i1 %again, double %x) {
+                entry:
+                    br label %loop
+                loop:
+                    %payload = phi i64 [ 3, %entry ], [ %bits, %back ]
+                    %isint = phi i1 [ $first, %entry ], [ false, %back ]
+                    %isfloat = phi i1 [ false, %entry ], [ true, %back ]
+                    %asfloat = bitcast i64 %payload to double
+                    %asint = sitofp i64 %payload to double
+                    %one = select i1 %isint, double %asint, double %asfloat
+                    %two = select i1 %isfloat, double %asfloat, double %asint
+                    %both = fadd double %one, %two
+                    %next = fadd double %both, %x
+                    br i1 %again, label %back, label %exit
+                back:
+                    %bits = bitcast double %next to i64
+                    br label %loop
+                exit:
+                    ret double %next
+                }
+                """
+            )
+            Enzyme.Compiler.simplify_conditioned_selects!(mod)
+            LLVM.verify(mod)
+            insts = named_instructions(mod)
+            two = insts["two"]
+            @test two.operands[3] isa LLVM.ConstantFP && convert(Float64, two.operands[3]) == 3.0
+            floats = two.operands[2].operands[1]
+            @test incoming_from(floats, "entry") isa LLVM.UndefValue
+            @test incoming_from(floats, "back").name == "bits"
+            one = insts["one"]
+            if known
+                @test one.operands[2] isa LLVM.ConstantFP && convert(Float64, one.operands[2]) == 3.0
+                @test incoming_from(one.operands[3].operands[1], "entry") isa LLVM.UndefValue
+                @test !haskey(insts, "payload")
+            else
+                @test one.operands[2].operands[1] == one.operands[3].operands[1] == insts["payload"]
+            end
+        end
+    end
+end
+
 @inline payload_column(x, c) = c == 1 ? x[1] : x[2]
 
 # Keep the tuple in memory in the callee. The bounds check on the second

@@ -1,0 +1,2 @@
+summary = "Forward and Reverse no longer stop with an IllegalTypeAnalysisException where a called function returns an integer or a float of the same union, such as a sum that starts with `s = 0` instead of `s = 0.0`, or `isempty(x) && return 0`"
+tests = ["test/integer_start_sums.jl", "test/branch_union_payloads.jl", "test/split_union_float_returns.jl"]

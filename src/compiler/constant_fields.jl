@@ -3222,7 +3222,7 @@ split_ready(cf::ConstantFields, phi::LLVM.PHIInst) = constant_field_unsink_tree(
 split_ready(::ConstantFields, sel::LLVM.SelectInst) = constant_select_load(sel) !== nothing
 
 # Put a block of its own on the edge from `pred`, which also branches elsewhere, to
-# `succ`.
+# `succ`, and return that block.
 function split_edge!(builder::LLVM.IRBuilder, pred::LLVM.BasicBlock, succ::LLVM.BasicBlock)
     edge = LLVM.BasicBlock(pred.parent, "unsink.edge")
     term = pred.terminator
@@ -3234,7 +3234,7 @@ function split_edge!(builder::LLVM.IRBuilder, pred::LLVM.BasicBlock, succ::LLVM.
     position!(builder, LLVM.at_end(edge))
     br!(builder, succ)
     retarget_phis!(builder, succ, pred, edge)
-    return
+    return edge
 end
 
 # Split every phi or select that merges constant data with other pointers and only
