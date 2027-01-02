@@ -1003,13 +1003,14 @@ const STORAGE_NEUTRAL_CALLS = (
     "julia.write_barrier", "julia.write_barrier_binding", "julia.typeof",
     "llvm.julia.gc_preserve_begin", "llvm.julia.gc_preserve_end",
     "julia.gc_preserve_begin", "julia.gc_preserve_end",
-    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., CAUGHT_SHARE, DISTANCE_FROM_START,
+    CONSTANT_STORAGE_CHECK, OVERWRITTEN_READ_CHECK, RANGE_NOTES, RANGE_NOTE_CALLS..., DISTANCE_FROM_START,
 )
 
 # Whether a call of the function named `nm` neither reads nor writes the memory its
 # pointer operands point to.
 function is_storage_neutral_call(nm::String)::Bool
-    nm in STORAGE_NEUTRAL_CALLS && return true
+    # That of an inner derivative has more after it, see `rename_inner_helpers!`.
+    (nm in STORAGE_NEUTRAL_CALLS || startswith(nm, CAUGHT_SHARE)) && return true
     return startswith(nm, "llvm.lifetime.") || startswith(nm, "llvm.dbg.") ||
         startswith(nm, "llvm.assume") || startswith(nm, "llvm.invariant.") ||
         startswith(nm, "llvm.experimental.noalias.scope") ||

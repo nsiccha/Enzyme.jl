@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh libEnzyme build tools when the dogfood mirror changes
+Wants=libenzyme-build-tools.service
+
+[Path]
+PathChanged=%h/.local/state/kb-agents/git-mirrors/Enzyme.jl.git/refs/kb-fetched/local/dogfood
+
+[Install]
+WantedBy=default.target

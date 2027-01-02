@@ -2,6 +2,19 @@
 # they do not keep the primal if shadow(x.y) == primal(x.y)
 function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
+        func::Const{typeof(Base.deepcopy)},
+        ::Type{<:Const},
+        x::Annotation,
+    )
+    if EnzymeRules.needs_primal(config)
+        return func.val(x.val)
+    else
+        return nothing
+    end
+end
+
+function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig,
         ::Const{typeof(Base.deepcopy)},
         ::Type{<:DuplicatedNoNeed},
         x::Duplicated,
@@ -15,8 +28,8 @@ function EnzymeRules.forward(
         ::Type{<:BatchDuplicatedNoNeed},
         x::BatchDuplicated{T, N},
     ) where {T, N}
-    return ntuple(Val(N)) do _
-        deepcopy(x.dval)
+    return ntuple(Val(N)) do i
+        deepcopy(x.dval[i])
     end
 end
 
@@ -824,6 +837,9 @@ end
         return seen[into]
     else
         nf = fieldcount(RT)
+        if nf == 0
+            return (into, from)
+        end
         flds_into = Vector{Any}(undef, nf)
         flds_from = Vector{Any}(undef, nf)
         nf_def = nf
@@ -991,9 +1007,19 @@ function EnzymeRules.reverse(
         func::Const{typeof(Base.deepcopy)},
         dret::Active,
         tape,
-        x::Active,
+        x::Annotation,
     )
-    return (dret.val,)
+    return (x isa Active ? dret.val : nothing,)
+end
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig,
+        func::Const{typeof(Base.deepcopy)},
+        dret::NTuple{N, Active},
+        tape,
+        x::Annotation,
+    ) where {N}
+    return (x isa Active ? map(Base.Fix2(getfield, :val), dret) : nothing,)
 end
 
 # The copy of a value that holds numbers beside references, made by a rule compiled for

@@ -266,6 +266,41 @@ csn_gradient(f, x) = (dx = zero(x); autodiff_deferred(Reverse, Const(f), Active,
     @test only(autodiff(Forward, csn_gradient, Const(f), Duplicated(x, direction))) ≈ factor .* x .* direction
 end
 
+# Reverse over Reverse, too. The outer derivative called the function that adds the numbers for the inner one, but LLVM had
+# fitted that to its calls there. Julia then crashed, or the program raised a `BoundsError`.
+@noinline csn_line(::Type{T}, x, n) where {T} = (
+    b = T[]; for k in 1:n
+        push!(b, csn_make(T, k * x, [1.0, 1.0]))
+    end; b
+)
+@noinline csn_sum(b) = (
+    s = 0.0; for p in b
+        s += csn_number(p)
+    end; s
+)
+csn_copied_line(T, x, n) = csn_sum(copy(csn_line(T, x, n)))
+csn_copied_three(T, x, n) = (a = csn_line(T, x, n); b = copy(a); csn_number(b[1])^2 + csn_number(b[2])^2 + csn_number(b[3])^2)
+csn_line_slope(f, T, x, n) = autodiff(Reverse, f, Active, Const(T), Active(x), Const(n))[1][2]
+# The outer function copies more elements than the inner one, or fewer.
+csn_line_twice(f, T, x, n, more) = csn_copied_three(T, x, more) * csn_line_slope(f, T, x, n)
+@testset "Reverse over Reverse through copies of $n and $more $T: $f" for
+    T in CSN_TYPES, f in (csn_copied_line, csn_copied_three), (n, more) in ((3, 3), (3, 10), (10, 3))
+    # Some of the numbers are `Float32`, so a smaller step is less exact.
+    nudge = 1.0e-3
+    want = (csn_line_twice(f, T, 0.7 + nudge, n, more) - csn_line_twice(f, T, 0.7 - nudge, n, more)) / 2nudge
+    found = try
+        autodiff(Reverse, csn_line_twice, Active, Const(f), Const(T), Active(0.7), Const(n), Const(more))[1][3]
+    catch err
+        err
+    end
+    if found isa Union{Enzyme.Compiler.EnzymeNoTypeError, Enzyme.Compiler.EnzymeNoDerivativeError}
+        # Enzyme does not differentiate Julia 1.10's code for new references a second time, and not every type of element.
+        @test VERSION < v"1.11-" || !(T in (CopiedPair, CopiedLast))
+    else
+        @test found ≈ want rtol = 1.0e-3
+    end
+end
+
 # The function that Julia 1.11 calls for `copy` of an array.
 @static if VERSION >= v"1.11"
     function csn_runtime_slice(m::Memory{T}, first, n) where {T}

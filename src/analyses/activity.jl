@@ -57,6 +57,11 @@ Call `f(args...)` and record the signature of the call in `deps`, so that code b
 the result gets an edge for the call (`add_activity_edges!`). For the calls to the hooks
 packages add methods to (`is_mutable_array`, `inactive_type`, `eltype`), whose answer the
 result depends on.
+
+The call goes through `Base.inferencebarrier(f)` so that inference of the caller
+(`active_reg_inner`) does not inline or attach a method-table edge to the hook (e.g. when a
+hook like `is_mutable_array` initially has a single method) while still dispatching in the
+current compilation world and leaving `add_hook_edge!` free to constant-fold concrete calls.
 """
 macro record_dep(deps, call)
     Meta.isexpr(call, :call) || error("@record_dep expects a call, got $call")
@@ -73,7 +78,7 @@ macro record_dep(deps, call)
     return quote
         $(bindings...)
         record_dep!($(esc(deps)), Tuple{$(sigparts...)})
-        $f($(args...))
+        Base.inferencebarrier($f)($(args...))
     end
 end
 
@@ -113,7 +118,7 @@ Base.@nospecializeinfer function active_reg_recur(
         justActive,
         UnionSret,
         AbstractIsMixed,
-    )
+    )::ActivityState
 end
 
 @inline is_vararg_tup(x) = false
@@ -228,7 +233,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             justActive,
             UnionSret,
             AbstractIsMixed,
-        )
+        )::ActivityState
     end
 
     # Wrapped numbers are mutable references to their underlying value; they
@@ -246,7 +251,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed
@@ -265,19 +270,19 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return ActiveState
     end
 
-    if @record_dep deps is_mutable_array(T)
+    if (@record_dep deps is_mutable_array(T))::Bool
         if justActive
             return AnyState
         end
 
         if active_reg_inner(
-                (@record_dep deps eltype(T)),
+                (@record_dep deps eltype(T))::Type,
                 seen,
                 deps,
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed
@@ -303,7 +308,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            ) == AnyState
+            )::ActivityState === AnyState
             return AnyState
         else
             if AbstractIsMixed && is_vararg_tup(T)
@@ -322,7 +327,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
         return AnyState
     end
 
-    if @record_dep deps EnzymeCore.EnzymeRules.inactive_type(T)
+    if (@record_dep deps EnzymeCore.EnzymeRules.inactive_type(T))::Bool
         return AnyState
     end
 
@@ -347,7 +352,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                     justActive,
                     UnionSret,
                     AbstractIsMixed,
-                ) == AnyState
+                )::ActivityState === AnyState
                 return AnyState
             else
                 return DupState
@@ -385,12 +390,12 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                 justActive,
                 UnionSret,
                 AbstractIsMixed,
-            )
+            )::ActivityState
         else
             if justActive
                 return AnyState
             end
-            if active_reg_inner(T.a, seen, deps, justActive, UnionSret, false) !=
+            if active_reg_inner(T.a, seen, deps, justActive, UnionSret, false)::ActivityState !==
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -398,7 +403,7 @@ Base.@nospecializeinfer @inline function active_reg_inner(
                     return DupState
                 end
             end
-            if active_reg_inner(T.b, seen, deps, justActive, UnionSret, false) !=
+            if active_reg_inner(T.b, seen, deps, justActive, UnionSret, false)::ActivityState !==
                     AnyState
                 if AbstractIsMixed
                     return MixedState
@@ -470,11 +475,11 @@ Base.@nospecializeinfer @inline function active_reg_inner(
             AbstractIsMixed,
         )::ActivityState
 
-        if sub == AnyState
+        if sub === AnyState
             continue
         end
 
-        if sub == DupState && justActive
+        if sub === DupState && justActive
             continue
         end
 

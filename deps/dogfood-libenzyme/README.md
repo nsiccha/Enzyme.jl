@@ -118,3 +118,33 @@ tag, targeting that exact source commit. The asset name includes the full
 native commit, LLVM version and platform. Never replace an existing asset with
 different bytes; use a new reviewed artifact and binding. Publish the release
 and source metadata together so consumers can obtain the declared build.
+
+## Linux x86_64 build host
+
+The build host runs `build.sh`, `lit.sh` and `relink.py` from its shared build
+directory. A user systemd path unit starts a one-shot refresh when the local
+Enzyme.jl mirror receives a new `refs/kb-fetched/local/dogfood` tip. It also
+requests a refresh at startup to catch up on changes made while it was off.
+This requires a Git mirror with file-based refs and an active user manager.
+
+On the build host, run the following from this directory in a reviewed
+checkout to install the updater and its units. Repeat this setup if the
+updater or units themselves change.
+
+```sh
+dest="$HOME/.local/state/kb-agents/libenzyme-dogfood"
+units="$HOME/.config/systemd/user"
+mkdir -p "$dest" "$units"
+install -m 700 sync-build-tools.sh "$dest/"
+install -m 600 libenzyme-build-tools.path libenzyme-build-tools.service "$units/"
+systemctl --user daemon-reload
+systemctl --user enable libenzyme-build-tools.path
+systemctl --user restart libenzyme-build-tools.path
+```
+
+The updater stages all three executable files from one commit before
+replacing each changed file by rename. Running builds retain their open
+scripts. It leaves the native sources, build trees and libraries alone.
+Check the last refresh with `journalctl --user -u libenzyme-build-tools.service`.
+After correcting a failed publication, retry immediately with
+`systemctl --user start libenzyme-build-tools.service`.

@@ -380,6 +380,34 @@ function module_lookup_aug_shadow(res::RT) where {RT}
     return make_zero(res)
 end
 
+"""
+    MayReturn(f)
+
+Calls `f`, a function that always throws, and could return as far as Julia's inference can tell.
+
+Enzyme makes no derivative of a function that never returns. But a `catch` can read what such a function has changed
+before it throws, and in Forward only its derivative changes the shadows.
+"""
+struct MayReturn{F}
+    f::F
+    MayReturn(f) = new{Core.Typeof(f)}(f)
+end
+
+@noinline function (m::MayReturn)(args::Vararg{Any, N})::Nothing where {N}
+    Base.inferencebarrier(false)::Bool || m.f(args...)
+    return nothing
+end
+
+may_return(fa::Const) = Const(MayReturn(fa.val))
+may_return(fa::Duplicated) = Duplicated(MayReturn(fa.val), MayReturn(fa.dval))
+may_return(fa::BatchDuplicated) = BatchDuplicated(MayReturn(fa.val), map(MayReturn, fa.dval))
+
+# What Forward calls for `fa`, a callee with the return type `rt`: a `MayReturn` if it always throws and has an argument
+# in which it can change something with a derivative.
+@inline forward_callee(@nospecialize(rt::Type), fa::Annotation, args::Tuple) = fa
+@inline forward_callee(::Type{Union{}}, fa::Union{Const, Duplicated, BatchDuplicated}, args::Tuple) = may_return(fa)
+@inline forward_callee(::Type{Union{}}, fa::Const, args::Tuple{Vararg{Const}}) = fa
+
 function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
     nnothing = Vector{Nothing}(undef, Width + 1)
     nres = Vector{Expr}(undef, Width + 1)
@@ -427,7 +455,16 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
         f = runtime_function(f, tt)
         tt′ = Tuple{$(Types...)}
         FT = Core.Typeof(f)
-        rt = callee_primal_return_type(Forward, f, tt)
+        rt0 = callee_primal_return_type(Forward, f, tt)
+
+        dupClosure = is_active_arg(ActivityTup[1])
+        if dupClosure && guaranteed_const(FT)
+            dupClosure = false
+        end
+
+        fa = forward_callee(rt0, dupClosure ? $dup : Const(f), args)
+        always_throws = fa.val isa MayReturn
+        rt = always_throws ? Nothing : rt0
         annotation = guess_activity(rt, API.DEM_ForwardMode)
 
         if annotation <: DuplicatedNoNeed
@@ -439,15 +476,10 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
             end
         end
 
-        dupClosure = is_active_arg(ActivityTup[1])
-        if dupClosure && guaranteed_const(FT)
-            dupClosure = false
-        end
-
         forward = callee_thunk(
-            f,
+            fa.val,
             Val(0),
-            dupClosure ? $dupty : Const{FT},
+            always_throws ? Core.Typeof(fa) : dupClosure ? $dupty : Const{FT},
             annotation,
             tt′,
             Val(API.DEM_ForwardMode),
@@ -461,7 +493,7 @@ function body_runtime_generic_fwd(N, Width, wrapped, primtypes, dfns)
             strongZero
         ) #=erriffuncwritten=#
 
-        res = forward(dupClosure ? $dup : Const(f), args...)
+        res = forward(fa, args...)
 
         if length(res) == 0
             return ReturnType(($(nnothing...),))
@@ -1254,7 +1286,19 @@ function fwddiff_with_return(
 
     tt = Enzyme.vaEltypes(tt′)
 
-    rt = callee_primal_return_type(Forward, f, tt)
+    rt0 = callee_primal_return_type(Forward, f, tt)
+    fa0 = if dupClosure
+        if width == 1
+            Duplicated(f, df)
+        else
+            BatchDuplicated(f, df)
+        end
+    else
+        Const(f)
+    end
+    fa = forward_callee(rt0, fa0, args)
+    always_throws = fa.val isa MayReturn
+    rt = always_throws ? Nothing : rt0
     annotation0 = guess_activity(rt, API.DEM_ForwardMode)
 
     annotation = if width != 1
@@ -1271,19 +1315,10 @@ function fwddiff_with_return(
         end
     end
 
-    fa = if dupClosure
-        if width == 1
-            Duplicated(f, df)
-        else
-            BatchDuplicated(f, df)
-        end
-    else
-        Const(f)
-    end
     res = callee_thunk(
-        f,
+        fa.val,
         Val(0),
-        FA,
+        always_throws ? Core.Typeof(fa) : FA,
         annotation,
         tt′,
         Val(API.DEM_ForwardMode),

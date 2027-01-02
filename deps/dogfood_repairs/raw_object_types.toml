@@ -1,0 +1,2 @@
+summary = "A program that makes an object from a raw address and names its type, as in unsafe_pointer_to_objref(p)::T with a p from a tuple that a function returned, no longer stops with a TypeError that expects the type it got"
+tests = ["test/lost_object_plans.jl"]

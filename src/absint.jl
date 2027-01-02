@@ -451,7 +451,7 @@ function should_recurse(@nospecialize(typ2), @nospecialize(arg_t::LLVM.LLVMType)
     else
         LLVM.storage_size(dl, arg_t)
     end
-    if byref != GPUCompiler.BITS_VALUE
+    if byref !== GPUCompiler.BITS_VALUE
         if sz != sizeof(Int)
             throw(AssertionError(lazy"non bits type $byref of $typ2 has size $sz != sizeof(Int) from arg type $(string(arg_t))"))
         end
@@ -519,7 +519,7 @@ function get_base_and_offset(@nospecialize(larg::LLVM.Value); offsetAllowed::Boo
             continue
         end
         if isa(larg, LLVM.GetElementPtrInst) &&
-                all(Base.Fix2(isa, LLVM.ConstantInt), larg.operands[2:end])
+                all(Base.Fix2(isa, LLVM.ConstantInt), @view larg.operands[2:end])
             dl = larg.parent.parent.parent.datalayout
             val = LLVM.constant_offset(Int, larg, dl)
             if val !== nothing && (offsetAllowed || val == 0)
@@ -606,17 +606,17 @@ by whole elements of `T`, return `(true, Ptr{T}, BITS_VALUE, inner)`, where `inn
 is the constant byte offset into the element. Otherwise `(false, nothing, nothing, 0)`.
 """
 function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{EnzymeContext, Nothing}, partial::Bool, seenphis::Set{LLVM.Instruction})
-    indices = arg.operands[2:end]
+    indices = @view arg.operands[2:end]
     (
         length(indices) >= 1 && indices[1].value_type isa LLVM.IntegerType &&
-            all(Base.Fix2(isa, LLVM.ConstantInt), indices[2:end])
+            all(Base.Fix2(isa, LLVM.ConstantInt), @view indices[2:end])
     ) || return (false, nothing, nothing, 0)
     # The pointer being indexed may itself be a constant-offset gep off of the
     # typed base (e.g. after licm hoists the `-sizeof(T)` memoryref adjustment
     # out of the loop), so look through any such constant offsets here.
     base, base_offset = get_base_and_offset(arg.operands[1])
     legal, typ, byref = abs_typeof(base, enzyme_ctx, partial, seenphis)
-    (legal && byref == GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
+    (legal && byref === GPUCompiler.BITS_VALUE && typ <: Ptr && Base.isconcretetype(typ)) || return (false, nothing, nothing, 0)
     etyp = eltype(typ)
     Base.isconcretetype(etyp) || return (false, nothing, nothing, 0)
     sz = if !Base.allocatedinline(etyp)
@@ -630,7 +630,7 @@ function abs_typeof_variable_gep(arg::LLVM.GetElementPtrInst, enzyme_ctx::Union{
     end
     sz > 0 || return (false, nothing, nothing, 0)
     idx = indices[1]
-    rest = LLVM.Value[indices[2:end]...]
+    rest = LLVM.Value[op for op in @view indices[2:end]]
 
     source_type = arg.source_element_type
     base_ptr = arg.operands[1]
@@ -1271,7 +1271,7 @@ function abs_typeof(
 
         shouldLoad = true
 
-        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref == GPUCompiler.BITS_VALUE
+        if legal && typ <: Ptr && Base.isconcretetype(typ) && byref === GPUCompiler.BITS_VALUE
             ET = eltype(typ)
             byref = GPUCompiler.MUT_REF
             typ = ET
@@ -1294,11 +1294,11 @@ function abs_typeof(
         end
 
         if legal && shouldLoad && typ isa Union && offset >= 0 &&
-                (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF)
+                (byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF)
             typ = union_load_payload_type(typ)
         end
 
-        if legal && (byref == GPUCompiler.MUT_REF || byref == GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
+        if legal && (byref === GPUCompiler.MUT_REF || byref === GPUCompiler.BITS_REF) && Base.isconcretetype(typ)
             if shouldLoad
                 byref = GPUCompiler.BITS_VALUE
             end
@@ -1328,7 +1328,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1350,7 +1350,7 @@ function abs_typeof(
                                 is_padded = false
                             end
                             if !Base.allocatedinline(typ)
-                                if byref != GPUCompiler.BITS_VALUE
+                                if byref !== GPUCompiler.BITS_VALUE
                                     legal = false
                                 end
                                 byref = GPUCompiler.MUT_REF
@@ -1385,7 +1385,7 @@ function abs_typeof(
                             is_padded = false
                         end
                         if !Base.allocatedinline(typ)
-                            if byref != GPUCompiler.BITS_VALUE
+                            if byref !== GPUCompiler.BITS_VALUE
                                 legal = false
                             end
                             byref = GPUCompiler.MUT_REF
@@ -1408,7 +1408,7 @@ function abs_typeof(
                 # A reference to a non-inline field is pointer-sized. A wider load
                 # (e.g. a memcpy of a closure that inlines such a field alongside
                 # others) spans several fields and has no single Julia type.
-                if byref != GPUCompiler.BITS_VALUE && sz != sizeof(Int)
+                if byref !== GPUCompiler.BITS_VALUE && sz != sizeof(Int)
                     legal = false
                     break
                 end
@@ -1427,13 +1427,13 @@ function abs_typeof(
                     end
                     typ2 = typed_fieldtype(typ2, idx)
                     if Base.allocatedinline(typ2)
-                        if byref == GPUCompiler.BITS_VALUE
+                        if byref === GPUCompiler.BITS_VALUE
                             continue
                         end
                         legal = false
                         break
                     else
-                        if byref != GPUCompiler.BITS_VALUE
+                        if byref !== GPUCompiler.BITS_VALUE
                             legal = false
                             break
                         end
@@ -1457,7 +1457,7 @@ function abs_typeof(
         if !found
             return (false, nothing, nothing)
         end
-        if byref == GPUCompiler.BITS_VALUE
+        if byref === GPUCompiler.BITS_VALUE
             ltyp = typ
             for ind in offset
                 if !Base.isconcretetype(typ)
@@ -1501,7 +1501,7 @@ function abs_typeof(
         end
     end
 
-    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), arg.operands[2:end])
+    if isa(arg, LLVM.GetElementPtrInst) && !all(Base.Fix2(isa, LLVM.ConstantInt), @view arg.operands[2:end])
         legal, typ, byref, inner = abs_typeof_variable_gep(arg, enzyme_ctx, partial, seenphis)
         if legal && inner == 0
             return (true, typ, byref)
@@ -1547,7 +1547,7 @@ function abs_typeof(
             push!(seenphis2, arg)
             for op in ops
                 tmp = abs_typeof(op, enzyme_ctx, partial, seenphis2)
-                if resvals == nothing
+                if resvals === nothing
                     resvals = tmp
                 else
                     if tmp[1] == false || resvals[1] == false
@@ -1564,7 +1564,7 @@ function abs_typeof(
                     end
                 end
             end
-            if resvals != nothing
+            if resvals !== nothing
                 return resvals
             end
         end
@@ -1600,7 +1600,7 @@ function abs_cstring(@nospecialize(arg::LLVM.Value))::Tuple{Bool, String}
         if ce.opcode == LLVM.Opcode.AddrSpaceCast || ce.opcode == LLVM.Opcode.BitCast || ce.opcode == LLVM.Opcode.IntToPtr
             ce = ce.operands[1]
         elseif ce.opcode == LLVM.Opcode.GetElementPtr
-            if all(is_zero, ce.operands[2:end])
+            if all(is_zero, @view ce.operands[2:end])
                 ce = ce.operands[1]
             else
                 break
