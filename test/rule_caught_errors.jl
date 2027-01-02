@@ -1538,14 +1538,15 @@ end
     @test dq == [1.5, 5.5, 0.0]
 end
 
-# The function of the rule throws, and its caller, which is differentiated, writes through the error.
+# The function of the rule throws, and its caller, which is differentiated, writes through the error. The caller does not use the
+# result, so Enzyme may hand over the number as a `Const`, as it does on Julia 1.13.
 @noinline rce_throws(x, a) = (x[1] > 1.0 && throw(RCEHeld(x)); a)
-function EnzymeRules.augmented_primal(config, f::Const{typeof(rce_throws)}, ::Type{<:Annotation}, x::Annotation, a::Active)
+function EnzymeRules.augmented_primal(config, f::Const{typeof(rce_throws)}, ::Type{<:Annotation}, x::Annotation, a::Annotation)
     y = f.val(x.val, a.val)
     return EnzymeRules.AugmentedReturn(EnzymeRules.needs_primal(config) ? y : nothing, nothing, nothing)
 end
-EnzymeRules.reverse(config, ::Const{typeof(rce_throws)}, dret, tape, x::Annotation, a::Active) =
-    (nothing, dret isa Active ? dret.val : 0.0)
+EnzymeRules.reverse(config, ::Const{typeof(rce_throws)}, dret, tape, x::Annotation, a::Annotation) =
+    (nothing, a isa Active ? (dret isa Active ? dret.val : 0.0) : nothing)
 function rce_caller(q, d)
     try
         rce_throws(d, q[2])
