@@ -363,17 +363,21 @@ function aggregate_only_used_in(dead::Set{LLVM.BasicBlock}, agg::LLVM.InsertValu
 end
 
 # Whether `inst` never runs differentiated: it is in a function the differentiated
-# function cannot reach, or in a block from which every path ends in `unreachable`.
+# function cannot reach, or in a block from which every path ends in `unreachable`. The code of a
+# custom rule may catch that error, and then what such a block writes counts (`blocks_before_caught_throws`).
 function in_unreachable(cf::ConstantFields, inst::LLVM.Instruction)::Bool
     bb = inst.parent
     f = bb.parent
-    f in cf.reachable || return true
+    return !(f in cf.reachable) || bb in unreachable_blocks(cf, f)
+end
+
+function unreachable_blocks(cf::ConstantFields, f::LLVM.Function)::Set{LLVM.BasicBlock}
     dead = get(cf.unreachable, f, nothing)
-    if dead === nothing
-        dead = guaranteed_unreachable(f)
-        cf.unreachable[f] = dead
-    end
-    return bb in dead
+    dead === nothing || return dead
+    dead = guaranteed_unreachable(f)
+    setdiff!(dead, blocks_before_caught_throws(f, dead))
+    cf.unreachable[f] = dead
+    return dead
 end
 
 # Whether all call sites of `f` are visible: a defined internal function, used only
@@ -1058,14 +1062,35 @@ end
 function caught_errors_only_read(cf::ConstantFields, f::LLVM.Function, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
     errors = get(cf.rule_errors, f, nothing)
     if errors === nothing
-        errors = cf.rule_errors[f] = rule_errors(f)
+        errors = cf.rule_errors[f] = rule_errors(f, true)
     end
     for error in errors
         may_lead_to(error, val) || continue
-        for read in error.reads
-            gives_number(read) && return false
-            only_reported(read, false, error.dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, read, visited, true) || return false
+        only_reads_error(cf, error.reads, visited, Set{LLVM.Function}()) || return false
+    end
+    return true
+end
+
+# The same for the calls `reads`, which read an error. A function that they call may write to the error itself.
+function only_reads_error(
+        cf::ConstantFields, reads::Vector{LLVM.CallInst}, visited::Set{LLVM.Value}, seen::Set{LLVM.Function},
+    )::Bool
+    for read in reads
+        gives_number(read) && return false
+        # No body says what it does.
+        if may_read_error(read)
+            may_change_in_rule(read, Int[], true) && return false
+            continue
         end
+        dead = unreachable_blocks(cf, read.parent.parent)
+        for holder in error_holders(read)
+            only_reported(holder, false, dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, holder, visited, true) || return false
+        end
+        callee = read.called_operand
+        (isa(callee, LLVM.Function) && !isempty(callee.blocks) && !(callee in seen) && !returns_exceptions(callee)) || continue
+        push!(seen, callee)
+        inner = error_reads(callee, error_readers(callee.parent, true), true)
+        only_reads_error(cf, inner, visited, seen) || return false
     end
     return true
 end
@@ -1104,6 +1129,20 @@ function dispatched_type(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Un
     return T !== nothing && isconcretetype(T) ? T : nothing
 end
 
+# The only method that a call with `signature` reaches in `world` and, until a method is defined, later. A type that is
+# not concrete in `signature` stands for every type below it.
+function reached_method(@nospecialize(signature::Type), world::UInt)::Union{Nothing, Core.MethodMatch}
+    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
+    match = if Base.isdispatchtuple(signature)
+        lookup_world(signature, world, nothing, lo, hi)
+    else
+        matches = Base._methods_by_ftype(signature, nothing, 1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+        isa(matches, Vector) && length(matches) == 1 ? matches[1] : nothing
+    end
+    # There may be another one by now.
+    return isa(match, Core.MethodMatch) && match.fully_covers && hi[] == typemax(UInt) ? match : nothing
+end
+
 # The method that `call`, a dynamic call, reaches, and the signature it is found with, if the
 # types of all that the call gets are known.
 function dispatched_method(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothing, Tuple{Core.MethodInstance, Type}}
@@ -1124,10 +1163,8 @@ function dispatched_method(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothi
     signature = Tuple{types...}
     # A type that is only known at run time can reach a method for that type, not the one for any.
     Base.isdispatchtuple(signature) || return nothing
-    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
-    match = lookup_world(signature, cf.enzyme_ctx.world, nothing, lo, hi)
-    # There may be another one by now.
-    (isa(match, Core.MethodMatch) && hi[] == typemax(UInt)) || return nothing
+    match = reached_method(signature, cf.enzyme_ctx.world)
+    match === nothing && return nothing
     mi = ccall(
         :jl_specializations_get_linfo, Ref{Core.MethodInstance},
         (Any, Any, Any), match.method, match.spec_types, match.sparams

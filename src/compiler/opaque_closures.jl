@@ -228,13 +228,16 @@ end
 Whether a call of a function of type `ftype` with `args` can replace the call `inst`: the
 argument types are the parameter types, and the return types agree.
 """
-function matches_call_signature(args::Vector{LLVM.Value}, ftype::LLVM.FunctionType, inst::LLVM.CallInst)::Bool
+matches_call_signature(args::Vector{LLVM.Value}, ftype::LLVM.FunctionType, inst::LLVM.CallInst)::Bool =
+    matches_parameters(args, ftype) && ftype.return_type == inst.value_type
+
+function matches_parameters(args::Vector{LLVM.Value}, ftype::LLVM.FunctionType)::Bool
     params = LLVM.parameters(ftype)
     length(args) == length(params) || return false
     for (arg, T) in zip(args, params)
         arg.value_type == T || return false
     end
-    return ftype.return_type == inst.value_type
+    return true
 end
 
 """

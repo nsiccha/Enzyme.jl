@@ -237,6 +237,9 @@ mutable struct EnzymeContext
     # Compile-time read plan of the `Const` arguments for a derivative compiled with
     # `ConstArgsDisjoint` (see `src/compiler/const_args_disjoint.jl`).
     const_read_plan::Any
+    # A copy of the module for the checks of `Const` data (an `LLVM.Module`), or `nothing`; see
+    # `Compiler.resolve_rule_dispatches!`.
+    rule_bodies::Any
     # Zero-filled `Memory` shadows shared between a split `MemoryRef`'s `mem` and `ptr_or_offset`
     # PHIs/selects on Julia 1.11+ (see `src/errors.jl`).
     # Its keys hold LLVM values, which are equal only when identical. An `IdDict` compares them without
@@ -281,6 +284,7 @@ mutable struct EnzymeContext
         "",
         0,
         0,
+        nothing,
         nothing,
         IdDict{Any, Any}(),
         Base.IdSet{Any}(),

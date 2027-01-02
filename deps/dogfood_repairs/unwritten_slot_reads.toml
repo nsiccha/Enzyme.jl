@@ -1,0 +1,2 @@
+summary = "Reverse through a loop that builds a struct only for an error message no longer raises EnzymeNoTypeError (Cannot deduce type of phi) when LLVM reads the struct's stack slot before the first round has written it"
+tests = ["test/unwritten_slot_reads.jl"]

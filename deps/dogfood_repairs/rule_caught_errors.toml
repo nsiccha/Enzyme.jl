@@ -1,2 +1,2 @@
-summary = "Reverse no longer loses the derivative of numbers that the function of a custom rule writes into Const data through an error that it caught, such as the array in a BoundsError: the rule gets the array with a shadow, or Enzyme raises EnzymeRuntimeActivityError. A write behind a call that Julia only resolves at run time can still be lost"
+summary = "Reverse no longer loses the derivative of numbers that the function of a custom rule writes into Const data through an error that it caught, such as the array in a BoundsError: the rule gets the array with a shadow, or Enzyme raises EnzymeRuntimeActivityError"
 tests = ["test/rule_caught_errors.jl"]

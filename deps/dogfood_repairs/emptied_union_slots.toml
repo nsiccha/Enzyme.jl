@@ -1,0 +1,2 @@
+summary = "A loop that reads an integer or a Float64 from a union, such as `c == 1 ? x[1] : x[2]` with x::Tuple{Int8, Float64}, no longer aborts Julia 1.13 in Reverse: the bytes that a smaller member leaves in the union's stack slot count as undefined, so no loop carries them on"
+tests = ["test/emptied_union_slots.jl", "test/branch_union_payloads.jl"]
