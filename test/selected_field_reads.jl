@@ -90,12 +90,15 @@ members(x) = Any[x.a, x.b]
 # The derivative with respect to column `c`, which the sum reads `count(==(c), columns)` times.
 slope(x, columns, offsets, c) = 2 * count(==(c), columns) * (Float64(members(x)[c]) - offsets[c])
 
+# Julia 1.10 loads the numbers on every side of this choice within a choice and merges them, not their addresses.
+const MERGED_NUMBERS = (counted_four_total, (-2, 3.25, 4, 0.5))
+
 @testset "Reverse, $(typeof(x))" for (f, x) in (
         (picked_total, (-2, 3.25)), (picked_total, (3.25, -2)), (picked_total, (UInt64(2), 3.25)),
         (picked_total, (Int32(-2), 3.25f0)), (picked_total, IntegerFirst(-2, 3.25)), (picked_total, FloatFirst(3.25, -2)),
         (picked_total, (-2, 3.25, 1.5)), (picked_total, (-2, 3.25, 4)), (picked_total, (1.5, -2, 3.25)),
         (picked_total, (-2, 3.25, 4, 0.5)), (counted_total, (-2, 3.25)),
-        (counted_four_total, (-2, 3.25, 4, 0.5)), (counted_four_total, (-2, 7, 3.25, 0.5)),
+        (counted_four_total, (-2, 7, 3.25, 0.5)), (VERSION < v"1.11-" ? () : (MERGED_NUMBERS,))...,
     )
     n = length(members(x))
     columns, offsets = PICKED_COLUMNS[n - 1], PICKED_OFFSETS[1:n]
@@ -105,6 +108,13 @@ slope(x, columns, offsets, c) = 2 * count(==(c), columns) * (Float64(members(x)[
     @test doffsets ≈ [-slope(x, columns, offsets, c) for c in 1:n]
     for c in 1:n
         members(x)[c] isa Integer || @test members(dx)[c] ≈ slope(x, columns, offsets, c)
+    end
+end
+
+if VERSION < v"1.11-"
+    @testset "Merged numbers" begin
+        f, x = MERGED_NUMBERS
+        @test_broken autodiff(Reverse, f, Active, Active(x), Const(PICKED_COLUMNS[3]), Duplicated(copy(PICKED_OFFSETS), zeros(4))) isa Tuple
     end
 end
 
