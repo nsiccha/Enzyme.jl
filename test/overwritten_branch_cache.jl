@@ -89,16 +89,28 @@ const ARM_X = [-1.0, 0.5, 2.0, 40.0, 0.25, -3.0, 1.5, 50.0, 0.75, 2.5, 35.0]
 const ARM_K = [1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1]
 const ARM_TYPES = Tuple{Const{Vector{Float64}}, Const{Vector{Int}}, Active{Float64}}
 
-# The stores of a constant index or flag into a cache, in the derivative as
+# The stores of a branch index or flag into a cache, in the derivative as
 # libEnzyme leaves it, before LLVM optimizes it again.
+# Before upstream Enzyme #4374 each predecessor stored a constant literal;
+# from #4374 onward predecessor indices are merged via a PHI in ctx and stored
+# once per cache slot.
 function branch_cache_stores(f)
     io = IOBuffer()
     Enzyme.Compiler.enzyme_code_llvm(
         io, f, Active, ARM_TYPES;
         raw = true, dump_module = true, second_stage = false, debuginfo = :none
     )
-    stores = filter(contains(r"store i(1|8) (\d+|true|false), "), split(String(take!(io)), '\n'))
-    return (total = length(stores), tagged = count(contains("!invariant.group"), stores))
+    lines = split(String(take!(io)), '\n')
+    const_stores = filter(contains(r"store i(1|8) (\d+|true|false), "), lines)
+    phi_stores = filter(contains(r"store i(1|8) %[^,]+, "), lines)
+    phis = filter(contains(r"phi i(1|8) "), lines)
+    return (
+        total = length(const_stores),
+        tagged = count(contains("!invariant.group"), const_stores),
+        phis = length(phis),
+        phi_total = length(phi_stores),
+        phi_tagged = count(contains("!invariant.group"), phi_stores),
+    )
 end
 
 @testset "Arms that a block reaches directly or through a later block" begin
@@ -119,20 +131,38 @@ end
 
 @testset "A cache slot stored more than once carries no invariant group" begin
     early = branch_cache_stores(early_arms)
-    # The choice of arm is cached, by more than one block.
-    @test early.total >= 3
-    if OVERWRITE_REPAIRED
-        @test early.tagged == 0
-    end
-    # Where each iteration stores one index the group holds and stays. Before
-    # LLVM 18, libEnzyme sets none (repair `reused_local_variables`).
     late = branch_cache_stores(late_arms)
-    @test late.total >= 3
-    if Base.libllvm_version < v"18" &&
-            Enzyme.has_dogfood_repair(:reused_local_variables)
-        @test late.tagged == 0
+    if early.total == 0 && late.total == 0
+        # Upstream Enzyme #4374 merges predecessor indices via a PHI in ctx and
+        # issues a single store per cache slot per iteration, so no cache slot is
+        # overwritten by multiple predecessors.
+        @test early.phis >= 1
+        @test early.phi_total >= 1
+        @test late.phis >= 1
+        @test late.phi_total >= 1
+        if Base.libllvm_version < v"18" &&
+                Enzyme.has_dogfood_repair(:reused_local_variables)
+            @test early.phi_tagged == 0
+            @test late.phi_tagged == 0
+        else
+            @test early.phi_tagged == early.phi_total
+            @test late.phi_tagged == late.phi_total
+        end
     else
-        @test late.tagged > 0
+        # The choice of arm is cached, by more than one block.
+        @test early.total >= 3
+        if OVERWRITE_REPAIRED
+            @test early.tagged == 0
+        end
+        # Where each iteration stores one index the group holds and stays. Before
+        # LLVM 18, libEnzyme sets none (repair `reused_local_variables`).
+        @test late.total >= 3
+        if Base.libllvm_version < v"18" &&
+                Enzyme.has_dogfood_repair(:reused_local_variables)
+            @test late.tagged == 0
+        else
+            @test late.tagged > 0
+        end
     end
 end
 
