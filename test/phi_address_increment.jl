@@ -69,13 +69,15 @@ end
 # load does not say that its address is a pointer, as a false mask reads
 # nothing, so Enzyme used to report "Cannot deduce type of phi" here. The loop
 # starts at a pointer and only moves it, so the address always is one.
+# Enzyme has no atomic form of a masked addition, which it would use by default
+# if Julia runs several threads, as Julia 1.12 and later do without `--threads=1`.
 @testset "Differentiate the input of a masked load with a loop-carried address" begin
     x = [1.0, 3.0, 5.0, 7.0]
     weights = [2.0, 3.0]
     for (bits, expected, lanes) in ((0x00, 0.0, [0.0, 0.0]), (0x01, 12.0, [1.0, 0.0]), (0x03, 42.0, [1.0, 1.0]))
         dx, dw = zero(x), zero(weights)
         _, value = autodiff(
-            ReverseWithPrimal, masked_pairs, Active,
+            set_atomic_add(ReverseWithPrimal, false), masked_pairs, Active,
             Duplicated(x, dx), Const(Int64(16)), Const(bits), Duplicated(weights, dw),
         )
         @test value == expected

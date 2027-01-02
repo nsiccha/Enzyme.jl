@@ -20,7 +20,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   of rows is 1 to 8 above a multiple of 64. Enzyme now finds the type from the pointer that the address starts at. A function
   that combines the bits of two addresses with `|`, `&` or `xor`, as to test the alignment of both, no longer stops with
   "Illegal binopIn(down)". This needs the new libEnzyme build. Check for `carried_masked_addresses` with
-  `Enzyme.has_dogfood_repair`.
+  `Enzyme.has_dogfood_repair`. If Julia runs several threads, which Julia 1.12 and later do unless started with `--threads=1`,
+  Reverse still stops at such a loop, with "Unimplemented masked atomic fadd". If nothing else adds to the same shadow
+  meanwhile, use `Enzyme.set_atomic_add(Reverse, false)`.
 - Compiling a Reverse derivative could use up all memory for a loop that has many branches after one of its exits. To find out how
   often the loop runs, Enzyme searched for a way from each exit back to the loop's start, and the search remembered every path:
   its memory could double with each branch that splits and rejoins, and 28 `if`/`else` branches needed 2 GiB. Enzyme now leaves the search out,
