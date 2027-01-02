@@ -240,6 +240,7 @@ end
 end
 
 @setup_workload begin
+    Compiler.JIT.prepare_entry_points!()
     Compiler.ensure_compiler_init!()
 end
 

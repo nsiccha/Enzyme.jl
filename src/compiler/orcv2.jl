@@ -240,13 +240,21 @@ end
         ),
     )::Expr
 
-    function entry_points()
+    # The first use of the JIT can be in a generated function. Julia forbids
+    # eval there, so obtain the pointers before running the precompile workload
+    # and again when the package image loads in a new process.
+    const RUNTIME_ENTRY_POINTS = Ref{NTuple{13, Ptr{Cvoid}}}()
+
+    function prepare_entry_points!()
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{13, Ptr{Cvoid}}
+        RUNTIME_ENTRY_POINTS[] = Core.eval(Main, thunk)::NTuple{13, Ptr{Cvoid}}
+        return nothing
     end
+    entry_points() = RUNTIME_ENTRY_POINTS[]
 else
+    prepare_entry_points!() = nothing
     entry_points() = (
         @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)),
         @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)),

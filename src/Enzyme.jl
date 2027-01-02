@@ -2054,6 +2054,7 @@ include("late_generated.jl")
 include("precompile.jl")
 
 function __init__()
+    has_codegen() && Compiler.JIT.prepare_entry_points!()
     Compiler.LOADED_WORLD[] = Base.get_world_counter()
     Compiler.freeze_compiler_for_session!()
     warn_libenzyme_mismatch()

@@ -1086,8 +1086,8 @@ end
 function _link_thunk_module!(mod::LLVM.Module, cmod::LLVM.Module, entry_names::Vararg{String})
     modfns = mod.functions
     entries = Set{LLVM.Function}()
-    renamed = ntuple(length(entry_names)) do i
-        fname = entry_names[i]
+    renamed = entry_names
+    for (i, fname) in pairs(entry_names)
         f = cmod.functions[fname]
         push!(entries, f)
         if haskey(modfns, fname)
@@ -1098,9 +1098,8 @@ function _link_thunk_module!(mod::LLVM.Module, cmod::LLVM.Module, entry_names::V
                 newname = "$(fname).$(idx)"
             end
             LLVM.name!(f, newname)
-            return newname
+            renamed = Base.setindex(renamed, newname, i)
         end
-        return fname
     end
     for gv in Iterators.flatten((cmod.functions, cmod.globals))
         (gv in entries || isdeclaration(gv)) && continue

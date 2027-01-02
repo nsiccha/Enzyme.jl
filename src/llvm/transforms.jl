@@ -4522,6 +4522,7 @@ function hide_returned_arguments!(mod::LLVM.Module)::Nothing
             end
         end
     end
+    return
 end
 
 function is_mem_intrinsic(@nospecialize(fop::LLVM.Value))::Bool
