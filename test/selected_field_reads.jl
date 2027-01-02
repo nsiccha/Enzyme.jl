@@ -43,6 +43,31 @@ picked_total(x, columns, offsets) = picked_squares(x, columns, offsets)
 end
 counted_total(x, columns, offsets) = counted_squares(x, columns, offsets, Int[])
 
+# Every side does more than read, and two of them read the same type. The reverse pass has to know which field it was.
+@noinline function counted_four_squares(x, columns, offsets, seen)
+    total = 0.0
+    for c in columns
+        value = if c <= 2
+            if c == 1
+                push!(seen, c)
+                x[1]
+            else
+                push!(seen, 2c)
+                x[2]
+            end
+        elseif c == 3
+            push!(seen, 3c)
+            x[3]
+        else
+            push!(seen, 4c)
+            x[4]
+        end
+        total += (value - offsets[c])^2
+    end
+    return total
+end
+counted_four_total(x, columns, offsets) = counted_four_squares(x, columns, offsets, Int[])
+
 # The same for several rows in an array.
 @noinline function row_squares(xs, columns, offsets)
     total = 0.0
@@ -70,6 +95,7 @@ slope(x, columns, offsets, c) = 2 * count(==(c), columns) * (Float64(members(x)[
         (picked_total, (Int32(-2), 3.25f0)), (picked_total, IntegerFirst(-2, 3.25)), (picked_total, FloatFirst(3.25, -2)),
         (picked_total, (-2, 3.25, 1.5)), (picked_total, (-2, 3.25, 4)), (picked_total, (1.5, -2, 3.25)),
         (picked_total, (-2, 3.25, 4, 0.5)), (counted_total, (-2, 3.25)),
+        (counted_four_total, (-2, 3.25, 4, 0.5)), (counted_four_total, (-2, 7, 3.25, 0.5)),
     )
     n = length(members(x))
     columns, offsets = PICKED_COLUMNS[n - 1], PICKED_OFFSETS[1:n]

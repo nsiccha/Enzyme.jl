@@ -10,8 +10,8 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 - On Julia 1.12 and 1.13, Forward and Reverse now work where a test picks an integer or a float of the same size, as in
   `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int64, Float64}`, also in a loop, for the fields of a struct and for a tuple with
   more members. They stopped with an `IllegalTypeAnalysisException`, because LLVM reads both numbers through one load. Check
-  for `selected_field_reads` with `Enzyme.has_dogfood_repair`. A tuple that mixes integers of two sizes with a float, such as
-  `Tuple{Int64, Float64, Int32, Float64}`, still raises this error.
+  for `selected_field_reads` with `Enzyme.has_dogfood_repair`. Some choices within a choice, and a tuple that mixes integers
+  of two sizes with a float, such as `Tuple{Int64, Float64, Int32, Float64}`, still raise this error.
 - On Julia 1.13, Reverse no longer stops the whole process for a loop that chooses between an integer and a `Float64`, as in
   `c == 1 ? x[1] : x[2]` with an `x::Tuple{Int8, Float64}`. Julia keeps both in one stack slot, and the loop carried the
   bytes of an earlier `Float64` on behind a smaller integer, in an integer of 56 bits. Enzyme now treats these bytes as
