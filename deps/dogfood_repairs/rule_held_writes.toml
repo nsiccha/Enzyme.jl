@@ -1,0 +1,2 @@
+summary = "Reverse no longer loses the derivative of numbers that the function of a custom rule writes into an array from a Const tuple or immutable object, if it first puts the array and the number into a new tuple or object and a helper writes through that: Enzyme raises EnzymeRuntimeActivityError"
+tests = ["test/rule_held_writes.jl"]

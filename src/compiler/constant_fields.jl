@@ -1104,6 +1104,20 @@ function dispatched_type(cf::ConstantFields, @nospecialize(val::LLVM.Value))::Un
     return T !== nothing && isconcretetype(T) ? T : nothing
 end
 
+# The only method that a call with `signature` reaches in `world` and, until a method is defined, later. A type that is
+# not concrete in `signature` stands for every type below it.
+function reached_method(@nospecialize(signature::Type), world::UInt)::Union{Nothing, Core.MethodMatch}
+    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
+    match = if Base.isdispatchtuple(signature)
+        lookup_world(signature, world, nothing, lo, hi)
+    else
+        matches = Base._methods_by_ftype(signature, nothing, 1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+        isa(matches, Vector) && length(matches) == 1 ? matches[1] : nothing
+    end
+    # There may be another one by now.
+    return isa(match, Core.MethodMatch) && match.fully_covers && hi[] == typemax(UInt) ? match : nothing
+end
+
 # The method that `call`, a dynamic call, reaches, and the signature it is found with, if the
 # types of all that the call gets are known.
 function dispatched_method(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothing, Tuple{Core.MethodInstance, Type}}
@@ -1124,10 +1138,8 @@ function dispatched_method(cf::ConstantFields, call::LLVM.CallInst)::Union{Nothi
     signature = Tuple{types...}
     # A type that is only known at run time can reach a method for that type, not the one for any.
     Base.isdispatchtuple(signature) || return nothing
-    lo, hi = Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt))
-    match = lookup_world(signature, cf.enzyme_ctx.world, nothing, lo, hi)
-    # There may be another one by now.
-    (isa(match, Core.MethodMatch) && hi[] == typemax(UInt)) || return nothing
+    match = reached_method(signature, cf.enzyme_ctx.world)
+    match === nothing && return nothing
     mi = ccall(
         :jl_specializations_get_linfo, Ref{Core.MethodInstance},
         (Any, Any, Any), match.method, match.spec_types, match.sparams

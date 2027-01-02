@@ -234,6 +234,12 @@ rce_direct(f, q, d) = (r = f(d, q[2]); r + rce_total(d, q[1]))
 @noinline rce_in_tuple(f, t, a) = f(t[1], a)
 rce_beside(f, q, d) = (r = rce_in_tuple(f, (d, q), q[2]); r + rce_total(d, q[1]))
 
+# Nothing else in the tuple or `Ref` has a derivative, so the array has no shadow there.
+@noinline rce_after_constant(f, t, q) = (r = f(t[1], q[2]); r + rce_total(t[1], q[1]))
+rce_with_number(f, q, d) = rce_after_constant(f, (d, 1), q)
+@noinline rce_after_constant_ref(f, h, q) = (r = f(h[], q[2]); r + rce_total(h[], q[1]))
+rce_in_constant_ref(f, q, d) = rce_after_constant_ref(f, Ref(d), q)
+
 # The gradient, or the type of the error, and what the rules got.
 function rce_run(how, f)
     empty!(RCE_SEEN)
@@ -255,15 +261,9 @@ end
             rce_nested, rce_made_by_helper, rce_helper_reads, rce_returned_untyped, rce_passed_untyped,
         )
         result, _ = rce_run(how, f)
-        if f === rce_passed_untyped && VERSION >= v"1.11-" && how in (rce_direct, rce_beside)
-            # Enzyme calls a method for arguments of unknown type through the runtime there, and does not see what it writes.
-            @test result === RCEStorageError || result == [1.5, 5.5, 0.0] broken = result == [1.5, 1.0, 0.0]
-            continue
-        end
-        # The right gradient, or an error that says what to change.
-        @test result === RCEStorageError || result == [1.5, 5.5, 0.0]
-        # Without a place for a shadow, only the error is right.
-        how === rce_direct && @test result === RCEStorageError
+        # In a tuple or an object with `q`, the array has a shadow, which the rule and the later read share. Without that,
+        # only an error is right, which says what to change.
+        @test result == (how in (rce_direct, rce_beside) ? RCEStorageError : [1.5, 5.5, 0.0])
     end
     @testset "$f" for f in (
             rce_checks, rce_ignores, rce_looks, rce_finally, rce_logs, rce_logs_array, rce_logs_error, rce_logs_exception,
@@ -275,6 +275,13 @@ end
         cautious = f === rce_logs_array && VERSION >= v"1.11-" && Base.JLOptions().check_bounds == 1
         @test constant skip = cautious
     end
+end
+
+@testset "The rule and the later read get the array without a shadow ($how)" for how in (rce_with_number, rce_in_constant_ref)
+    for f in (rce_bounds, rce_own, rce_helper_writes, rce_passed_untyped)
+        @test rce_run(how, f)[1] === RCEStorageError
+    end
+    @test rce_run(how, rce_ignores)[1] == [60.0, 1.0, 0.0]
 end
 
 # With a shadow of its own, the array may be written.
