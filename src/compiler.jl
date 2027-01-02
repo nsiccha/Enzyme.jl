@@ -760,6 +760,7 @@ include("compiler/simd_loops.jl")
 include("compiler/doubled_products.jl")
 include("compiler/object_comparisons.jl")
 include("compiler/float_equalities.jl")
+include("compiler/unwritten_slot_reads.jl")
 include("compiler/loop_write_barriers.jl")
 
 const JuliaGlobalNameMap = Dict{String, Any}(

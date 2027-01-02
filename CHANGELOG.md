@@ -99,6 +99,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   in this way is also refused if Julia kept it in one tuple with a differentiated number. On Julia 1.10, Enzyme now also
   raises this error if the function begins with a `try`. It crashed Julia or never returned there. Check for
   `const_storage_after_try` with `Enzyme.has_dogfood_repair`.
+- Reverse no longer stops with an `EnzymeNoTypeError` ("Cannot deduce type of phi") at a loop that builds a struct which only
+  an error message uses, as the bounds checks of nested broadcasts do on Julia 1.12. LLVM read a field of that struct once before
+  the loop, before anything had written it, and Enzyme could not tell the type of what it found. Whether LLVM left such a read
+  depended on the size of the function, so a longer or shorter version of the same code could work. Check for
+  `unwritten_slot_reads` with `Enzyme.has_dogfood_repair`.
 - Forward and Reverse now keep the derivative with respect to a scale that is exactly 0 or 1 in `mul!(C, A, B, α, β)`,
   and in `axpy!(α, x, y)` and `axpby!(α, x, β, y)` where they do not reach BLAS, as with an integer or a sparse `x`. For a sparse `x`, this
   includes -1. The libraries leave such a scale out of the computation, and the derivative was silently 0, for example with respect to `α` at `α == 0`. The
