@@ -414,6 +414,19 @@ end
 
 const TypeTreeTable = IdDict{Any, Union{Nothing, TypeTree}}
 
+function typetree_table(enzyme_ctx::EnzymeContext, ctx::LLVM.Context, dl::String)::TypeTreeTable
+    ref = convert(Ptr{Cvoid}, ctx.ref)
+    seen = enzyme_ctx.typetree_seen
+    if seen isa TypeTreeTable && enzyme_ctx.typetree_ctx === ref && enzyme_ctx.typetree_dl == dl
+        return seen
+    end
+    tbl = TypeTreeTable()
+    enzyme_ctx.typetree_seen = tbl
+    enzyme_ctx.typetree_ctx = ref
+    enzyme_ctx.typetree_dl = dl
+    return tbl
+end
+
 """
     function typetree(T, ctx, dl, seen=TypeTreeTable())
 
@@ -460,10 +473,10 @@ for sT in TypeTreePrimitives
     end
 end
 
-function typetree_inner(::Type{<:DataType}, ctx, dl, seen::TypeTreeTable)
+function typetree_inner(@nospecialize(_::Type{<:DataType}), ctx, dl, seen::TypeTreeTable)
     return TypeTree()
 end
-function typetree_inner(::Type{<:AbstractString}, ctx, dl, seen::TypeTreeTable)
+function typetree_inner(@nospecialize(_::Type{<:AbstractString}), ctx, dl, seen::TypeTreeTable)
     return TypeTree()
 end
 for sT in TypeTreeEmptyPointers
@@ -512,11 +525,15 @@ function element_storage_typetree(@nospecialize(T), ctx, dl, seen::TypeTreeTable
 end
 
 function typetree_inner(
-        ::Type{<:Union{Ptr{T}, Core.LLVMPtr{T}}},
+        @nospecialize(PT::Type{<:Union{Ptr, Core.LLVMPtr}}),
         ctx,
         dl,
         seen::TypeTreeTable,
-    ) where {T}
+    )
+    uPT = Base.unwrap_unionall(PT)
+    uPT isa DataType || return TypeTree()
+    T = (uPT.parameters::Core.SimpleVector)[1]
+    Base.has_free_typevars(T) && return TypeTree()
     is_ambiguous_pointee(T) || return element_storage_typetree(T, ctx, dl, seen)
     # The loads and copies through the pointer tell which memory it is.
     tt = TypeTree(API.DT_Pointer, ctx)
@@ -525,11 +542,22 @@ function typetree_inner(
 end
 
 @static if VERSION < v"1.11-"
-    function typetree_inner(::Type{<:Array{T}}, ctx, dl, seen::TypeTreeTable) where {T}
+    function typetree_inner(@nospecialize(AT::Type{<:Array}), ctx, dl, seen::TypeTreeTable)
+        uAT = Base.unwrap_unionall(AT)
+        # VecOrMat{T} has no single dimension, but every arm has the same
+        # array header and element layout. Check that the first arm's
+        # element type describes the whole union before using its layout.
+        while uAT isa Union
+            uAT = Base.unwrap_unionall(uAT.a)
+        end
+        uAT isa DataType || return TypeTree()
+        T = (uAT.parameters::Core.SimpleVector)[1]
+        Base.has_free_typevars(T) && return TypeTree()
+        AT <: Array{T} || return TypeTree()
         offset = 0
 
         tt = element_storage_typetree(T, ctx, dl, seen)
-        if !allocatedinline(T) && T != Union{}
+        if !allocatedinline(T) && T !== Union{}
             st0 = TypeTree(API.DT_Pointer, -1, ctx)
             only!(st0, -1)
             merge!(tt, st0)
@@ -550,14 +578,20 @@ end
     end
 else
     function typetree_inner(
-            ::Type{<:GenericMemory{kind, T}},
+            @nospecialize(MT::Type{<:GenericMemory}),
             ctx,
             dl,
             seen::TypeTreeTable,
-        ) where {kind, T}
+        )
+        uMT = Base.unwrap_unionall(MT)
+        uMT isa DataType || return TypeTree()
+        params = uMT.parameters::Core.SimpleVector
+        params[1] isa TypeVar && return TypeTree()
+        T = params[2]
+        Base.has_free_typevars(T) && return TypeTree()
         tt = element_storage_typetree(T, ctx, dl, seen)
 
-        if !allocatedinline(T) && T != Union{}
+        if !allocatedinline(T) && T !== Union{}
             st0 = TypeTree(API.DT_Pointer, -1, ctx)
             only!(st0, -1)
             merge!(tt, st0)
@@ -572,11 +606,12 @@ else
     end
 
     function typetree_inner(
-            AT::Type{<:GenericMemoryRef{kind, T}},
+            @nospecialize(AT::Type{<:GenericMemoryRef}),
             ctx,
             dl,
             seen::TypeTreeTable,
-        ) where {kind, T}
+        )
+        (AT isa DataType && Base.isconcretetype(AT)) || return TypeTree()
         tt = copy(typetree(typed_fieldtype(AT, 1), ctx, dl, seen))
         shift!(tt, dl, 0, sizeof(Int), 0)
 

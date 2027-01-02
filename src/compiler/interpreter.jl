@@ -735,7 +735,7 @@ end
 function is_alwaysinline_func(@nospecialize(TT))::Bool
     isa(TT, DataType) || return false
     @static if VERSION ≥ v"1.11-"
-        if TT.parameters[1] == typeof(Core.memoryref)
+        if !isempty(TT.parameters) && TT.parameters[1] === typeof(Core.memoryref)
             return true
         end
     end
@@ -906,21 +906,6 @@ if VERSION >= v"1.12.0-DEV.1531"
         Core.Compiler.add_edges!(edges, info.info)
 end
 
-struct AlwaysInlineCallInfo <: CallInfo
-    info::CallInfo # wrapped call
-    tt::Any # ::Type
-    AlwaysInlineCallInfo(@nospecialize(info::CallInfo), @nospecialize(tt)) = new(info, tt)
-end
-Core.Compiler.nsplit_impl(info::AlwaysInlineCallInfo) = Core.Compiler.nsplit(info.info)
-Core.Compiler.getsplit_impl(info::AlwaysInlineCallInfo, idx::Int) =
-    Core.Compiler.getsplit(info.info, idx)
-Core.Compiler.getresult_impl(info::AlwaysInlineCallInfo, idx::Int) =
-    Core.Compiler.getresult(info.info, idx)
-if VERSION >= v"1.12.0-DEV.1531"
-    Core.Compiler.add_edges_impl(edges::Vector{Any}, info::AlwaysInlineCallInfo) =
-        Core.Compiler.add_edges!(edges, info.info)
-end
-
 # Info of a call that Enzyme infers as a call of `callee` instead of the function that the
 # statement names (see `infer_replacement`). Inference cannot change the statement. The
 # inliner can, so it names `callee` there first (see `handle_call!` below).
@@ -971,9 +956,13 @@ Say how Enzyme handles a call of the signature `specTypes`, or `nothing` when
 it handles it like any other call:
 
 - `:primitive`: Enzyme differentiates the call itself (`is_primitive_func`).
-- `:alwaysinline`: the inliner must always inline it (`is_alwaysinline_func`).
 - `:inactive`, `:frule`, `:rrule`: the signature has a rule of that kind, and
   `interp` has that kind of rule enabled.
+
+Always-inlined functions (`is_alwaysinline_func`) return `nothing` here so they
+are never wrapped in `NoInlineCallInfo`; their inlining is ensured at the
+callee's cost-model / optimization step so the tree is retained under
+`may_discard_trees`.
 
 Every place that decides whether a call needs Enzyme's handling asks this, so
 that a call reaches the pipeline the same way whichever path inference took to
@@ -982,7 +971,7 @@ for `invoke(f, ci, args...)`.
 """
 function enzyme_call_kind(@nospecialize(interp::EnzymeInterpreter), @nospecialize(specTypes))::Union{Nothing, Symbol}
     is_primitive_func(specTypes) && return :primitive
-    is_alwaysinline_func(specTypes) && return :alwaysinline
+    is_alwaysinline_func(specTypes) && return nothing
     method_table = Core.Compiler.method_table(interp)
     if interp.inactive_rules && cached_is_inactive(specTypes, interp.world, method_table)
         return :inactive
@@ -1096,9 +1085,7 @@ end
     callinfo = ret.info
 
     kind = enzyme_call_kind(interp, simplify_kw(atype))
-    if kind === :alwaysinline
-        callinfo = AlwaysInlineCallInfo(callinfo, atype)
-    elseif kind !== nothing
+    if kind !== nothing
         callinfo = NoInlineCallInfo(callinfo, atype, kind)
     end
     @static if VERSION ≥ v"1.11-"
@@ -1232,8 +1219,78 @@ const HAS_INVOKE_CI_LOWERING = VERSION >= v"1.13-"
         else
             CC.get_ci_mi(ci).specTypes
         end
-        kind = enzyme_call_kind(interp, simplify_kw(abi))
-        return kind !== nothing && kind !== :alwaysinline
+        return enzyme_call_kind(interp, simplify_kw(abi)) !== nothing
+    end
+end
+
+@static if VERSION >= v"1.11-"
+    function force_inlineable(
+            mi::MethodInstance,
+            declared_inline::Bool,
+            declared_noinline::Bool,
+            @nospecialize(rt),
+        )
+        declared_noinline && return false
+        isa(mi.def, Method) || return false
+        sig = Base.unwrap_unionall(mi.specTypes)
+        (isa(sig, DataType) && sig.name === Tuple.name) || return false
+        is_alwaysinline_func(simplify_kw(sig)) || return false
+        (declared_inline || rt !== Union{}) || return false
+        return true
+    end
+
+    @static if isdefined(Core.Compiler, :compute_inlining_cost)
+        # Julia 1.13+: mark `is_alwaysinline_func` callees cheap during cost
+        # calculation so their IR is retained under `may_discard_trees` and
+        # inlined normally (preserving call-site guards and const-prop).
+        function Core.Compiler.inline_cost_model(
+                @nospecialize(interp::EnzymeInterpreter),
+                result::Core.Compiler.InferenceResult,
+                inline_flag::UInt8,
+                ir::Core.Compiler.IRCode,
+            )
+            if force_inlineable(
+                    result.linfo,
+                    inline_flag === Core.Compiler.SRC_FLAG_DECLARED_INLINE,
+                    inline_flag === Core.Compiler.SRC_FLAG_DECLARED_NOINLINE,
+                    Core.Compiler.widenslotwrapper(result.result),
+                )
+                return Core.Compiler.MIN_INLINE_COST
+            end
+            return @invoke Core.Compiler.inline_cost_model(
+                interp::AbstractInterpreter,
+                result::Core.Compiler.InferenceResult,
+                inline_flag::UInt8,
+                ir::Core.Compiler.IRCode,
+            )
+        end
+    else
+        # Julia 1.11-1.12: mark `is_alwaysinline_func` callees inlineable at
+        # optimization finish so `maybe_compress_codeinfo` retains their IR
+        # under `may_discard_trees` and the inliner inlines them normally.
+        function Core.Compiler.finish(
+                @nospecialize(interp::EnzymeInterpreter),
+                opt::Core.Compiler.OptimizationState,
+                ir::Core.Compiler.IRCode,
+                caller::Core.Compiler.InferenceResult,
+            )
+            ret = @invoke Core.Compiler.finish(
+                interp::AbstractInterpreter,
+                opt::Core.Compiler.OptimizationState,
+                ir::Core.Compiler.IRCode,
+                caller::Core.Compiler.InferenceResult,
+            )
+            src = opt.src
+            if src isa Core.CodeInfo && force_inlineable(
+                    opt.linfo,
+                    Core.Compiler.is_declared_inline(src),
+                    Core.Compiler.is_declared_noinline(src),
+                    Core.Compiler.widenslotwrapper(caller.result),
+                )
+                Core.Compiler.set_inlineable!(src, true)
+            end
+            return ret
+        end
     end
 end
 
@@ -1285,9 +1342,6 @@ let # overload `inlining_policy`
                     @safe_debug "Blocking inlining due to rrule" info.tt
                 end
                 return nothing
-            elseif info isa AlwaysInlineCallInfo
-                @safe_debug "Forcing inlining for primitive func" info.tt
-                return src
             end
             return @invoke Core.Compiler.inlining_policy($(args_ex.args...))
         end
@@ -1310,10 +1364,6 @@ let # overload `inlining_policy`
                 end
 
                 return false
-            elseif info isa AlwaysInlineCallInfo
-                @safe_debug "Forcing inlining for primitive func" info.tt
-
-                return true
             end
             return @invoke Core.Compiler.src_inlining_policy($(args_ex.args...))
         end
@@ -2302,6 +2352,8 @@ end
     return v
 end
 
+const LinearArrayOrSubArray = Union{Array, SubArray{<:Any, <:Any, <:Array, <:Any, true}}
+
 @inline function override_bc_mapreduceimpl(
         f, op, A::Base.AbstractArrayOrBroadcasted,
         ifirst::Integer, ilast::Integer, blksize::Int
@@ -2588,7 +2640,7 @@ else
             fn2 = Enzyme.Compiler.Interpreter.OverrideBCMaterialize{ElType}()
             infer_replacement(interp, fn2, arginfo, si, vtypes, sv, max_methods)
         else
-            if interp.handler != nothing
+            if interp.handler !== nothing
                 return interp.handler(interp, f, arginfo, si, sv, max_methods)
             end
             invoke_abstract_call_known(interp, f, arginfo, si, vtypes, sv, max_methods)
@@ -2828,7 +2880,7 @@ function enzyme_abstract_call_known(
         end
 
         if f === Base.mapreduce_impl &&  length(argtypes) == 7
-            if widenconst(argtypes[4]) <: Array &&
+            if widenconst(argtypes[4]) <: LinearArrayOrSubArray &&
                     widenconst(argtypes[5]) <: Integer &&
                     widenconst(argtypes[6]) <: Integer &&
                     widenconst(argtypes[7]) <: Int
@@ -2838,7 +2890,7 @@ function enzyme_abstract_call_known(
 
         if f === Base._mapreduce &&  length(argtypes) == 5
             if widenconst(argtypes[4]) <: Base.IndexLinear &&
-                    widenconst(argtypes[5]) <: Array
+                    widenconst(argtypes[5]) <: LinearArrayOrSubArray
                 return infer_replacement(interp, Enzyme.Compiler.Interpreter.override_bc_mapreduce, arginfo, si, vtypes, sv, max_methods)
             end
         end
@@ -2910,7 +2962,7 @@ function enzyme_abstract_call_known(
             end
         end
     end
-    if interp.handler != nothing
+    if interp.handler !== nothing
         return interp.handler(interp, f, arginfo, si, sv, max_methods)
     end
 

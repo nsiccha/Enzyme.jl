@@ -45,8 +45,7 @@ end
 
 # What a derivative larger than those of the workload is compiled through besides: the handlers
 # of calls with a rule and of arrays that grow or are copied, and the passes over the caches of
-# such a derivative. Enzyme registers the handlers as it loads (`Compiler.__init__`), so its own
-# image cannot take a derivative that needs them, and names them here instead. None of them
+# such a derivative. Name the handlers that the workload does not exercise here. None of them
 # specializes on the kind of LLVM value it is given, so each needs one signature.
 function precompile_handlers()
     C = Compiler
@@ -159,6 +158,65 @@ function precompile_handlers()
     precompile(C.StackUnreadCallRecords(nothing), (C.LLVM.Module,))
     precompile(C.sink_adjoint_initializers!, (C.LLVM.Function,))
     precompile(C.BudgetMathLoops(Tuple{C.LLVM.CallBase, Int}[]), (C.LLVM.Function, C.LLVM.FunctionAnalysisManager))
+    # `codeinst` calls `_codeinst_impl` across a dynamic world-age boundary
+    # (`_invoke_current_world`), so precompile it explicitly for custom rules.
+    precompile(
+        Compiler._codeinst_impl,
+        (Core.MethodInstance, UInt),
+    )
+    # `typetree` is invoked via `Core._call_in_world_total` in `typetree_in_world`.
+    # Pass concrete type arguments so `precompile` populates each `@nospecialize`
+    # method's single unspecialized entry.
+    precompile(Enzyme.typetree, (Type{Tuple{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable))
+    precompile(Enzyme.typetree_inner, (Type{Tuple{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable))
+    precompile(
+        Enzyme.typetree_inner,
+        (Type{Ptr{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+    )
+    @static if VERSION < v"1.11-"
+        precompile(
+            Enzyme.typetree_inner,
+            (Type{Vector{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+        )
+    else
+        precompile(
+            Enzyme.typetree_inner,
+            (Type{Memory{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+        )
+        precompile(
+            Enzyme.typetree_inner,
+            (Type{MemoryRef{Float64}}, LLVM.Context, String, Enzyme.TypeTreeTable),
+        )
+    end
+    precompile(
+        Compiler.Interpreter.codeinst_entry,
+        (Core.CodeInstance,),
+    )
+    # `julia_error` sits behind `@callback_cfunction` (`invoke_callback`) and handles
+    # soft-error/no-shadow recovery during `EnzymeCreatePrimalAndGradient`.
+    precompile(
+        Compiler.julia_error,
+        (
+            Cstring,
+            LLVM.API.LLVMValueRef,
+            API.ErrorType,
+            Ptr{Cvoid},
+            LLVM.API.LLVMValueRef,
+            LLVM.API.LLVMBuilderRef,
+        ),
+    )
+    precompile(
+        Compiler.julia_error,
+        (
+            String,
+            LLVM.API.LLVMValueRef,
+            API.ErrorType,
+            Ptr{Cvoid},
+            LLVM.API.LLVMValueRef,
+            LLVM.API.LLVMBuilderRef,
+            EnzymeContext,
+        ),
+    )
     return nothing
 end
 
@@ -180,11 +238,9 @@ end
     end
 end
 
-# `__init__` sets up the JIT of a loaded Enzyme, and it has not run in the process that writes
-# Enzyme's own image. An extension's image is written with Enzyme loaded, so this stays out of
-# the macro: running it a second time there would make a second JIT.
 @setup_workload begin
-    Compiler.JIT.setup_globals()
+    Compiler.JIT.prepare_entry_points!()
+    Compiler.ensure_compiler_init!()
 end
 
 @compiler_workload
@@ -263,8 +319,7 @@ end
     precompile(Compiler.first_disjoint_trial!, (Compiler.DisjointTrial, Any, Any))
 end
 
-# Enzyme makes C entry points for these as it loads (`JIT.__init__`), which would compile them
-# then. The workload takes no derivative that uses a pool.
+# The JIT takes C entry points for these. The workload takes no derivative that uses a pool.
 @setup_workload begin
     precompile(Compiler.tape_pool_malloc, (Csize_t,))
     precompile(Compiler.tape_pool_free, (Ptr{Cvoid},))

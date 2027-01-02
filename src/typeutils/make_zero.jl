@@ -30,7 +30,7 @@ else
 end
 
 # `make_zero(x)` and `make_zero!(x)` without a `seen` table, for a tuple or named
-# tuple (nested to any depth) of floating-point numbers, integers, and Arrays and
+# tuple (nested to any depth) of numbers, type objects, and Arrays and
 # `Ref`s of floating-point numbers, or for such a `Ref` itself: the active point a
 # gradient of several arguments takes. Only Base types qualify, so no package can
 # give a part of such a value a `make_zero` method of its own.
@@ -42,7 +42,7 @@ end
 # zeroing one array twice is harmless, and nothing in such a value can reach
 # itself. Any other value keeps the general path below.
 const MakeZeroFloat = Union{Base.IEEEFloat, Complex{Float16}, Complex{Float32}, Complex{Float64}}
-const MakeZeroInactive = Union{Base.BitInteger, Bool, Nothing}
+const MakeZeroInactive = Union{Base.BitInteger, Bool, Nothing, DataType}
 
 # The most Arrays and `Ref`s a copy compares pairwise instead of using a table
 # (at 32 `Ref`s of one type the 496 comparisons cost less than half of what the
@@ -104,7 +104,11 @@ end
 struct MakeZeroFlatField{P}
     prev::P
 end
-@inline (f::MakeZeroFlatField)(i::Int) = make_zero_flat(getfield(f.prev, i))
+@inline function (f::MakeZeroFlatField{P})(i::Int) where {P}
+    x = getfield(f.prev, i)
+    # Dispatch on a type object can widen the inferred field on Julia 1.10.
+    return fieldtype(P, i) === DataType ? x : make_zero_flat(x)
+end
 
 # The Arrays and `Ref`s of such a value, as a tuple.
 @inline make_zero_flat_refs(x::Union{Array, Base.RefValue}) = (x,)
@@ -583,6 +587,9 @@ end
     # The only value of its type is its own shadow. This saves the lookup of `guaranteed_const`
     # at run time for most values without derivatives.
     Base.issingletontype(RT) && return prev::RT
+    # A bits value contains no references. Reconstruct it field by field
+    # without boxing its fields or walking an object graph.
+    Base.isbitstype(RT) && return make_zero_immutable!(prev, nothing)::RT
     # A mutable struct is looked up in `seen`, where it is found by its address. An immutable one
     # would be found by its contents, and two fields with equal contents would share one shadow.
     # `deepcopy` does not look it up either.
@@ -651,6 +658,36 @@ end
     return x isa NumberWithoutDerivative ? x : make_zero_new_object(x)
 end
 
+# Generator helper: build an immutable `T` from per-field expressions. Fields past
+# `nf - n_uninitialized` may be undefined, and once one is, so are all later ones.
+function new_immutable_expr(T::DataType, fieldexprs::Vector{Any}, record_seen::Bool)
+    nf = fieldcount(T)
+    ninit = nf - T.name.n_uninitialized
+    vars = [Symbol(:z_, i) for i in 1:nf]
+    exprs = Any[]
+    for i in 1:(nf + 1)
+        if i > ninit
+            newexpr = Expr(:new, T, vars[1:(i - 1)]...)
+            ret = record_seen ? :(y = $newexpr; seen[prev] = y; return y) : :(return $newexpr)
+            if i > nf
+                push!(exprs, ret)
+            else
+                push!(
+                    exprs, :(
+                        if !isdefined(prev, $i)
+                            $ret
+                        end
+                    )
+                )
+            end
+        end
+        if i <= nf
+            push!(exprs, :($(vars[i]) = $(fieldexprs[i])::$(fieldtype(T, i))))
+        end
+    end
+    return Expr(:block, exprs...)
+end
+
 function make_zero_immutable!(prev::T, seen::S)::T where {T <: AbstractFloat, S}
     return zero(T)
 end
@@ -662,77 +699,108 @@ function make_zero_immutable!(
     return zero(Complex{T})
 end
 
-function make_zero_immutable!(prev::T, seen::S)::T where {T <: Tuple, S}
-    if guaranteed_const(T)
-        return prev  # unreachable from make_zero!
-    end
-    return ntuple(Val(length(T.parameters))) do i
-        Base.@_inline_meta
-        p = prev[i]
-        SBT = Core.Typeof(p)
-        if guaranteed_const(SBT)
-            p  # covered by several tests even if not shown in coverage
-        elseif !ismutabletype(SBT)
-            make_zero_immutable!(p, seen)
-        else
-            EnzymeCore.make_zero!(p, seen)
-            p
-        end
-    end
-end
+function make_zero_immutable_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        T,
+        S,
+        self,
+        _prev,
+        _seen,
+    )
+    @nospecialize T S self _prev _seen
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
 
-function make_zero_immutable!(prev::NamedTuple{a, b}, seen::S)::NamedTuple{a, b} where {a, b, S}
-    if guaranteed_const(NamedTuple{a, b})
-        return prev  # unreachable from make_zero!
-    end
-    return make_zero_named_tuple(
-        NamedTuple{a, b},
-        ntuple(Val(length(b.parameters))) do i
+    no_seen = S === Nothing
+    body = if res.state == AnyState
+        quote
             Base.@_inline_meta
-            p = prev[a[i]]
-            SBT = Core.Typeof(p)
-            if guaranteed_const(SBT)
-                p  # covered by several tests even if not shown in coverage
-            elseif !ismutabletype(SBT)
-                make_zero_immutable!(p, seen)
+            return prev
+        end
+    elseif ismutabletype(T) || !Base.isconcretetype(T)
+        quote
+            Base.@_inline_meta
+            @assert !ismutabletype($T)
+            @assert !Base.isabstracttype($T)
+            @assert Base.isconcretetype($T)
+            return prev
+        end
+    else
+        nf = fieldcount(T)
+        if nf == 0
+            # primitive types and singletons have nothing to zero; `new(T)` would be uninitialized
+            quote
+                Base.@_inline_meta
+                return prev
+            end
+        else
+            call = no_seen ? :(_make_zero_no_seen!(EnzymeCore.make_zero!, xi)) : :(EnzymeCore.make_zero!(xi, seen))
+            fieldexprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(T, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                if ft_res.state == AnyState
+                    push!(fieldexprs, :(getfield(prev, $i)))
+                elseif Base.isconcretetype(FT) && !(FT <: Type)
+                    if !ismutabletype(FT)
+                        push!(fieldexprs, :(make_zero_immutable!(getfield(prev, $i), seen)))
+                    else
+                        push!(
+                            fieldexprs, :(
+                                let xi = getfield(prev, $i)
+                                    $call
+                                    xi
+                                end
+                            )
+                        )
+                    end
+                else
+                    push!(
+                        fieldexprs, :(
+                            let xi = getfield(prev, $i), ST = Core.Typeof(xi)
+                                if guaranteed_const(ST)
+                                    xi
+                                elseif !ismutabletype(ST)
+                                    make_zero_own(Any, make_zero_immutable!(xi, seen))
+                                else
+                                    $call
+                                    xi
+                                end
+                            end
+                        )
+                    )
+                end
+            end
+            if T <: Tuple
+                quote
+                    Base.@_inline_meta
+                    return Core.tuple($(fieldexprs...))
+                end
             else
-                EnzymeCore.make_zero!(p, seen)
-                p
+                quote
+                    Base.@_inline_meta
+                    $(new_immutable_expr(T, fieldexprs, false))
+                end
             end
         end
+    end
+
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :prev, :seen),
+        world,
+        source,
+        body,
+        deps,
     )
 end
 
-
-function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
-    if guaranteed_const(T)
-        return prev  # unreachable from make_zero!
-    end
-    @assert !ismutabletype(T)
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    flds = Vector{Any}(undef, nf)
-    for i in 1:nf
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            ST = Core.Typeof(xi)
-            flds[i] = if guaranteed_const(ST)
-                xi
-            elseif isbits(xi)
-                make_zero_new_object(xi) # not the ready-made object, see `make_zero_field_object`
-            elseif !ismutabletype(ST)
-                make_zero_immutable!(xi, seen)
-            else
-                EnzymeCore.make_zero!(xi, seen)
-                xi
-            end
-        else
-            nf = i - 1 # rest of tail must be undefined values
-            break
-        end
-    end
-    return ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), T, flds, nf)::T
+@eval function make_zero_immutable!(prev::T, seen::S)::T where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_immutable_generator))
 end
 
 macro register_make_zero_inplace(sym)
@@ -824,26 +892,32 @@ macro register_make_zero_inplace(sym)
         end
 
         @inline function $sym(
-                prev::Base.RefValue{T},
+                prev::Base.RefValue{T};
+                deduplicate::Union{Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat}
             $sym(prev, nothing)
             return nothing
         end
 
         @inline function $sym(
-                prev::Base.RefValue{Complex{T}},
+                prev::Base.RefValue{Complex{T}};
+                deduplicate::Union{Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat}
             $sym(prev, nothing)
             return nothing
         end
 
-        @inline function $sym(prev::Array{T, N})::Nothing where {T <: AbstractFloat, N}
+        @inline function $sym(
+                prev::Array{T, N};
+                deduplicate::Union{Val{true}, Val{false}} = Val(true),
+            )::Nothing where {T <: AbstractFloat, N}
             $sym(prev, nothing)
             return nothing
         end
 
         @inline function $sym(
-                prev::Array{Complex{T}, N},
+                prev::Array{Complex{T}, N};
+                deduplicate::Union{Val{true}, Val{false}} = Val(true),
             )::Nothing where {T <: AbstractFloat, N}
             $sym(prev, nothing)
             return nothing
@@ -852,14 +926,16 @@ macro register_make_zero_inplace(sym)
         @static if VERSION < v"1.11-"
         else
             @inline function $sym(
-                    prev::GenericMemory{kind, T}
+                    prev::GenericMemory{kind, T};
+                    deduplicate::Union{Val{true}, Val{false}} = Val(true),
                 )::Nothing where {T <: AbstractFloat, kind}
                 $sym(prev, nothing)
                 return nothing
             end
 
             @inline function $sym(
-                    prev::GenericMemory{kind, Complex{T}}
+                    prev::GenericMemory{kind, Complex{T}};
+                    deduplicate::Union{Val{true}, Val{false}} = Val(true),
                 )::Nothing where {T <: AbstractFloat, kind}
                 $sym(prev, nothing)
                 return nothing
@@ -870,10 +946,12 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(T)
                 return nothing
             end
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             for I in eachindex(prev)
                 if isassigned(prev, I)
                     pv = prev[I]
@@ -883,7 +961,7 @@ macro register_make_zero_inplace(sym)
                     elseif !ismutabletype(SBT)
                         @inbounds prev[I] = make_zero_own(T, make_zero_immutable!(pv, seen))
                     else
-                        $sym(pv, seen)
+                        isnothing(seen) ? _make_zero_no_seen!($sym, pv) : $sym(pv, seen)
                     end
                 end
             end
@@ -896,10 +974,12 @@ macro register_make_zero_inplace(sym)
                 if guaranteed_const(T)
                     return nothing
                 end
-                if prev in seen
-                    return nothing
+                if !isnothing(seen)
+                    if prev in seen
+                        return nothing
+                    end
+                    push!(seen, prev)
                 end
-                push!(seen, prev)
                 for I in eachindex(prev)
                     if isassigned(prev, I)
                         pv = prev[I]
@@ -909,7 +989,7 @@ macro register_make_zero_inplace(sym)
                         elseif !ismutabletype(SBT)
                             @inbounds prev[I] = make_zero_own(T, make_zero_immutable!(pv, seen))
                         else
-                            $sym(pv, seen)
+                            isnothing(seen) ? _make_zero_no_seen!($sym, pv) : $sym(pv, seen)
                         end
                     end
                 end
@@ -924,10 +1004,12 @@ macro register_make_zero_inplace(sym)
             if guaranteed_const(T)
                 return nothing
             end
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             pv = prev[]
             SBT = Core.Typeof(pv)
             if guaranteed_const(SBT)
@@ -935,16 +1017,18 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev[] = make_zero_own(T, make_zero_immutable!(pv, seen))
             else
-                $sym(pv, seen)
+                isnothing(seen) ? _make_zero_no_seen!($sym, pv) : $sym(pv, seen)
             end
             return nothing
         end
 
         @inline function $sym(prev::Core.Box, seen::ST)::Nothing where {ST}
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             pv = prev.contents
             SBT = Core.Typeof(pv)
             if guaranteed_const(SBT)
@@ -952,16 +1036,18 @@ macro register_make_zero_inplace(sym)
             elseif !ismutabletype(SBT)
                 prev.contents = make_zero_own(Any, make_zero_immutable!(pv, seen))
             else
-                $sym(pv, seen)
+                isnothing(seen) ? _make_zero_no_seen!($sym, pv) : $sym(pv, seen)
             end
             return nothing
         end
 
         @inline function $sym(prev::Dict, seen::ST)::Nothing where {ST}
-            if prev in seen
-                return nothing
+            if !isnothing(seen)
+                if prev in seen
+                    return nothing
+                end
+                push!(seen, prev)
             end
-            push!(seen, prev)
             for (k, v) in prev
                 SBT = Core.Typeof(v)
                 if guaranteed_const(SBT)
@@ -969,7 +1055,7 @@ macro register_make_zero_inplace(sym)
                 elseif !ismutabletype(SBT)
                     prev[k] = make_zero_own(valtype(prev), make_zero_immutable!(v, seen))
                 else
-                    $sym(v, seen)
+                    isnothing(seen) ? _make_zero_no_seen!($sym, v) : $sym(v, seen)
                 end
             end
             return nothing
@@ -977,10 +1063,10 @@ macro register_make_zero_inplace(sym)
 
         # Without `setindex!`, which can move the values to other places of the table.
         @inline function $sym(prev::IdDict, seen::ST)::Nothing where {ST}
-            if prev in seen
-                return nothing
+            if seen !== nothing
+                prev in seen && return nothing
+                push!(seen, prev)
             end
-            push!(seen, prev)
             table = prev.ht
             at = Base._oidd_nextind(table, 0)
             while at != -1
@@ -990,7 +1076,7 @@ macro register_make_zero_inplace(sym)
                     if !ismutabletype(SBT)
                         table[at + 2] = make_zero_own(Any, make_zero_immutable!(v, seen))
                     else
-                        $sym(v, seen)
+                        isnothing(seen) ? _make_zero_no_seen!($sym, v) : $sym(v, seen)
                     end
                 end
                 at = Base._oidd_nextind(table, at + 2)
@@ -1001,91 +1087,423 @@ macro register_make_zero_inplace(sym)
         @inline function $sym(prev::MakeZeroShared, seen::ST)::Nothing where {ST}
             return nothing
         end
-
-        @inline $sym(prev) = $sym(prev, Base.IdSet())
-
-        # A tuple or named tuple of Arrays and `Ref`s of floating-point numbers
-        # (and integers) needs no `seen` set (`make_zero_flat_leaves`).
-        @inline function $sym(prev::T)::Nothing where {T <: Union{Tuple, NamedTuple}}
-            if make_zero_flat_leaves(T, false) >= 0
-                return make_zero_flat!(prev)
-            end
-            $sym(prev, Base.IdSet())
-            return nothing
-        end
     end
 end
 
 @register_make_zero_inplace(Enzyme.make_zero!)
 @register_make_zero_inplace(Enzyme.remake_zero!)
 
-@inline function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
+# Conservatively determine at compile time (in `world`) whether a value of type
+# `T` could contain a reference cycle or two references to the same active
+# mutable object. Inactive (`AnyState`) subtrees are skipped, recording their
+# activity dependencies in `deps` so the caller attaches the proper backedges.
+function _can_alias_mutable(
+        @nospecialize(T),
+        world::UInt,
+        deps::Base.IdSet{Any},
+        has_mut::Base.IdSet{Any} = Base.IdSet{Any}(),
+        no_mut::Base.IdSet{Any} = Base.IdSet{Any}(),
+    )::Bool
+    T === Union{} && return false
+    if T isa Union
+        return _can_alias_mutable(T.a, world, deps, has_mut, no_mut) ||
+            _can_alias_mutable(T.b, world, deps, has_mut, no_mut)
     end
-    if prev in seen
-        return nothing
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    res.state == AnyState && return false
+    Base.isconcretetype(T) || return true
+    Base.isbitstype(T) && return false
+    T === Core.SimpleVector && return true
+    T in no_mut && return false
+    T in has_mut && return true
+    push!(has_mut, T)
+    n_before = length(has_mut)
+    if T <: Array
+        return _can_alias_mutable(T.parameters[1], world, deps, has_mut, no_mut) ||
+            length(has_mut) > n_before
     end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    if nf == 0
-        return nothing
-    end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, make_zero_own(Any, yi))
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            else
-                msg = "cannot set $xi to zero in-place, as it contains differentiable values in immutable positions\nIf the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check."
-                throw(ArgumentError(msg))
-            end
+    @static if VERSION >= v"1.11-"
+        if T <: GenericMemory
+            return _can_alias_mutable(T.parameters[2], world, deps, has_mut, no_mut) ||
+                length(has_mut) > n_before
         end
-        return nothing
     end
-    return nothing
+    if T <: Dict
+        return _can_alias_mutable(T.parameters[2], world, deps, has_mut, no_mut) ||
+            length(has_mut) > n_before
+    end
+    for i in 1:fieldcount(T)
+        _can_alias_mutable(fieldtype(T, i), world, deps, has_mut, no_mut) && return true
+    end
+    if !ismutabletype(T) && length(has_mut) == n_before
+        delete!(has_mut, T)
+        push!(no_mut, T)
+    end
+    return false
 end
 
-@inline function EnzymeCore.remake_zero!(prev::T, seen::S)::Nothing where {T, S}
-    if guaranteed_const(T)
-        return nothing
+# Conservatively determine at compile time (in `world`) whether a value of type
+# `T` could contain a reference cycle through active objects, by looking for a
+# cycle among the types `make_zero!` recurses into (`visiting` holds the types on
+# the current path, `acyclic` the ones already cleared). Unlike
+# `_can_alias_mutable`, this is false for a type that merely holds the same
+# mutable type twice, e.g. `Tuple{Vector{Float64}, Vector{Float64}}`.
+function _can_cycle_mutable(
+        @nospecialize(T),
+        world::UInt,
+        deps::Base.IdSet{Any},
+        visiting::Base.IdSet{Any} = Base.IdSet{Any}(),
+        acyclic::Base.IdSet{Any} = Base.IdSet{Any}(),
+    )::Bool
+    T === Union{} && return false
+    if T isa Union
+        return _can_cycle_mutable(T.a, world, deps, visiting, acyclic) ||
+            _can_cycle_mutable(T.b, world, deps, visiting, acyclic)
     end
-    if prev in seen
-        return nothing
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    res.state == AnyState && return false
+    Base.isconcretetype(T) || return true
+    Base.isbitstype(T) && return false
+    T === Core.SimpleVector && return true
+    T in visiting && return true
+    T in acyclic && return false
+    push!(visiting, T)
+    if T <: Array
+        _can_cycle_mutable(T.parameters[1], world, deps, visiting, acyclic) && return true
+    elseif T <: Dict || @static(VERSION >= v"1.11-" ? T <: GenericMemory : false)
+        _can_cycle_mutable(T.parameters[2], world, deps, visiting, acyclic) && return true
+    else
+        for i in 1:fieldcount(T)
+            _can_cycle_mutable(fieldtype(T, i), world, deps, visiting, acyclic) && return true
+        end
     end
-    @assert !Base.isabstracttype(T)
-    @assert Base.isconcretetype(T)
-    nf = fieldcount(T)
-    if nf == 0
-        return nothing
+    delete!(visiting, T)
+    push!(acyclic, T)
+    return false
+end
+
+@noinline function _throw_immutable_make_zero(@nospecialize(xi))
+    throw(
+        ArgumentError(
+            string(
+                "cannot set ",
+                xi,
+                " to zero in-place, as it contains differentiable values in immutable positions\n",
+                "If the argument is known to have all immutable positions already zero (e.g. was the result of Enzyme.make_zero), Enzyme.remake_zero! will skip this error check.",
+            )
+        )
+    )
+end
+
+# Generator helper: set field `i` of mutable `obj::T`, including `const` fields.
+function setfield_expr(T::DataType, obj::Symbol, i::Int, val::Symbol)
+    if Base.isconst(T, i)
+        return :(ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), $obj, $(i - 1), $val))
     end
-    push!(seen, prev)
-    ntuple(Val(nf)) do i
-        @inline
-        if isdefined(prev, i)
-            xi = getfield(prev, i)
-            SBT = Core.Typeof(xi)
-            activitystate = active_reg_nothrow(SBT)
-            if activitystate == AnyState  # guaranteed_const
-            elseif ismutabletype(T) && !ismutabletype(SBT)
-                yi = make_zero_immutable!(xi, seen)
-                make_zero_setfield!(prev, i, make_zero_own(Any, yi))
-            elseif activitystate == DupState
-                EnzymeCore.make_zero!(xi, seen)
-            elseif activitystate == MixedState
-                EnzymeCore.remake_zero!(xi, seen)
+    if Base.isfieldatomic(T, i)
+        return :(setfield!($obj, $i, $val, :sequentially_consistent))
+    end
+    return :(setfield!($obj, $i, $val))
+end
+
+function _finish_make_zero_codeinfo(
+        slotnames::Core.SimpleVector,
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(body),
+        deps::Base.IdSet{Any},
+        @nospecialize(method_sig = nothing),
+    )
+    stub = Core.GeneratedFunctionStub(identity, slotnames, Core.svec())
+    ci = Enzyme.lower_generated_body(@__MODULE__, stub, world, source, body)
+    min_world = Ref{UInt}(typemin(UInt))
+    max_world = Ref{UInt}(typemax(UInt))
+    edges = add_activity_edges!(Any[], deps, world, min_world, max_world)
+    # `body` was chosen from the set of methods that match `method_sig`.
+    if method_sig !== nothing
+        add_method_set_edge!(edges, method_sig, world, min_world, max_world)
+    end
+    # Lowering may have given the code edges of its own (to the bindings it refers to, since
+    # Julia 1.12); keep them.
+    if isdefined(ci, :edges) && ci.edges !== nothing
+        for edge in ci.edges
+            push!(edges, edge)
+        end
+    end
+    ci.edges = edges
+    bound_worlds!(ci, min_world, max_world)
+    return ci
+end
+
+# Generator of the generic 1-arg `fn(prev::T)`, with or without the `deduplicate` keyword,
+# for `fn` either `make_zero!` or `remake_zero!`. The keyword reaches the generic method
+# even for a type with a 1-arg method of its own, such as the one that
+# `fn(prev::T, seen::IdSet{Any} = IdSet())` defines, so that method is called if there is
+# one. Otherwise forward to the 2-arg method, with an `IdSet` if a value of type `T` needs
+# one: to zero every mutable value once if `deduplicate`, otherwise only to terminate on a
+# reference cycle.
+function _make_zero_1arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        slotnames::Core.SimpleVector,
+        @nospecialize(F),
+        @nospecialize(T),
+        deduplicate::Bool,
+    )
+    sig = Tuple{F, T}
+    lo = Ref{UInt}(typemin(UInt))
+    hi = Ref{UInt}(typemax(UInt))
+    matches = Base._methods_by_ftype(sig, nothing, -1, world, false, lo, hi, Ptr{Int32}(C_NULL))
+    generic = matches isa Vector && length(matches) == 1 &&
+        (matches[1]::Core.MethodMatch).method.sig == Tuple{F, Any}
+    fn = F.instance
+    remake = fn === EnzymeCore.remake_zero!
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    body = if !generic
+        quote
+            Base.@_inline_meta
+            return $fn(prev)
+        end
+    elseif res.state == AnyState ||
+            (remake && res.state == ActiveState && Base.isconcretetype(T) && !ismutabletype(T))
+        quote
+            Base.@_inline_meta
+            return nothing
+        end
+    elseif deduplicate ? _can_alias_mutable(T, world, deps) : _can_cycle_mutable(T, world, deps)
+        quote
+            Base.@_inline_meta
+            return $fn(prev, Base.IdSet())
+        end
+    else
+        quote
+            Base.@_inline_meta
+            return $fn(prev, nothing)
+        end
+    end
+    return _finish_make_zero_codeinfo(slotnames, world, source, body, deps, sig)
+end
+
+# Generator helper shared by the generic 2-arg `make_zero!` and `remake_zero!` methods.
+function _make_zero_2arg_generator(
+        world::UInt,
+        source::Union{Method, LineNumberNode},
+        @nospecialize(T),
+        @nospecialize(S),
+        remake::Bool,
+    )
+    deps = Base.IdSet{Any}()
+    res = activity_result(T, world, 0x00)
+    union!(deps, res.deps)
+    no_seen = S === Nothing
+
+    body = if res.state == AnyState ||
+            (remake && res.state == ActiveState && Base.isconcretetype(T) && !ismutabletype(T))
+        quote
+            Base.@_inline_meta
+            return nothing
+        end
+    elseif !Base.isconcretetype(T)
+        quote
+            Base.@_inline_meta
+            @assert !Base.isabstracttype($T)
+            @assert Base.isconcretetype($T)
+            return nothing
+        end
+    else
+        nf = fieldcount(T)
+        if nf == 0
+            quote
+                Base.@_inline_meta
+                return nothing
+            end
+        else
+            is_parent_mut = ismutabletype(T)
+            dup_call = no_seen ? :(_make_zero_no_seen!(EnzymeCore.make_zero!, xi)) :
+                :(EnzymeCore.make_zero!(xi, seen))
+            remake_call = no_seen ? :(_make_zero_no_seen!(EnzymeCore.remake_zero!, xi)) :
+                :(EnzymeCore.remake_zero!(xi, seen))
+            exprs = Any[]
+            for i in 1:nf
+                FT = fieldtype(T, i)
+                ft_res = activity_result(FT, world, 0x00)
+                union!(deps, ft_res.deps)
+                ft_res.state == AnyState && continue
+
+                concrete_ft = Base.isconcretetype(FT) && !(FT <: Type)
+                always_def = T <: Tuple || Base.isbitstype(FT)
+
+                if concrete_ft
+                    field_body = if is_parent_mut && !ismutabletype(FT)
+                        quote
+                            yi = make_zero_immutable!(xi, seen)
+                            $(setfield_expr(T, :prev, i, :yi))
+                        end
+                    elseif ft_res.state == DupState
+                        dup_call
+                    elseif !remake
+                        :(_throw_immutable_make_zero(xi))
+                    elseif ft_res.state == MixedState
+                        remake_call
+                    else
+                        # ActiveState in remake_zero! on an immutable parent: nothing to zero
+                        continue
+                    end
+                    field_expr = quote
+                        let xi = getfield(prev, $i)
+                            $field_body
+                        end
+                    end
+                else
+                    field_body = if is_parent_mut
+                        quote
+                            if !guaranteed_const(SBT)
+                                if !ismutabletype(SBT)
+                                    yi = make_zero_own(Any, make_zero_immutable!(xi, seen))
+                                    $(setfield_expr(T, :prev, i, :yi))
+                                else
+                                    $dup_call
+                                end
+                            end
+                        end
+                    elseif remake
+                        quote
+                            if !guaranteed_const(SBT)
+                                if guaranteed_nonactive(SBT)
+                                    $dup_call
+                                else
+                                    $remake_call
+                                end
+                            end
+                        end
+                    else
+                        quote
+                            if !guaranteed_const(SBT)
+                                if guaranteed_nonactive(SBT)
+                                    $dup_call
+                                else
+                                    _throw_immutable_make_zero(xi)
+                                end
+                            end
+                        end
+                    end
+                    field_expr = quote
+                        let xi = getfield(prev, $i), SBT = Core.Typeof(xi)
+                            $field_body
+                        end
+                    end
+                end
+                if !always_def
+                    field_expr = :(
+                        if isdefined(prev, $i)
+                            $field_expr
+                        end
+                    )
+                end
+                push!(exprs, field_expr)
+            end
+            # Only a mutable value is tracked in `seen`: a reference cycle has to pass
+            # through one, and looking an immutable value up in an `IdSet{Any}` boxes it
+            # and hashes everything it contains.
+            if no_seen || !is_parent_mut
+                quote
+                    Base.@_inline_meta
+                    $(exprs...)
+                    return nothing
+                end
+            else
+                quote
+                    Base.@_inline_meta
+                    prev in seen && return nothing
+                    push!(seen, prev)
+                    $(exprs...)
+                    return nothing
+                end
             end
         end
-        return nothing
     end
-    return nothing
+
+    return _finish_make_zero_codeinfo(
+        Core.svec(Symbol("#self#"), :prev, :seen),
+        world,
+        source,
+        body,
+        deps,
+    )
+end
+
+function make_zero_inplace_generator(world::UInt, source::Union{Method, LineNumberNode}, F, T, D, self, fn, prev, dedup)
+    @nospecialize
+    slotnames = Core.svec(Symbol("#self#"), :_fn, :prev, :_dedup)
+    return _make_zero_1arg_generator(world, source, slotnames, F, T, D::Bool)
+end
+
+function make_zero_no_seen_generator(world::UInt, source::Union{Method, LineNumberNode}, F, T, self, fn, prev)
+    @nospecialize
+    slotnames = Core.svec(Symbol("#self#"), :_fn, :prev)
+    return _make_zero_1arg_generator(world, source, slotnames, F, T, false)
+end
+
+function make_zero_2arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, S, self, prev, seen)
+    @nospecialize
+    return _make_zero_2arg_generator(world, source, T, S, false)
+end
+
+function remake_zero_2arg_generator(world::UInt, source::Union{Method, LineNumberNode}, T, S, self, prev, seen)
+    @nospecialize
+    return _make_zero_2arg_generator(world, source, T, S, true)
+end
+
+# The generic 1-arg `fn(prev; deduplicate)`.
+@eval function _make_zero_inplace!(fn::F, prev::T, ::Val{D})::Nothing where {F, T, D}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_inplace_generator))
+end
+
+# `_make_zero_inplace!(fn, prev, Val(false))`, which a method called with `seen === nothing`
+# recurses with in place of `fn(prev)`: a value reached without an `IdSet` gets one only if
+# it can contain a reference cycle, so the recursion terminates also when a caller passes
+# `seen = nothing` for a cyclic value. It is a function of its own because a `Val` argument
+# inside the recursion keeps Julia 1.10 from inlining it.
+@eval function _make_zero_no_seen!(fn::F, prev::T)::Nothing where {F, T}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_no_seen_generator))
+end
+
+@inline function EnzymeCore.make_zero!(
+        prev::T;
+        deduplicate::Union{Val{true}, Val{false}} = Val(true),
+    )::Nothing where {T}
+    if T <: Union{Tuple, NamedTuple} && make_zero_flat_leaves(T, false) >= 0
+        return make_zero_flat!(prev)
+    end
+    return _make_zero_inplace!(EnzymeCore.make_zero!, prev, deduplicate)
+end
+
+@inline function EnzymeCore.remake_zero!(
+        prev::T;
+        deduplicate::Union{Val{true}, Val{false}} = Val(true),
+    )::Nothing where {T}
+    if T <: Union{Tuple, NamedTuple} && make_zero_flat_leaves(T, false) >= 0
+        return make_zero_flat!(prev)
+    end
+    return _make_zero_inplace!(EnzymeCore.remake_zero!, prev, deduplicate)
+end
+
+@eval function EnzymeCore.make_zero!(prev::T, seen::S)::Nothing where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, make_zero_2arg_generator))
+end
+
+@eval function EnzymeCore.remake_zero!(prev::T, seen::S)::Nothing where {T, S}
+    $(Expr(:meta))
+    $(Expr(:meta, :generated_only))
+    $(Expr(:meta, :generated, remake_zero_2arg_generator))
 end

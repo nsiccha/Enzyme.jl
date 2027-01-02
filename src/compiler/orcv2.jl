@@ -35,8 +35,20 @@ end
 const jit = Ref{CompilerInstance}()
 const tm = Ref{TargetMachine}() # for opt pipeline
 
-get_tm() = tm[]
-get_jit() = jit[].jit
+# The JIT is set up the first time the compiler is used, see
+# `Compiler.ensure_compiler_init!`; every accessor of it goes through that.
+function get_tm()
+    Compiler.ensure_compiler_init!()
+    return tm[]
+end
+function get_jit()
+    Compiler.ensure_compiler_init!()
+    return jit[].jit
+end
+function get_instance()
+    Compiler.ensure_compiler_init!()
+    return jit[]
+end
 
 const hnd_string_map = Dict{String, Ref{Ptr{Cvoid}}}()
 const hnd_int_map = Dict{Int, Ref{Ptr{Cvoid}}}()
@@ -173,12 +185,13 @@ end
 # Before Julia 1.14, Julia's JIT has one JITDylib for all its users. There, Julia's codegen
 # gives names that are unique in the session.
 function dylib()
+    compiler = get_instance()
     @static if VERSION >= v"1.14.0-DEV.2171"
-        jd = JITDylib(jit[].jit, "enzyme")
-        LLVM.add_to_link_order!(jd, jit[].jd)
+        jd = JITDylib(compiler.jit, "enzyme")
+        LLVM.add_to_link_order!(jd, compiler.jd)
         return jd
     else
-        return jit[].jd
+        return compiler.jd
     end
 end
 
@@ -227,13 +240,21 @@ end
         ),
     )::Expr
 
-    function entry_points()
+    # The first use of the JIT can be in a generated function. Julia forbids
+    # eval there, so obtain the pointers before running the precompile workload
+    # and again when the package image loads in a new process.
+    const RUNTIME_ENTRY_POINTS = Ref{NTuple{13, Ptr{Cvoid}}}()
+
+    function prepare_entry_points!()
         # `eval` rewrites a thunk's code in place (it evaluates the argument types), so it gets
         # a copy.
         thunk = Expr(:thunk, copy(ENTRY_POINTS.args[1]::Core.CodeInfo))
-        return Core.eval(Main, thunk)::NTuple{13, Ptr{Cvoid}}
+        RUNTIME_ENTRY_POINTS[] = Core.eval(Main, thunk)::NTuple{13, Ptr{Cvoid}}
+        return nothing
     end
+    entry_points() = RUNTIME_ENTRY_POINTS[]
 else
+    prepare_entry_points!() = nothing
     entry_points() = (
         @cfunction(Compiler.tape_pool_malloc, Ptr{Cvoid}, (Csize_t,)),
         @cfunction(Compiler.tape_pool_free, Cvoid, (Ptr{Cvoid},)),
@@ -251,7 +272,7 @@ else
     )
 end
 
-function __init__()
+function init!()
     jd_globals, lljit = setup_globals()
 
     if Sys.iswindows() && Int === Int64
@@ -295,9 +316,15 @@ function __init__()
     push!(pairs, mangle(lljit, Compiler.LOST_DERIVATIVE) => lost_ptr)
     define!(jd_globals, absolute_symbols(pairs))
 
-    return atexit() do
-        dispose(tm[])
+    # A process that generates output runs its `atexit` hooks before it compiles that output
+    # (`jl_atexit_hook`), and the generated functions of Enzyme compile then: the target
+    # machine must outlive the hooks there.
+    if !Compiler.generating_output()
+        atexit() do
+            dispose(tm[])
+        end
     end
+    return nothing
 end
 
 function move_to_threadsafe(ir)
@@ -331,6 +358,7 @@ function prepare!(mod)
     # Julia runs on it and the Enzyme pipeline does not. Mark the return roots and
     # preserve safepoint memory effects here also.
     Compiler.preserve_safepoint_effects!(mod)
+    Compiler.decay_tracked_geps!(mod)
     if Compiler.RETURN_ROOTS_ATTRIBUTE
         for f in mod.functions
             Compiler.mark_return_roots!(f)
@@ -420,7 +448,7 @@ function export_only!(mod::LLVM.Module, name::String)
 end
 
 function get_trampoline(job)
-    compiler = jit[]
+    compiler = get_instance()
     lljit = compiler.jit
     lctm = compiler.lctm
     ism = compiler.ism
@@ -489,7 +517,7 @@ end
 
 function add!(mod)
     prepare!(mod)
-    lljit = jit[].jit
+    lljit = get_jit()
     jd = dylib()
     tsm = move_to_threadsafe(mod)
     LLVM.add!(lljit, jd, tsm)
@@ -497,11 +525,12 @@ function add!(mod)
 end
 
 function lookup(name)
-    return LLVM.lookup(jit[].jit, jit[].jd, name)
+    compiler = get_instance()
+    return LLVM.lookup(compiler.jit, compiler.jd, name)
 end
 
 function lookup(jd::JITDylib, name)
-    return LLVM.lookup(jit[].jit, jd, name)
+    return LLVM.lookup(get_jit(), jd, name)
 end
 
 end # module
