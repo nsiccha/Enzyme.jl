@@ -7,6 +7,11 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
 
 ## Unreleased
 
+- Forward and Reverse now work if a called function returns a sum that starts with `s = 0` instead of `s = 0.0`, as in
+  `s = 0; for v in x; s += v^2; end; return s`. Such a function returns an integer for an empty array and a float otherwise,
+  and Enzyme stopped with an `IllegalTypeAnalysisException`. The same goes for a product that starts with `s = 1`, and for
+  `isempty(x) && return 0` before a float. A sum that is only added to on a condition, as in `v > 0 && (s += v)`, still
+  raises this error. Check for `integer_start_sums` with `Enzyme.has_dogfood_repair`.
 - Enzyme no longer raises a `TypeError` such as "expected `T`, got a value of type `T`" in a correct program that makes an
   object from a raw address and names its type, as in `unsafe_pointer_to_objref(p)::T`. If a called function had returned
   `p` as a part of a tuple, Enzyme took the type of the address, `Ptr{Nothing}`, for that of the object

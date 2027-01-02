@@ -12,6 +12,9 @@
 # - for a load that no such test guards, the select on that index which alone reads it;
 # - in the function that returns the union, the type index it returns on every path that
 #   follows the access.
+# LLVM merges the stores of several members, such as the integer 0 and the float of
+# `s = 0; for v in x; s += v; end; s`, into one; they are taken apart again first
+# (`unmerge_union_slot_stores!`).
 # A slot with an access that belongs to no single member, or a use other than a load, a
 # store, a lifetime marker or the call that fills it, is left as it is. A function's slot
 # is widened only when every call passes a stack slot of its own whose accesses all belong
@@ -341,33 +344,102 @@ function union_store_may_pass(inst::LLVM.Instruction)
         inst isa LLVM.GetElementPtrInst
 end
 
-# For a store of `value`, a PHI, where `tag`, a PHI of the same block, is the type index
-# returned: what to store on each edge into the block, each member's payload in its own
-# type. `nothing` unless every edge comes from a block that only branches here and returns
-# a member whose payload has the size of the value stored.
-function unmerged_union_stores(value::LLVM.PHIInst, tag::LLVM.PHIInst, layouts, dl)
+# The bits of a constant number, or `nothing`.
+function constant_number_bits(builder::IRBuilder, @nospecialize(value::LLVM.Value), width::Int)
+    value isa LLVM.ConstantInt || value isa LLVM.ConstantFP || return nothing
+    bits = value isa LLVM.ConstantInt ? value : bitcast!(builder, value, LLVM.IntType(width))
+    return bits isa LLVM.ConstantInt ? convert(UInt64, bits) : nothing
+end
+
+# The store of a constant that writes the bytes of the slot before those of `high`, `offset` bytes in:
+# the closest store above or below it in its block, with nothing between that uses memory.
+function lower_slot_store(high::LLVM.StoreInst, parameter::LLVM.Argument, offset::Int, dl)
+    for step in (LLVM.API.LLVMGetPreviousInstruction, LLVM.API.LLVMGetNextInstruction)
+        ref = step(high)
+        while ref != C_NULL
+            inst = LLVM.Instruction(ref)
+            if inst isa LLVM.StoreInst
+                pointer_cast_source(inst.operands[2]) == parameter || break
+                Int(LLVM.storage_size(dl, union_access_type(inst))) == offset || break
+                return inst
+            end
+            union_store_may_pass(inst) || break
+            ref = step(inst)
+        end
+    end
+    return nothing
+end
+
+# LLVM 18 and later store a constant member in two parts where another member is shorter: the
+# `Int64` 0 beside a `Float32` as the `Float32` 0 and four more bytes. Store the number at once, so
+# that the slot has one access for it. Returns how many were joined.
+function join_constant_slot_stores!(fn::LLVM.Function, parameter::LLVM.Argument, members::UnionSlotMembers)
+    dl = LLVM.datalayout(LLVM.parent(fn))
+    LLVM.byteorder(dl) == LLVM.API.LLVMLittleEndian || return 0
+    parts = Tuple{LLVM.StoreInst, Int}[]
+    for use in parameter.uses
+        part = use.user
+        part isa LLVM.GetElementPtrInst || continue
+        base, offset = get_base_and_offset(part; offsetAllowed = true)
+        base == parameter && 0 < offset < 8 || continue
+        for part_use in part.uses
+            store = part_use.user
+            store isa LLVM.StoreInst && store.operands[2] == part && push!(parts, (store, offset))
+        end
+    end
+    joined = 0
+    builder = IRBuilder()
+    for (high, offset) in parts
+        low = lower_slot_store(high, parameter, offset, dl)
+        low === nothing && continue
+        size = offset + Int(LLVM.storage_size(dl, union_access_type(high)))
+        size <= 8 && LLVM.IntType(8 * size) in members.layouts || continue
+        position!(builder, LLVM.before(high))
+        low_bits = constant_number_bits(builder, low.operands[1], 8 * offset)
+        high_bits = constant_number_bits(builder, high.operands[1], 8 * (size - offset))
+        (low_bits === nothing || high_bits === nothing) && continue
+        whole = LLVM.ConstantInt(LLVM.IntType(8 * size), low_bits | (high_bits << (8 * offset)))
+        pointer = bitcast!(builder, parameter, LLVM.PointerType(LLVM.IntType(8 * size), LLVM.addrspace(parameter.value_type)))
+        LLVM.alignment!(store!(builder, whole, pointer), LLVM.alignment(low))
+        address = high.operands[2]
+        LLVM.erase!(high)
+        LLVM.erase!(low)
+        isempty(address.uses) && LLVM.erase!(address)
+        joined += 1
+    end
+    dispose(builder)
+    return joined
+end
+
+# For a store of `value`, a PHI, into the slot of a function that returns a union: what to store on
+# each edge into the PHI's block, each member's payload in its own type. `nothing` unless every
+# edge is one of a branch or switch, and leads to returns of one member whose payload has the
+# size of the value stored, or of members without payload.
+function unmerged_union_stores(value::LLVM.PHIInst, layouts, dl)
     stores = Tuple{LLVM.BasicBlock, Union{Nothing, LLVM.Value}}[]
     distinct = Set{LLVM.LLVMType}()
-    for (index, pred) in tag.incoming
-        index isa LLVM.ConstantInt || return nothing
-        k = convert(Int, index)
-        1 <= k <= length(layouts) || return nothing
+    block = value.parent
+    seen = Set{LLVM.BasicBlock}()
+    for (stored, pred) in value.incoming
         term = pred.terminator
-        term isa LLVM.BrInst && length(LLVM.successors(term)) == 1 || return nothing
-        layout = layouts[k]
-        if layout === nothing
+        term isa LLVM.BrInst || term isa LLVM.SwitchInst || return nothing
+        # A block with two edges into this one, as a switch may have, cannot get a block for each.
+        pred in seen && return nothing
+        push!(seen, pred)
+        tags = returned_union_tags(block, pred)
+        tags === nothing && return nothing
+        if !union_tags_stored(tags, layouts)
             push!(stores, (pred, nothing))
             continue
         end
-        stored = nothing
-        for (incoming, block) in value.incoming
-            block == pred && (stored = incoming)
-        end
-        stored === nothing && return nothing
+        layout = union_tags_layout(tags, layouts)
+        layout === nothing && return nothing
         while stored isa LLVM.BitCastInst && stored.value_type != layout && (stored.operands[1]).value_type == layout
             stored = stored.operands[1]
         end
         LLVM.storage_size(dl, stored.value_type) == LLVM.storage_size(dl, layout) || return nothing
+        # Giving an edge a block of its own rebuilds the PHIs of this block.
+        stored isa LLVM.PHIInst && stored.parent == block && return nothing
         push!(distinct, layout)
         push!(stores, (pred, stored))
     end
@@ -375,7 +447,7 @@ function unmerged_union_stores(value::LLVM.PHIInst, tag::LLVM.PHIInst, layouts, 
     return stores
 end
 
-# LLVM sinks the stores of the members' payloads into the block that returns them, as one
+# LLVM sinks the stores of the members' payloads into a block that all of them reach, as one
 # store of a PHI beside the type index's PHI; store each payload on its own edge again, so
 # each store belongs to one member. Returns how many stores were split.
 function unmerge_union_slot_stores!(fn::LLVM.Function, parameter::LLVM.Argument, members::UnionSlotMembers, slots)
@@ -386,27 +458,24 @@ function unmerge_union_slot_stores!(fn::LLVM.Function, parameter::LLVM.Argument,
     for access in found.accesses
         access isa LLVM.StoreInst || continue
         block = LLVM.parent(access)
-        ret = block.terminator
-        ret isa LLVM.RetInst || continue
         value = access.operands[1]
         value isa LLVM.PHIInst && LLVM.parent(value) == block || continue
         pointer_cast_source(access.operands[2]) == parameter || continue
-        parts = union_return_parts(ret)
-        parts === nothing && continue
-        tag = parts[2]
-        tag isa LLVM.PHIInst && LLVM.parent(tag) == block || continue
         passes = true
         for inst in LLVM.instructions(block)
             inst == access && break
             passes &= union_store_may_pass(inst)
         end
         passes || continue
-        stores = unmerged_union_stores(value, tag, members.layouts, dl)
+        stores = unmerged_union_stores(value, members.layouts, dl)
         stores === nothing && continue
         builder = LLVM.IRBuilder()
         for (pred, stored) in stores
             stored === nothing && continue
-            position!(builder, LLVM.before(pred.terminator))
+            # A block that also branches elsewhere, such as the test whether a loop runs at all,
+            # gets a block of its own for this edge.
+            from = length(LLVM.successors(pred.terminator)) == 1 ? pred : split_edge!(builder, pred, block)
+            position!(builder, LLVM.before(from.terminator))
             pointer_type = LLVM.PointerType(stored.value_type, LLVM.addrspace(parameter.value_type))
             pointer = pointer_type == parameter.value_type ? parameter : bitcast!(builder, parameter, pointer_type)
             split = store!(builder, stored, pointer)
@@ -561,7 +630,21 @@ function forward_union_stage!(load::LLVM.LoadInst, @nospecialize(stored::LLVM.Va
     return true
 end
 
-# The call whose returned type index `value` is, when that call returns a union of `slots`.
+# The call whose returned type index `value` is, when that call returns a union of `slots`. LLVM may
+# copy a call onto several paths that meet again: for a PHI of the indexes of calls to one function,
+# the first of those calls.
+function union_tag_call(value::LLVM.PHIInst, slots)
+    found = nothing
+    for (input, _) in value.incoming
+        input isa LLVM.ExtractValueInst || return nothing
+        call = union_tag_call(input, slots)
+        call === nothing && return nothing
+        found === nothing || found.called_operand == call.called_operand || return nothing
+        found === nothing && (found = call)
+    end
+    return found
+end
+
 function union_tag_call(@nospecialize(value::LLVM.Value), slots)
     value isa LLVM.ExtractValueInst || return nothing
     LLVM.API.LLVMGetNumIndices(value) == 1 || return nothing
@@ -671,6 +754,15 @@ function union_tags_layout(tags::Vector{LLVM.ConstantInt}, layouts)
     return found
 end
 
+# Whether one of the type indexes `tags` stores a payload in the slot.
+function union_tags_stored(tags::Vector{LLVM.ConstantInt}, layouts)
+    for t in tags
+        index = convert(Int, t) & 0xff
+        1 <= index <= length(layouts) && layouts[index] !== nothing && return true
+    end
+    return false
+end
+
 # The member an access of a slot belongs to: its payload layout and, when a test of a
 # returned type index shows it, that index and the values of it for which the access runs.
 struct UnionSlotAccess
@@ -758,6 +850,96 @@ function guarded_union_access(block::LLVM.BasicBlock, slots, domains, predecesso
     return nothing
 end
 
+# The values that the returned type index `tag` can have in `block`: those the call can return for
+# which each branch and switch above, while each block has one predecessor, leads here.
+function guarded_union_tags(block::LLVM.BasicBlock, @nospecialize(tag::LLVM.Value), domains, predecessors)
+    domain = union_tag_domain!(domains, tag)
+    domain === nothing && return nothing
+    tags = copy(domain)
+    for _ in 1:32
+        preds = conditioned_predecessors!(predecessors, block)
+        length(preds) == 1 || break
+        term = preds[1].terminator
+        conditional = term isa LLVM.BrInst && LLVM.isconditional(term)
+        if conditional || term isa LLVM.SwitchInst
+            tested = conditional ? term.condition : term.operands[1]
+            kept = LLVM.ConstantInt[]
+            for t in tags
+                outcome = evaluate_union_tag(tested, tag, t)
+                outcome isa LLVM.ConstantInt && !union_test_leads_to(term, outcome, block) && continue
+                push!(kept, t)
+            end
+            tags = kept
+        end
+        block = preds[1]
+    end
+    return tags
+end
+
+function union_test_leads_to(term::LLVM.BrInst, outcome::LLVM.ConstantInt, block::LLVM.BasicBlock)
+    return LLVM.successors(term)[convert(Bool, outcome) ? 1 : 2] == block
+end
+
+function union_test_leads_to(term::LLVM.SwitchInst, outcome::LLVM.ConstantInt, block::LLVM.BasicBlock)
+    for (value, dest) in term.cases
+        value == outcome && return dest == block
+    end
+    return term.default_dest == block
+end
+
+# The side that `pointer`, read in `block`, has for every type index that can lead there, if it is a
+# select between a box and the slot, or a cast of one; `pointer` itself otherwise.
+function decided_union_pointer!(builder, @nospecialize(pointer::LLVM.Value), block::LLVM.BasicBlock, slots, domains, predecessors, depth::Int = 8)
+    depth == 0 && return pointer
+    if pointer isa LLVM.BitCastInst || pointer isa LLVM.AddrSpaceCastInst || zero_offset_gep(pointer)
+        source = pointer.operands[1]
+        decided = decided_union_pointer!(builder, source, block, slots, domains, predecessors, depth - 1)
+        decided == source && return pointer
+        return pointer isa LLVM.AddrSpaceCastInst ? addrspacecast!(builder, decided, pointer.value_type) :
+            bitcast!(builder, decided, pointer.value_type)
+    elseif pointer isa LLVM.SelectInst
+        condition = pointer.operands[1]
+        tag = union_tag_leaf(condition, slots)
+        tag === nothing && return pointer
+        tags = guarded_union_tags(block, tag, domains, predecessors)
+        (tags === nothing || isempty(tags)) && return pointer
+        side = nothing
+        for t in tags
+            outcome = evaluate_union_tag(condition, tag, t)
+            outcome isa LLVM.ConstantInt || return pointer
+            current = convert(Bool, outcome)
+            side === nothing || side == current || return pointer
+            side = current
+        end
+        return decided_union_pointer!(builder, pointer.operands[side ? 2 : 3], block, slots, domains, predecessors, depth - 1)
+    end
+    return pointer
+end
+
+# Julia may return one member in a box and another in the slot, as for `isempty(x) && return 0`
+# before a float: the box is that of the constant 0. The caller selects between the two before it
+# tests the type. Where the test proves which of them a load reads, read that one alone. Returns
+# how many loads changed.
+function read_decided_union_pointers!(fn::LLVM.Function, slots, domains)
+    loads = LLVM.LoadInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.LoadInst && push!(loads, inst)
+    end
+    predecessors = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
+    changed = 0
+    builder = IRBuilder()
+    for load in loads
+        position!(builder, LLVM.before(load))
+        pointer = load.operands[1]
+        decided = decided_union_pointer!(builder, pointer, load.parent, slots, domains, predecessors)
+        decided == pointer && continue
+        LLVM.API.LLVMSetOperand(load, 0, decided)
+        changed += 1
+    end
+    dispose(builder)
+    return changed
+end
+
 # The type indexes for which the value of `value` is used: where it reaches an arm of a
 # select on a returned type index, only the indexes for which that select picks it, through
 # casts, arithmetic with constants and further selects. `(true, _)` if some use takes it
@@ -822,55 +1004,88 @@ function selected_union_access(load::LLVM.LoadInst, slots, domains)
     return union_access_for_tags(selected[2], tag[], slots)
 end
 
-# The type index `ret` returns when its block was entered from `pred` (`nothing` for the
-# block an access is in, whose PHIs may take any of their inputs).
-function returned_union_tags!(tags::Vector{LLVM.ConstantInt}, ret::LLVM.RetInst, pred)
-    parts = union_return_parts(ret)
-    parts === nothing && return false
-    value = parts[2]
-    if value isa LLVM.ConstantInt
-        value in tags || push!(tags, value)
-        return true
+# `block` and the blocks that can follow it, or `nothing` if there are too many.
+function blocks_after(block::LLVM.BasicBlock)
+    after = Set{LLVM.BasicBlock}((block,))
+    todo = LLVM.BasicBlock[block]
+    while !isempty(todo)
+        term = pop!(todo).terminator
+        term isa LLVM.UnreachableInst && continue
+        for succ in LLVM.successors(term)
+            succ in after && continue
+            length(after) < 256 || return nothing
+            push!(after, succ)
+            push!(todo, succ)
+        end
     end
-    value isa LLVM.PHIInst && LLVM.parent(value) == LLVM.parent(ret) || return false
-    for (incoming, block) in value.incoming
-        pred === nothing || block == pred || continue
-        incoming isa LLVM.ConstantInt || return false
-        incoming in tags || push!(tags, incoming)
+    return after
+end
+
+# Collect in `tags` the type indexes `ret` can return on a path through `block`, one of whose
+# following blocks `after` it ends, entered from `entered` unless that is `nothing`. LLVM merges the
+# indexes of several returns in PHIs, and the whole pairs of box and index too. Such a PHI
+# takes an input if the path passes that edge after `block`, or may have passed it before.
+function returned_union_tags!(tags::Vector{LLVM.ConstantInt}, ret::LLVM.RetInst, block::LLVM.BasicBlock, entered::Union{Nothing, LLVM.BasicBlock}, after::Set{LLVM.BasicBlock})::Bool
+    isempty(ret.operands) && return false
+    # Each value with whether it is the index, rather than the pair that holds it.
+    todo = Tuple{LLVM.Value, Bool}[(ret.operands[1], false)]
+    seen = Set{Tuple{LLVM.Value, Bool}}()
+    while !isempty(todo)
+        value, index = pop!(todo)
+        (value, index) in seen && continue
+        length(seen) < 64 || return false
+        push!(seen, (value, index))
+        if value isa LLVM.PHIInst
+            merge = value.parent
+            before = false
+            if merge != block
+                later = blocks_after(merge)
+                later === nothing && return false
+                before = block in later
+            elseif entered === nothing
+                before = true
+            end
+            for (input, pred) in value.incoming
+                before || pred in after || (merge == block && pred == entered) || continue
+                push!(todo, (input, index))
+            end
+        elseif value isa LLVM.SelectInst
+            push!(todo, (value.operands[2], index), (value.operands[3], index))
+        elseif index
+            value isa LLVM.ConstantInt || return false
+            value in tags || push!(tags, value)
+        elseif value isa LLVM.InsertValueInst
+            LLVM.API.LLVMGetNumIndices(value) == 1 || return false
+            part = unsafe_load(LLVM.API.LLVMGetIndices(value))
+            push!(todo, part == 1 ? (value.operands[2], true) : (value.operands[1], false))
+        elseif value isa LLVM.ConstantStruct
+            push!(todo, (value.operands[2], true))
+        else
+            return false
+        end
     end
     return true
+end
+
+# In the function that returns the union: the type indexes it returns on the paths through
+# `block`, entered from `entered` unless that is `nothing`. `nothing` if they are not known.
+function returned_union_tags(block::LLVM.BasicBlock, entered::Union{Nothing, LLVM.BasicBlock} = nothing)
+    after = blocks_after(block)
+    after === nothing && return nothing
+    tags = LLVM.ConstantInt[]
+    for bb in after
+        ret = bb.terminator
+        ret isa LLVM.RetInst || continue
+        returned_union_tags!(tags, ret, block, entered, after) || return nothing
+    end
+    return isempty(tags) ? nothing : tags
 end
 
 # In the function that returns the union: the layout of the type index it returns on every
 # path that follows `block`.
 function returned_union_layout(block::LLVM.BasicBlock, layouts)
-    tags = LLVM.ConstantInt[]
-    term = block.terminator
-    if term isa LLVM.RetInst
-        returned_union_tags!(tags, term, nothing) || return nothing
-    else
-        todo = Tuple{LLVM.BasicBlock, LLVM.BasicBlock}[]
-        for succ in LLVM.successors(term)
-            push!(todo, (succ, block))
-        end
-        seen = Set{LLVM.BasicBlock}()
-        while !isempty(todo)
-            length(seen) < 256 || return nothing
-            current, pred = pop!(todo)
-            next = current.terminator
-            if next isa LLVM.RetInst
-                returned_union_tags!(tags, next, pred) || return nothing
-            end
-            current in seen && continue
-            push!(seen, current)
-            next isa LLVM.UnreachableInst && continue
-            for succ in LLVM.successors(next)
-                push!(todo, (succ, current))
-            end
-        end
-    end
-    isempty(tags) && return nothing
-    return union_tags_layout(tags, layouts)
+    tags = returned_union_tags(block)
+    return tags === nothing ? nothing : union_tags_layout(tags, layouts)
 end
 
 # The accesses of a slot: loads and stores through it, through casts and through a select
@@ -1035,10 +1250,12 @@ end
 
 # LLVM may copy a member that is a float as the integer with its bits, which hides its type from
 # the code that differentiates the copy. Give the value stored, or the value loaded, the type
-# `layout` of the member.
+# `layout` of the member. LLVM 18 and later also store a constant integer, such as the 1 a product
+# starts from, as the float with its bits.
 function type_union_slot_access!(builder::IRBuilder, access::LLVM.Instruction, @nospecialize(layout::LLVM.LLVMType))
     ty = union_access_type(access)
-    layout isa LLVM.FloatingPointType && ty isa LLVM.IntegerType || return nothing
+    (layout isa LLVM.FloatingPointType && ty isa LLVM.IntegerType) ||
+        (layout isa LLVM.IntegerType && access isa LLVM.StoreInst && access.operands[1] isa LLVM.ConstantFP) || return nothing
     index = access isa LLVM.LoadInst ? 1 : 2
     pointer = access.operands[index]
     position!(builder, LLVM.before(access))
@@ -1192,6 +1409,44 @@ function fold_union_slot_null_tests!(fn::LLVM.Function)
     return length(tests)
 end
 
+# The one value that every input of `phi` is: a constant, or a stack slot behind casts.
+function single_phi_source(phi::LLVM.PHIInst)
+    found = nothing
+    for (input, _) in phi.incoming
+        source = pointer_cast_source(input)
+        source isa LLVM.ConstantInt || source isa LLVM.AllocaInst || return nothing
+        found === nothing || found == source || return nothing
+        found = source
+    end
+    return found
+end
+
+# Where LLVM copied a call onto several paths that meet again, the slot's address and the offset
+# into it are PHIs there. Once the folds above have left only the slot on each path, they are that
+# slot and 0. Returns how many PHIs were replaced.
+function merge_union_slot_addresses!(fn::LLVM.Function)
+    phis = LLVM.PHIInst[]
+    for bb in fn.blocks, inst in bb.instructions
+        inst isa LLVM.PHIInst && push!(phis, inst)
+    end
+    merged = 0
+    builder = IRBuilder()
+    for phi in phis
+        source = single_phi_source(phi)
+        source === nothing && continue
+        if source isa LLVM.AllocaInst
+            position!(builder, LLVM.before(LLVM.Instruction(LLVM.API.LLVMGetNextInstruction(source))))
+            source = LLVM.addrspace(source.value_type) == LLVM.addrspace(phi.value_type) ?
+                bitcast!(builder, source, phi.value_type) : addrspacecast!(builder, source, phi.value_type)
+        end
+        LLVM.replace_uses!(phi, source)
+        LLVM.API.LLVMInstructionEraseFromParent(phi)
+        merged += 1
+    end
+    dispose(builder)
+    return merged
+end
+
 # A stack slot of one function, not passed to a call, whose accesses each belong to one
 # member by a test of a returned type index: a copy of a union's payload made after the call.
 function split_union_stack_slot!(slot::LLVM.AllocaInst, slots, domains, dl)
@@ -1253,7 +1508,11 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
     end
     changed += folded
     for fn in mod.functions
-        isempty(fn.blocks) || (changed += test_returned_tags_alone!(fn, slots, domains))
+        isempty(fn.blocks) && continue
+        changed += test_returned_tags_alone!(fn, slots, domains)
+        isempty(slots) && continue
+        changed += merge_union_slot_addresses!(fn)
+        changed += read_decided_union_pointers!(fn, slots, domains)
     end
     for (fn, (index, members)) in slots
         union_slot_callers_direct(fn, index) || continue
@@ -1276,6 +1535,7 @@ function split_union_payload_slots!(mod::LLVM.Module, enzyme_ctx)
         end
         usable && !isempty(plans) || continue
         parameter = LLVM.parameters(fn)[index]
+        changed += join_constant_slot_stores!(fn, parameter, members)
         changed += unmerge_union_slot_stores!(fn, parameter, members, slots)
         found = UnionSlotUses()
         predecessors = Dict{LLVM.BasicBlock, Vector{LLVM.BasicBlock}}()
