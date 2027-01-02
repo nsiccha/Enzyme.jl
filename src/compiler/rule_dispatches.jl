@@ -128,7 +128,8 @@ function rule_operand_type(
         val = val.operands[1]
     end
     R = rule_result_type(val, enzyme_ctx)
-    R === nothing || return R
+    # `Any` says nothing, but what the code returns may.
+    R === nothing || R === Any || return R
     val in seen && return Union{}
     push!(seen, val)
     sources = rule_operand_sources(val)
@@ -172,6 +173,9 @@ function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value
     elseif isa(val, LLVM.CallInst)
         fn = val.called_operand
         isa(fn, LLVM.Function) || return sources
+        if fn.name in CAUGHT_EXCEPTION_READS
+            return add_thrown_objects!(sources, val) ? sources : LLVM.Value[]
+        end
         for bb in fn.blocks
             ret = bb.terminator
             isa(ret, LLVM.RetInst) && !isempty(ret.operands) && push!(sources, returned_source(val, fn, ret.operands[1]))
@@ -184,6 +188,37 @@ function rule_operand_sources(@nospecialize(val::LLVM.Value))::Vector{LLVM.Value
         end
     end
     return sources
+end
+
+# Add the objects that the error which `read` reads may be: those that the code in the `try`, or a function that it calls,
+# throws itself. Returns whether these are all, as the runtime may throw others there, such as a `BoundsError`.
+function add_thrown_objects!(objects::Vector{LLVM.Value}, read::LLVM.CallInst)::Bool
+    seen = Set{LLVM.Function}()
+    for error in rule_errors(read.parent.parent)
+        read in error.reads && !add_thrown_objects!(objects, error.fn, error, seen) && return false
+    end
+    return true
+end
+
+function add_thrown_objects!(
+        objects::Vector{LLVM.Value}, fn::LLVM.Function, error::Union{Nothing, RuleError}, seen::Set{LLVM.Function},
+    )::Bool
+    for bb in fn.blocks, call in bb.instructions
+        (isa(call, LLVM.CallInst) && (error === nothing || is_in_try(error, call))) || continue
+        callee = call.called_operand
+        if public_runtime_name(called_function_name(call)) == "jl_throw"
+            push!(objects, call.arguments[1])
+        elseif runtime_callee_name(call) == "jl_f_throw"
+            push!(objects, last(call.arguments))
+        elseif isa(callee, LLVM.Function) && !isempty(callee.blocks)
+            callee in seen && continue
+            push!(seen, callee)
+            add_thrown_objects!(objects, callee, nothing, seen) || return false
+        elseif may_throw(call)
+            return false
+        end
+    end
+    return true
 end
 
 # What `fn` returns to `call`, as a value of the caller if that is an argument.
@@ -413,7 +448,7 @@ function type_rule_memory!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothing
     return nothing
 end
 
-# Call `fn`, the code of a `RuleCall`, in the place of `call`. Returns whether it takes and returns the same.
+# Call `fn`, the code of a `RuleCall`, in the place of `call`. Returns whether it takes and returns the same, or never returns.
 function call_directly!(call::LLVM.CallInst, fn::LLVM.Function)::Bool
     first, builtin = rule_dispatch_operands(call)::Tuple{Int, Union{Nothing, Core.Builtin}}
     args = LLVM.Value[]
@@ -422,14 +457,15 @@ function call_directly!(call::LLVM.CallInst, fn::LLVM.Function)::Bool
     for i in first:length(call.arguments)
         push!(args, call.arguments[i])
     end
-    matches_call_signature(args, fn.function_type, call) || return false
+    never_returns = isa(fn.function_type.return_type, LLVM.VoidType)
+    (never_returns ? matches_parameters(args, fn.function_type) : matches_call_signature(args, fn.function_type, call)) || return false
     B = IRBuilder()
     position!(B, LLVM.before(call))
     B.debug_location = call.debug_location
     direct = call!(B, fn.function_type, fn, args)
     direct.callconv = fn.callconv
     dispose(B)
-    replace_uses!(call, direct)
+    replace_uses!(call, never_returns ? LLVM.null(call.value_type) : direct)
     erase!(call)
     return true
 end

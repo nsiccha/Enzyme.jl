@@ -712,15 +712,18 @@ end
 
 is_passed_by_reference(arg::LLVM.Argument)::Bool = passed_type(arg.parent, LLVM.index(arg)) !== nothing
 
+# Whether `store` puts a new handler in the task, as compiled code does from Julia 1.11 on.
+function sets_handler(store::LLVM.StoreInst)::Bool
+    value = store.operands[1]
+    isa(value, LLVM.AllocaInst) && return handler_setup(value) !== nothing
+    return isa(value, LLVM.ExtractValueInst) && isa(value.operands[1], LLVM.CallInst) &&
+        called_function_name(value.operands[1]) == "julia.except_enter"
+end
+
 # The addresses that `inst` may write to.
 function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool = false)::Vector{Address}
     if isa(inst, LLVM.StoreInst)
-        # Julia 1.11 and later store the new handler in the task.
-        value = inst.operands[1]
-        handler = isa(value, LLVM.ExtractValueInst) && isa(value.operands[1], LLVM.CallInst) &&
-            called_function_name(value.operands[1]) == "julia.except_enter"
-        handler |= isa(value, LLVM.AllocaInst) && handler_setup(value) !== nothing
-        return handler ? Address[] : Address[Address(inst.operands[2], false)]
+        return sets_handler(inst) ? Address[] : Address[Address(inst.operands[2], false)]
     end
     isa(inst, Union{LLVM.AtomicRMWInst, LLVM.AtomicCmpXchgInst}) && return Address[Address(inst.operands[1], false)]
     isa(inst, LLVM.CallInst) || return Address[]
