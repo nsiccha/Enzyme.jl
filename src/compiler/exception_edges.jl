@@ -429,7 +429,8 @@ const ArgumentParts = Vector{Tuple{Int, Int}}
 # (`:numbers`), a number that depends on more than its arguments (`:computed`) or in place of a reference
 # (`:replaced`), which it may return (`:returned`), or which it may put in the memory for a result, at a position and a
 # byte (`:result`). And the arguments from which it computes numbers that it puts anywhere (`:given`), and those that it
-# may put into an older object (`:kept`), with `ANYWHERE` for what it has loaded from one.
+# may put into an older object (`:kept`), with `ANYWHERE` for what it has loaded from one. Also behind which it may put a
+# number or an object that holds one (`:shown`), and all arguments if it may put one into a global array (`:global`).
 const PartsKey = Tuple{Symbol, LLVM.Function, Int, Int}
 
 # What the pass knows of the functions that a `try` calls.
@@ -481,7 +482,7 @@ function known_parts!(known::KnownFunctions, key::PartsKey)::ArgumentParts
     end
     parts = known.parts[key] = Tuple{Int, Int}[]
     push!(known.open, key)
-    union!(parts, find_parts(known, key))
+    union!(parts, look_for_parts(known, key))
     pop!(known.open)
     if isempty(known.open) && known.cyclic[]
         # A function in a cycle was read before all was known of the others. Repeat until nothing is new.
@@ -502,18 +503,23 @@ function add_parts!(known::KnownFunctions)::Bool
         parts = known.parts[key]
         before = length(parts)
         push!(known.open, key)
-        union!(parts, find_parts(known, key))
+        union!(parts, look_for_parts(known, key))
         pop!(known.open)
         added |= length(parts) > before
     end
     return added || length(known.parts) > count
 end
 
+# Most functions here lead back to `known_parts!`. In such a circle, Julia 1.10 can infer that a function always returns
+# `true` although it does not, and then leaves the other branch out. So hide the way back.
+look_for_parts(known::KnownFunctions, key::PartsKey)::ArgumentParts = Base.inferencebarrier(find_parts)(known, key)::ArgumentParts
+
 function find_parts(known::KnownFunctions, key::PartsKey)::ArgumentParts
     what, fn, i, inside = key
     what == :returned && return find_returned(known, fn)
     what == :given && return find_given(known, fn)
     what == :kept && return find_kept(known, fn)
+    what == :global && return find_global_stores(known, fn)
     what == :result || return find_written(known, fn, what)
     return find_result(known, fn, i, inside)
 end
@@ -727,8 +733,17 @@ function sets_handler(store::LLVM.StoreInst)::Bool
         called_function_name(value.operands[1]) == "julia.except_enter"
 end
 
-# The addresses that `inst` may write to.
-function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool = false)::Vector{Address}
+# The addresses that `inst` may write to, with `on_throw` only if it may then still throw. Nothing that `written_addresses`
+# calls may call this method, for the reason at `look_for_parts`.
+function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_throw::Bool)::Vector{Address}
+    if on_throw && isa(inst, LLVM.CallInst) && isa(inst.called_operand, LLVM.Function)
+        fn = inst.called_operand
+        !isempty(fn.blocks) && writes_only_on_return(known, fn) && return Address[]
+    end
+    return written_addresses(inst, known)
+end
+
+function written_addresses(inst::LLVM.Instruction, known::KnownFunctions)::Vector{Address}
     if isa(inst, LLVM.StoreInst)
         return sets_handler(inst) ? Address[] : Address[Address(inst.operands[2], false)]
     end
@@ -747,7 +762,6 @@ function written_addresses(inst::LLVM.Instruction, known::KnownFunctions, on_thr
     has_no_method(inst) && return Address[]
     callee = inst.called_operand
     isa(callee, LLVM.Function) || return argument_addresses(inst, [(0, ITSELF)])
-    on_throw && !isempty(callee.blocks) && writes_only_on_return(known, callee) && return Address[]
     return argument_addresses(inst, known_parts!(known, (:written, callee, 0, 0)))
 end
 
@@ -863,6 +877,7 @@ function find_written(known::KnownFunctions, fn::LLVM.Function, what::Symbol)::A
     for bb in fn.blocks, inst in bb.instructions
         found = what == :written ? written_addresses(inst, known) :
             what == :numbers ? number_addresses(inst, known) :
+            what == :shown ? shown_addresses(inst, known) :
             what == :computed ? computed_addresses(inst, known) : replaced_addresses(inst, known)
         union!(written, argument_parts(address_sources(found, known)))
     end
@@ -1953,7 +1968,10 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
     # What each block may change.
     changes = Dict{LLVM.BasicBlock, Vector{ChangedPlace}}()
     replaced, numbers = ChangedPlace[], false
+    # The blocks that store a number in a global array, which no place names.
+    globals = Set{LLVM.BasicBlock}()
     for bb in blocks, inst in bb.instructions
+        stores_in_global(inst, t.known) && push!(globals, bb)
         places = changed_places(t, inst, t.region.enter)
         isempty(places) && continue
         append!(get!(Vector{ChangedPlace}, changes, bb), places)
@@ -1968,9 +1986,10 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
     shared = false
     for bb in blocks
         depth = t.depths[bb]
-        before = ChangedPlace[]
+        before, stored = ChangedPlace[], false
         for from in blocks
             haskey(changes, from) && bb in reached_blocks(t, from) && append!(before, changes[from])
+            stored = stored || from in globals && bb in reached_blocks(t, from)
         end
         for inst in bb.instructions
             if isa(inst, LLVM.CallInst)
@@ -1984,8 +2003,8 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                     if forward
                         # Next to the program, only the code that always throws is missing.
                         if ends_block(inst)
-                            writes = !isempty(changed_places(t, inst, t.region.enter, true))
-                            if !writes && isempty(before)
+                            writes = !isempty(changed_places(t, inst, t.region.enter, true)) || stores_in_global(inst, t.known)
+                            if !writes && isempty(before) && !stored
                                 # The `catch` finds everything as it was.
                             elseif can_install_handler(t, inst)
                                 push!(found.calls, inst => ChangedPlace[])
@@ -1998,6 +2017,10 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                         shared = true
                         union!(found.others, before, changed_places(t, inst, t.region.enter, true))
                         isempty(before) || union!(found.others, lost)
+                    elseif ends_block(inst) && (stored || shows_numbers(inst, t.known))
+                        # Without a handler, its block never reaches a `ret`, and Enzyme does not see these stores.
+                        push!(found.calls, inst => changed_places(t, inst, inst, true))
+                        shows_numbers(inst, t.known) && push!(found.writers, inst)
                     elseif isempty(before)
                         push!(isempty(changed_places(t, inst, t.region.enter, true)) ? harmless : first_changes, inst)
                     else
@@ -2006,6 +2029,7 @@ function throwing_calls(t::TryAnalysis, forward::Bool)::ThrowingCalls
                 end
             end
             append!(before, changed_places(t, inst, t.region.enter))
+            stored = stored || stores_in_global(inst, t.known)
         end
     end
     # What a later call changed does not matter after such an exception, as from a test of the arguments. A handler
@@ -2788,7 +2812,7 @@ function exception_edges!(mod::LLVM.Module, forward::Bool, called_in_try::Bool):
         others = mark_other_exceptions!(t, found.others)
         dispose(t.tree)
         # Before the calls get blocks of their own, which `t` does not know.
-        forward && expose_writes_before_throws!(exposed, t, seen)
+        expose_writes_before_throws!(exposed, t, seen, forward)
         lands = Tuple{LLVM.CallInst, LLVM.BasicBlock}[]
         for (call, places) in found.calls
             call in found.writers && go_on_to_catch!(call, region)
@@ -2883,24 +2907,29 @@ end
 # the derivative of a block that never reaches one. That matters for what the function has written to its arguments, and
 # for what the `try` did before the call. Whether the code always throws may only show later, as for `k > 1` once LLVM has
 # put in a constant for `k`. Adds the functions that write to their arguments to `exposed`.
-function expose_writes_before_throws!(exposed::Set{LLVM.Function}, t::TryAnalysis, seen::Set{LLVM.Function})::Nothing
-    return expose_writes_before_throws!(exposed, LLVM.BasicBlock[bb for bb in keys(t.depths)], t.known, seen)
+#
+# Reverse needs this only for numbers that end up in constant memory, so that the checks for such stores see them. It asks
+# for other changes in the `catch` (`mark_lost_updates!`).
+function expose_writes_before_throws!(exposed::Set{LLVM.Function}, t::TryAnalysis, seen::Set{LLVM.Function}, forward::Bool)::Nothing
+    return expose_writes_before_throws!(exposed, LLVM.BasicBlock[bb for bb in keys(t.depths)], t.known, seen, forward)
 end
 
 # The same for the functions that the blocks `todo` call.
-function expose_writes_before_throws!(exposed::Set{LLVM.Function}, todo::Vector{LLVM.BasicBlock}, known::KnownFunctions, seen::Set{LLVM.Function})::Nothing
+function expose_writes_before_throws!(exposed::Set{LLVM.Function}, todo::Vector{LLVM.BasicBlock}, known::KnownFunctions, seen::Set{LLVM.Function}, forward::Bool = true)::Nothing
     while !isempty(todo)
         for inst in pop!(todo).instructions
             isa(inst, LLVM.CallInst) || continue
             fn = inst.called_operand
             (isa(fn, LLVM.Function) && !(fn in seen)) || continue
+            # Another call of `fn` may have other arguments.
+            forward || isempty(fn.blocks) || shows_numbers(inst, known) || continue
             push!(seen, fn)
             isempty(fn.blocks) && continue
-            writes = writes_arguments(fn, known)
+            writes = writes_arguments(fn, known) || stores_in_global(fn, known)
             # The calls of a function that is known to throw always get a handler, if anything was written before.
             writes || !is_noreturn(fn) || continue
             append!(todo, fn.blocks)
-            add_return_paths!(fn, known, false) && writes && push!(exposed, fn)
+            (forward ? add_return_paths!(fn, known, false) : add_paths_after_numbers!(fn, known)) && writes && push!(exposed, fn)
         end
     end
     return nothing
@@ -2949,7 +2978,27 @@ writes_arguments(fn::LLVM.Function, known::KnownFunctions)::Bool = !isempty(know
 function add_return_paths!(fn::LLVM.Function, known::KnownFunctions, after_writes::Bool)::Bool
     dead = dead_ends(fn)
     isempty(dead) && return false
-    todo = LLVM.BasicBlock[bb for bb in fn.blocks if writes_visibly(bb, dead, known)]
+    writing = LLVM.BasicBlock[bb for bb in fn.blocks if writes_visibly(bb, dead, known)]
+    return add_return_paths!(fn, known, dead, writing, after_writes)
+end
+
+# The same for Reverse, which only needs to see where `fn` shows a number (`shows_numbers`) and then always throws. Other
+# paths, such as for a bounds check in a loop, would only make the reverse pass slower.
+function add_paths_after_numbers!(fn::LLVM.Function, known::KnownFunctions)::Bool
+    dead = dead_ends(fn)
+    writing = LLVM.BasicBlock[bb for bb in fn.blocks if bb in dead && shows_numbers(bb, known)]
+    return !isempty(writing) && add_return_paths!(fn, known, dead, writing, true)
+end
+
+function shows_numbers(bb::LLVM.BasicBlock, known::KnownFunctions)::Bool
+    for inst in bb.instructions
+        shows_numbers(inst, known) && return true
+    end
+    return false
+end
+
+# The same, where the blocks `dead` never return and the blocks `todo` write something.
+function add_return_paths!(fn::LLVM.Function, known::KnownFunctions, dead::Set{LLVM.BasicBlock}, todo::Vector{LLVM.BasicBlock}, after_writes::Bool)::Bool
     # The blocks that a write may come before, and those that never return but may still write.
     after, before = after_writes ? reached_blocks(todo) : Set{LLVM.BasicBlock}(fn.blocks), Set{LLVM.BasicBlock}()
     while !isempty(todo)
@@ -3027,7 +3076,7 @@ is_object_itself(address::Address)::Bool = address.inside == ITSELF && !address.
 # Whether `bb` writes to anything but the stack and objects that only the code in the blocks `dead`, which never return, has.
 function writes_visibly(bb::LLVM.BasicBlock, dead::Set{LLVM.BasicBlock}, known::KnownFunctions)::Bool
     for inst in bb.instructions
-        writes_older_memory(inst, known) && return true
+        (writes_older_memory(inst, known) || stores_in_global(inst, known)) && return true
         for address in written_addresses(inst, known)
             holder = pointed_memory(address.value)
             isa(holder, LLVM.AllocaInst) || holder.parent in dead && !is_published(holder, known) || return true
@@ -3065,11 +3114,34 @@ function is_published(@nospecialize(made::LLVM.Value), known::KnownFunctions)::B
             elseif is_address_call(user) || is_address_step(user) || isa(user, LLVM.LoadInst) && isa(user.value_type, LLVM.PointerType)
                 push!(todo, user)
             elseif isa(user, LLVM.CallInst)
-                ends_block(user) || writes_older_memory(user, known) && return true
+                ends_block(user) && continue
+                writes_older_memory(user, known) && return true
+                append!(todo, holders_after(user, ptr, known))
             end
         end
     end
     return false
+end
+
+# The new objects and slots that lead to `ptr`, an argument of `call`, after that call: what it returns, its memory for a result,
+# and where it copies `ptr` to.
+function holders_after(call::LLVM.CallInst, @nospecialize(ptr::LLVM.Value), known::KnownFunctions)::Vector{LLVM.Value}
+    if is_block_copy(call)
+        return call.arguments[2] == ptr ? LLVM.Value[pointed_memory(call.arguments[1])] : LLVM.Value[]
+    end
+    found = LLVM.Value[]
+    for address in returned_origins(call, known)
+        address.value == ptr && push!(found, call)
+    end
+    callee = call.called_operand
+    isa(callee, LLVM.Function) && !isempty(callee.blocks) || return found
+    for (i, arg) in enumerate(call.arguments)
+        any(is_result_slot_attr, call_argument_attributes(call, i)) || continue
+        for (position, _) in known_parts!(known, (:result, callee, i, ANYWHERE))
+            (position == 0 || call.arguments[position] == ptr) && push!(found, pointed_memory(arg))
+        end
+    end
+    return found
 end
 
 # Whether `inst` computes an address from another or picks one of several.
@@ -3099,6 +3171,7 @@ function start_of_error(at::LLVM.Instruction, known::KnownFunctions)::LLVM.Instr
     start, holders = at, Set{LLVM.Instruction}()
     for inst in Iterators.reverse(before)
         (isa(inst, LLVM.PHIInst) || belongs_to_entry(inst)) && break
+        stores_in_global(inst, known) && return start
         for address in written_addresses(inst, known)
             holder = pointed_memory(address.value)
             (is_object_itself(address) && is_fresh_object(holder) && holder.parent == inst.parent) || return start
@@ -3120,7 +3193,7 @@ belongs_to_entry(inst::LLVM.Instruction)::Bool =
 function start_of_throw(bb::LLVM.BasicBlock, known::KnownFunctions)::LLVM.Instruction
     at = bb.terminator
     for inst in bb.instructions
-        ends_block(inst) && !writes_arguments(inst, known) && !writes_published(inst, known) || continue
+        ends_block(inst) && !writes_arguments(inst, known) && !writes_published(inst, known) && !stores_in_global(inst, known) || continue
         at = inst
         break
     end

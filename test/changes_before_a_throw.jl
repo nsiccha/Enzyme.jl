@@ -274,8 +274,7 @@ end
     @test f([0.0], 0.7) == 0.7
     @test_throws Enzyme.Compiler.EnzymeRuntimeActivityError autodiff(Forward, f, Const([0.0]), Duplicated(0.7, 1.0))
     found = cbt_result(() -> autodiff(Reverse, f, Active, Const([0.0]), Active(0.7))[1][2])
-    # Reverse gives 0 without an error if the function always throws.
-    @test found isa Enzyme.Compiler.EnzymeRuntimeActivityError broken = f === cbt_constant_always
+    @test found isa Enzyme.Compiler.EnzymeRuntimeActivityError
 end
 
 @testset "Forward after a task that always throws: $f" for f in (cbt_on_task, cbt_on_threads)

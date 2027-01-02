@@ -48,9 +48,18 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   - `Reverse` over `Reverse` once crashed for each function that changed an active array and then threw.
   - `Reverse` once refused a program with an `EnzymeCaughtExceptionError` if the function that throws only read an element
     of an `Any` array.
-  - **Still wrong without an error**, in `Forward` and `Reverse`: the function stores a number in a global array before it
-    throws, and the program reads it there afterwards. The same goes for `Reverse` if the function always throws and the
-    array is an argument marked `Const`.
+  - `Forward` and `Reverse` once **lost a derivative without an error** if the function stored a number in a global array,
+    `Dict` or object and then always threw, and the program read it there afterwards. The same went for `Reverse` and an
+    array in an argument marked `Const`, also inside another object. There now is an `EnzymeRuntimeActivityError`, as
+    there is without an exception. Logs that nothing differentiated reads, counters and stored times still work
+    (`constant_stores_before_throw`). Enzyme can now refuse a few programs that were right before. All that we found are
+    refused without the exception as well, such as a function that puts the old number back before it throws, or on Julia
+    1.12 and later one that passes the global array on to a function that checks the bounds.
+  - `Forward` once **lost a write without an error** if the function wrote to a new object that another function had put
+    into an older one, as in `l[1] = wrap(p); fill!(p, x)` with a `fill!` that always throws.
+  - **Still wrong without an error**, with and without an exception: a number that the program reads back from a global,
+    if it got there by `push!` onto a list of tuples, by an atomic exchange, or by a function that Julia only finds when
+    the program runs.
 - `Reverse` over `Reverse` once **lost part of a second derivative without an error** on Julia 1.11 and later if a function
   that is not inlined made a vector longer and stored an active number in the new element, as with `push!`. For
   `b = [x, 4.0]; f!(b, x); b[3] * x`, with a function `f!` that calls `push!(b, x)`, it gave 1 instead of 2.

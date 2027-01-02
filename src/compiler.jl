@@ -4390,6 +4390,7 @@ include("compiler/error_only_callees.jl")
 include("compiler/unread_try_slots.jl")
 include("compiler/caught_shapes.jl")
 include("compiler/exception_edges.jl")
+include("compiler/caught_globals.jl")
 include("compiler/caught_writes.jl")
 
 function enzyme!(
