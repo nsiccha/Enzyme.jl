@@ -816,14 +816,18 @@ const CES_REVERSE = (Reverse, set_runtime_activity(Reverse))
 const CES_FORWARD = (Forward, set_runtime_activity(Forward))
 const CES_RAISES = Enzyme.Compiler.EnzymeRuntimeActivityError
 
+# An atomic addition also reads the number that the error has, which raises first on some versions of Julia.
+const CES_READS_OR_RAISES = Union{CES_RAISES, Enzyme.Compiler.EnzymeExceptionPayloadError}
+
 @testset "A number stored through a caught error: $f" for f in CES_LOST
     x = [0.6, 1.3]
+    raised = f === ces_atomic_add ? CES_READS_OR_RAISES : CES_RAISES
     for mode in CES_REVERSE
-        @test_throws CES_RAISES ces_gradient(mode, f, x)
-        @test_throws CES_RAISES ces_gradients(mode, f, x)
+        @test_throws raised ces_gradient(mode, f, x)
+        @test_throws raised ces_gradients(mode, f, x)
     end
     for mode in CES_FORWARD
-        @test_throws CES_RAISES ces_forward(mode, f, x, [1.0, 0.0])
+        @test_throws raised ces_forward(mode, f, x, [1.0, 0.0])
     end
 end
 

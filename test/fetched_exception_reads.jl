@@ -247,7 +247,8 @@ const FERNoDerivative = Union{FERError, Enzyme.Compiler.EnzymeNoDerivativeError}
     @test_throws FERNoDerivative autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))
 end
 @testset "no number of a small error: $f" for f in (fer_counts_small, fer_prints_small)
-    @test only(autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))) == 0
+    # Julia 1.13 reads each number of the error for the copy, which Enzyme takes for a use of it.
+    @test only(autodiff(Forward, Const(fer_small_body), Const(f), Duplicated([1.5], [1.0]))) == 0 broken = VERSION >= v"1.13-"
 end
 
 # Memory that a helper makes, and into which it puts the error or a part of it, or else what another function writes there.

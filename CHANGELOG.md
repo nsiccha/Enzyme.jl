@@ -65,7 +65,9 @@ of [EnzymeAD/Enzyme.jl](https://github.com/EnzymeAD/Enzyme.jl), kept as upstream
   as in `err = first(current_exceptions()).exception`. Such a helper often gets nothing with a derivative, so Enzyme made no
   derivative of it. It now raises `EnzymeExceptionPayloadError` if the helper writes or returns such a number, as it does if
   the `catch` reads the number itself. This includes a number from an argument marked `Const`, for which the derivative was
-  right before, and a helper that only prints a part of an array, as `a[1:n]`, or a rounded number. Helpers that only look at
+  right before, and a helper that only prints a part of an array, as `a[1:n]`, or a rounded number. On Julia 1.13 it also
+  includes a helper that returns a small error without arrays, such as one number and one integer, if the program knows its
+  type and only uses the integer or prints the error. Otherwise, helpers that only look at
   the type of the error, a whole number in it, or the size of an array, and those that compare, print or log a number or the
   whole error, work as before. So do functions that return a value or the error, as long as there is no error, and helpers
   that are declared inactive with `EnzymeRules.inactive`. The derivative is still lost without an error if the helper that
