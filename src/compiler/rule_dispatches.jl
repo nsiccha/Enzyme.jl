@@ -194,31 +194,52 @@ end
 # throws itself. Returns whether these are all, as the runtime may throw others there, such as a `BoundsError`.
 function add_thrown_objects!(objects::Vector{LLVM.Value}, read::LLVM.CallInst)::Bool
     seen = Set{LLVM.Function}()
+    all = true
     for error in rule_errors(read.parent.parent)
-        read in error.reads && !add_thrown_objects!(objects, error.fn, error, seen) && return false
+        read in error.reads && (all &= add_thrown_objects!(objects, error.fn, error, seen))
     end
-    return true
+    return all
 end
 
 function add_thrown_objects!(
         objects::Vector{LLVM.Value}, fn::LLVM.Function, error::Union{Nothing, RuleError}, seen::Set{LLVM.Function},
     )::Bool
+    all = true
     for bb in fn.blocks, call in bb.instructions
         (isa(call, LLVM.CallInst) && (error === nothing || is_in_try(error, call))) || continue
         callee = call.called_operand
-        if public_runtime_name(called_function_name(call)) == "jl_throw"
+        if public_runtime_name(called_function_name(call)) in ("jl_throw", "jl_rethrow_other")
             push!(objects, call.arguments[1])
         elseif runtime_callee_name(call) == "jl_f_throw"
             push!(objects, last(call.arguments))
         elseif isa(callee, LLVM.Function) && !isempty(callee.blocks)
             callee in seen && continue
             push!(seen, callee)
-            add_thrown_objects!(objects, callee, nothing, seen) || return false
+            all &= add_thrown_objects!(objects, callee, nothing, seen)
         elseif may_throw(call)
-            return false
+            all = false
         end
     end
-    return true
+    return all
+end
+
+# Add the objects that the code of the program throws and that `read` may read then, also in a `try` of a function that calls
+# the one with `read`, as `current_exceptions()` gives these errors, too. Returns whether these are all.
+function add_caught_objects!(objects::Vector{LLVM.Value}, read::LLVM.CallInst, seen::Set{LLVM.Function})::Bool
+    fn = read.parent.parent
+    all = true
+    for error in rule_errors(fn, true)
+        read in error.reads && (all &= add_thrown_objects!(objects, fn, error, Set{LLVM.Function}()))
+    end
+    # Nothing in the program calls the differentiated function.
+    (fn in seen || isempty(fn.uses)) && return all
+    push!(seen, fn)
+    calls = LLVM.CallInst[]
+    all &= direct_call_sites!(calls, fn, fn.parent)
+    for call in calls
+        all &= add_caught_objects!(objects, call, seen)
+    end
+    return all
 end
 
 # What `fn` returns to `call`, as a value of the caller if that is an argument.
@@ -231,13 +252,166 @@ function returned_source(call::LLVM.CallInst, fn::LLVM.Function, @nospecialize(v
     return call.arguments[findfirst(==(base), collect(fn.parameters))::Int]
 end
 
-# The type of the `RuleCall` for `call`, or `nothing` if the method that it reaches is not known.
-function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{Nothing, Type}
+# The types that operand `i` of `call`, whose type the code does not know, may have because it comes from a caught error: of
+# what it is known to be in some cases, and of the errors that the program throws (`add_thrown_types!`). If it may be
+# something else, such as a part of an error, they are also those of what the walk found in the error.
+function types_from_error(found::RuleDispatches, call::LLVM.CallInst, i::Int, enzyme_ctx::EnzymeContext)::Vector{Type}
+    types = Type[]
+    add_possible_types!(types, call.arguments[i], enzyme_ctx, Set{LLVM.Value}()) && return types
+    held = get(found.operands, (call, i), Type[])
+    # An array and the memory that it has come together.
+    return union!(types, length(held) > 1 ? filter(!has_elements_only, held) : held)
+end
+
+# Add the types that `val` may have. Returns whether it is nothing but what is known, or a caught error.
+function add_possible_types!(
+        types::Vector{Type}, @nospecialize(val::LLVM.Value), enzyme_ctx::EnzymeContext, seen::Set{LLVM.Value},
+    )::Bool
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+        val = val.operands[1]
+    end
+    val in seen && return true
+    push!(seen, val)
+    T = rule_operand_type(val, enzyme_ctx)
+    if isconcretetype(T)
+        T in types || push!(types, T)
+        return true
+    end
+    reads = LLVM.CallInst[]
+    # What a helper returns may be an error, or a part of one.
+    returned = isa(val, LLVM.CallInst) && isa(val.called_operand, LLVM.Function) && !isempty(val.called_operand.blocks) &&
+        !list_reads!(reads, val)
+    if returned || isa(val, LLVM.Argument) || isa(val, LLVM.PHIInst) || isa(val, LLVM.SelectInst)
+        sources = rule_operand_sources(val)
+        known = !isempty(sources)
+        for source in sources
+            known &= add_possible_types!(types, source, enzyme_ctx, seen)
+        end
+        return known
+    end
+    # Nothing is known of the types of the list of errors and its entries.
+    list_reads!(reads, val) && return true
+    caught_reads!(reads, val) || return false
+    add_thrown_types!(types, reads, enzyme_ctx)
+    return true
+end
+
+# Add the types of the errors that the program throws and that the calls in `reads` may read, and `BoundsError` if Julia itself may
+# throw one of these.
+function add_thrown_types!(types::Vector{Type}, reads::Vector{LLVM.CallInst}, enzyme_ctx::EnzymeContext)::Nothing
+    objects = LLVM.Value[]
+    all = true
+    for read in reads
+        all &= add_caught_objects!(objects, read, Set{LLVM.Function}())
+    end
+    for object in objects
+        T = abs_typeof(object, enzyme_ctx)[2]
+        T !== nothing && isconcretetype(T) && !(T in types) && push!(types, T)
+    end
+    all || BoundsError in types || push!(types, BoundsError)
+    return nothing
+end
+
+has_elements_only(@nospecialize(T::Type))::Bool = T <: Ptr || VERSION >= v"1.11-" && T <: Union{GenericMemory, GenericMemoryRef}
+
+# The runtime functions that read a field by its number from an object whose type the code does not know.
+const NUMBERED_FIELD_READS = ("jl_get_nth_field", "jl_get_nth_field_checked")
+
+# Whether `val` is an error that the program caught, and not the list of these (`list_reads!`) or what an error holds. Adds the
+# calls that read it.
+function caught_reads!(
+        reads::Vector{LLVM.CallInst}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    while isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst)
+        val = val.operands[1]
+    end
+    val in seen && return false
+    push!(seen, val)
+    if isa(val, LLVM.CallInst) && called_function_name(val) in CAUGHT_EXCEPTION_READS
+        push!(reads, val)
+        return true
+    end
+    isa(val, LLVM.LoadInst) && list_reads!(reads, val.operands[1]) && return true
+    operands = rule_dispatch_operands(val)
+    if operands !== nothing
+        # What a call that Julia resolves at run time takes out of the list, as in `first(current_exceptions()).exception`.
+        for i in first(operands):length(val.arguments)
+            list_reads!(reads, val.arguments[i]) && return true
+        end
+    end
+    # The same in two steps, as in `err, trace = first(current_exceptions())`. A field of an error is no error.
+    if isa(val, LLVM.CallInst) && public_runtime_name(called_function_name(val)) in NUMBERED_FIELD_READS
+        entry = val.arguments[1]
+        list_reads!(reads, entry) && return true
+        return rule_dispatch_operands(entry) !== nothing && caught_reads!(reads, entry, seen)
+    end
+    found = false
+    for source in rule_operand_sources(val)
+        found |= caught_reads!(reads, source, seen)
+    end
+    return found
+end
+
+# The literal that operand `i` of `call` is, or `nothing`.
+function known_operand(call::LLVM.CallInst, i::Int)
+    i <= length(call.arguments) || return nothing
+    known, object = absint(call.arguments[i], enzyme_context())
+    return known ? unbind(object) : nothing
+end
+
+# Whether `val` is the list of all errors that are being handled, as `current_exceptions()` gives it, or an entry of it. An
+# entry is a named tuple of an error and where it was thrown. Often, Julia does not know that type. Adds the calls that read
+# the list.
+function list_reads!(
+        reads::Vector{LLVM.CallInst}, @nospecialize(val::LLVM.Value), seen::Set{LLVM.Value} = Set{LLVM.Value}(),
+    )::Bool
+    while true
+        if isa(val, LLVM.BitCastInst) || isa(val, LLVM.AddrSpaceCastInst) || isa(val, LLVM.GetElementPtrInst) ||
+                isa(val, LLVM.ExtractValueInst)
+            val = val.operands[1]
+        elseif isa(val, LLVM.LoadInst)
+            holder, _ = constant_field_pointer(val.operands[1])
+            T = abs_typeof(holder, enzyme_context())[2]
+            # That is the error.
+            T !== nothing && T <: NamedTuple && return false
+            is_stack_slot(holder) && break
+            val = val.operands[1]
+        elseif isa(val, LLVM.CallInst) && public_runtime_name(called_function_name(val)) in ELEMENT_CALLS
+            val = val.arguments[1]
+        elseif isa(val, LLVM.CallInst) && called_function_name(val) == "julia.gc_loaded"
+            val = val.arguments[2]
+        else
+            break
+        end
+    end
+    val in seen && return false
+    push!(seen, val)
+    if isa(val, LLVM.CallInst) && isa(val.called_operand, LLVM.Function)
+        callee = val.called_operand
+        if callee.name in CAUGHT_STACK_READS || returns_exceptions(callee)
+            push!(reads, val)
+            return true
+        end
+    end
+    found = false
+    for source in rule_operand_sources(val)
+        found |= list_reads!(reads, source, seen)
+    end
+    return found
+end
+
+# The most combinations of types that are tried for a call (`possible_calls`).
+const MAX_POSSIBLE_CALLS = 32
+
+# The type of the `RuleCall` for `call`, or `nothing` if the method that it reaches is not known. Adds the operands to `open`
+# whose type the code does not know, each with its place in the signature, and to `signature` and `types` all of them.
+function rule_call_type(
+        call::LLVM.CallInst, enzyme_ctx::EnzymeContext, open::Vector{Tuple{Int, Int}} = Tuple{Int, Int}[],
+        signature::Vector{Any} = Any[], types::Vector{Any} = Any[],
+    )::Union{Nothing, Type}
     first, builtin = rule_dispatch_operands(call)::Tuple{Int, Union{Nothing, Core.Builtin}}
     args = call.arguments
     length(args) - first + 2 > MAX_RULE_CALL_OPERANDS && return nothing
-    signature = Any[]
-    types = Any[]
     if builtin !== nothing
         push!(signature, KnownArgument{builtin})
         push!(types, typeof(builtin))
@@ -253,8 +427,50 @@ function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{N
             T === Union{} && return nothing
             push!(signature, T)
             push!(types, T)
+            # A builtin takes a part of any object by its number, but by name only of the right one.
+            !isconcretetype(T) && (builtin === nothing || isa(known_operand(call, i + 1), Symbol)) && push!(open, (i, length(types)))
         end
     end
+    return known_call_type(call, enzyme_ctx, signature, types)
+end
+
+# The types of the `RuleCall`s that `call`, one of `found`, may stand for with the `types_from_error` of its operands, if the
+# method is not known without them. One with which the method always throws is none of them: `getproperty(err, :a)` only
+# returns for an error with such a field. This is a guess, as an error may also be one that the program does not throw itself.
+function possible_calls(
+        call::LLVM.CallInst, enzyme_ctx::EnzymeContext, found::RuleDispatches,
+    )::Vector{Type}
+    calls = Type[]
+    open = Tuple{Int, Int}[]
+    signature = Any[]
+    types = Any[]
+    rule_call_type(call, enzyme_ctx, open, signature, types) === nothing || return calls
+    places = Int[]
+    choices = Vector{Type}[]
+    for (i, place) in open
+        from_error = Type[]
+        for T in types_from_error(found, call, i, enzyme_ctx)
+            T <: types[place] && push!(from_error, T)
+        end
+        isempty(from_error) && continue
+        push!(places, place)
+        push!(choices, from_error)
+    end
+    (isempty(places) || prod(length, choices) > MAX_POSSIBLE_CALLS) && return calls
+    for chosen in Iterators.product(choices...)
+        for (place, T) in zip(places, chosen)
+            signature[place] = types[place] = T
+        end
+        C = known_call_type(call, enzyme_ctx, signature, types)
+        C === nothing || C in calls || rule_call_result(C, enzyme_ctx) === Union{} || push!(calls, C)
+    end
+    return calls
+end
+
+# The same as `rule_call_type` with the `signature` and the `types` of all that `call` gets.
+function known_call_type(
+        call::LLVM.CallInst, enzyme_ctx::EnzymeContext, signature::Vector{Any}, types::Vector{Any},
+    )::Union{Nothing, Type}
     F = types[1]
     F === Any && return nothing
     # Without all types, a call of a builtin stays what it is.
@@ -274,6 +490,11 @@ function rule_call_type(call::LLVM.CallInst, enzyme_ctx::EnzymeContext)::Union{N
     end
     return method === nothing ? nothing : RuleCall{Tuple{signature...}, Nothing}
 end
+
+# The type of what the `RuleCall` of type `C` returns, `Union{}` if it always throws.
+rule_call_result(@nospecialize(C::Type), enzyme_ctx::EnzymeContext)::Type = Core.Compiler.return_type(
+    Tuple{typeof(rule_result), C, ntuple(Returns(Any), length(C.parameters[1].parameters))...}, enzyme_ctx.world,
+)
 
 # The only method that a call with the signature `types` can reach. The derivative is compiled again once there may be another.
 function rule_method(@nospecialize(types::Type), enzyme_ctx::EnzymeContext)::Union{Nothing, Method}
@@ -325,7 +546,7 @@ function resolve_rule_dispatches!(
         (act == API.DFT_CONSTANT && holds_pointer(p.value_type)) || continue
         only_read_later && isempty(read_places(read_later, n)) || push!(constants, n)
     end
-    isempty(rule_dispatches(primalf, constants)) && return nothing
+    isempty(rule_dispatches(primalf, constants).calls) && return nothing
     enzyme_ctx = enzyme_context()
     # The copy is no part of what this compilation links.
     nested_cache = copy(enzyme_ctx.nested_cache)
@@ -333,18 +554,30 @@ function resolve_rule_dispatches!(
     bodies = copy(mod)
     primal = bodies.functions[primalf.name]
     functions = Dict{Type, Union{Nothing, String}}()
+    guessed = Dict{LLVM.CallInst, Vector{Type}}()
     for _ in 1:MAX_RULE_DISPATCH_ROUNDS
-        replaced = false
-        for call in rule_dispatches(primal, constants)
+        changed = false
+        found = rule_dispatches(primal, constants)
+        for call in found.calls
             T = rule_call_type(call, enzyme_ctx)
-            T === nothing && continue
-            haskey(functions, T) || (functions[T] = rule_call_function!(mode, bodies, T, length(T.parameters[1].parameters)))
-            name = functions[T]
-            # The code of the method can itself have the same call, if Julia does not know the method there either.
-            (name === nothing || call.parent.parent.name == name) && continue
-            replaced |= call_directly!(call, bodies.functions[name])
+            if T !== nothing
+                fn = rule_call_function!(functions, mode, bodies, T)
+                # The code of the method can itself have the same call, if Julia does not know the method there either.
+                if fn !== nothing && call.parent.parent != fn && call_directly!(call, fn)
+                    delete!(guessed, call)
+                    changed = true
+                end
+                continue
+            end
+            for C in possible_calls(call, enzyme_ctx, found)
+                known = get!(Vector{Type}, guessed, call)
+                C in known && continue
+                push!(known, C)
+                fn = rule_call_function!(functions, mode, bodies, C)
+                changed |= fn !== nothing && call.parent.parent != fn && call_directly!(call, fn; beside = true)
+            end
         end
-        replaced || break
+        changed || break
     end
     enzyme_ctx.nested_cache = nested_cache
     enzyme_ctx.imported_thunks = imported_thunks
@@ -374,13 +607,24 @@ function forget_rule_bodies!(enzyme_ctx::EnzymeContext)::Nothing
 end
 
 # The calls in question, in the order in which the walk meets them.
-function rule_dispatches(primalf::LLVM.Function, constants::Vector{Int})::Vector{LLVM.CallInst}
-    found = LLVM.CallInst[]
+function rule_dispatches(primalf::LLVM.Function, constants::Vector{Int})::RuleDispatches
+    found = RuleDispatches()
     summaries = StorageSummaries(true; rule_dispatches = found)
     for n in constants
+        empty!(found.held)
         storage_use(LLVM.Value[primalf.parameters[n]], primalf, nothing, summaries)
     end
-    return unique!(found)
+    unique!(found.calls)
+    return found
+end
+
+# The function in `mod` that has the code of the `RuleCall` of type `T`, or `nothing`. `functions` keeps the names.
+function rule_call_function!(
+        functions::Dict{Type, Union{Nothing, String}}, mode::API.CDerivativeMode, mod::LLVM.Module, @nospecialize(T::Type),
+    )::Union{Nothing, LLVM.Function}
+    haskey(functions, T) || (functions[T] = rule_call_function!(mode, mod, T, length(T.parameters[1].parameters)))
+    name = functions[T]
+    return name === nothing ? nothing : mod.functions[name]
 end
 
 # The name of the function in `mod` that has the code of `T`, a `RuleCall` for `n` operands, or `nothing` if Enzyme cannot
@@ -449,7 +693,9 @@ function type_rule_memory!(mod::LLVM.Module, enzyme_ctx::EnzymeContext)::Nothing
 end
 
 # Call `fn`, the code of a `RuleCall`, in the place of `call`. Returns whether it takes and returns the same, or never returns.
-function call_directly!(call::LLVM.CallInst, fn::LLVM.Function)::Bool
+# With `beside`, `call` stays: `fn` is only what it may call, so what both return goes on. What `call` reads, as it is not known,
+# is then from before `fn` writes.
+function call_directly!(call::LLVM.CallInst, fn::LLVM.Function; beside::Bool = false)::Bool
     first, builtin = rule_dispatch_operands(call)::Tuple{Int, Union{Nothing, Core.Builtin}}
     args = LLVM.Value[]
     # `RuleCall` ignores an operand that it knows.
@@ -460,11 +706,17 @@ function call_directly!(call::LLVM.CallInst, fn::LLVM.Function)::Bool
     never_returns = isa(fn.function_type.return_type, LLVM.VoidType)
     (never_returns ? matches_parameters(args, fn.function_type) : matches_call_signature(args, fn.function_type, call)) || return false
     B = IRBuilder()
-    position!(B, LLVM.before(call))
+    position!(B, LLVM.before(beside ? LLVM.next(call) : call))
     B.debug_location = call.debug_location
     direct = call!(B, fn.function_type, fn, args)
     direct.callconv = fn.callconv
+    if beside && !never_returns
+        either = select!(B, LLVM.UndefValue(LLVM.Int1Type()), direct, call)
+        replace_uses!(call, either)
+        either.operands[3] = call
+    end
     dispose(B)
+    beside && return true
     replace_uses!(call, never_returns ? LLVM.null(call.value_type) : direct)
     erase!(call)
     return true

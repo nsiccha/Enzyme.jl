@@ -1062,7 +1062,7 @@ end
 function caught_errors_only_read(cf::ConstantFields, f::LLVM.Function, @nospecialize(val::LLVM.Value), visited::Set{LLVM.Value})::Bool
     errors = get(cf.rule_errors, f, nothing)
     if errors === nothing
-        errors = cf.rule_errors[f] = rule_errors(f)
+        errors = cf.rule_errors[f] = rule_errors(f, true)
     end
     for error in errors
         may_lead_to(error, val) || continue
@@ -1077,6 +1077,11 @@ function only_reads_error(
     )::Bool
     for read in reads
         gives_number(read) && return false
+        # No body says what it does.
+        if may_read_error(read)
+            may_change_in_rule(read, Int[], true) && return false
+            continue
+        end
         dead = unreachable_blocks(cf, read.parent.parent)
         for holder in error_holders(read)
             only_reported(holder, false, dead, Set{LLVM.Value}()) || constant_field_uses_safe(cf, holder, visited, true) || return false
@@ -1084,7 +1089,7 @@ function only_reads_error(
         callee = read.called_operand
         (isa(callee, LLVM.Function) && !isempty(callee.blocks) && !(callee in seen) && !returns_exceptions(callee)) || continue
         push!(seen, callee)
-        inner = error_reads(callee, error_readers(callee.parent))
+        inner = error_reads(callee, error_readers(callee.parent, true), true)
         only_reads_error(cf, inner, visited, seen) || return false
     end
     return true

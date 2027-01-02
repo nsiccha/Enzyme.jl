@@ -1,0 +1,2 @@
+summary = "Reverse no longer loses the derivative of a number that is written into Const data as part of a larger value, such as the imaginary part of a ComplexF32, if only that part is read: Enzyme raises EnzymeRuntimeActivityError"
+tests = ["test/const_number_parts.jl"]
