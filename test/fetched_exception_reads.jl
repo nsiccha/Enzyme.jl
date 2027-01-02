@@ -287,9 +287,21 @@ struct FERStateError <: Exception
     state::FERState
 end
 @noinline fer_state(x, failed) = failed ? (fer_fetched()::FERStateError).state : FERState(x .* x, x)
+@noinline fer_error_state() = (fer_fetched()::FERStateError).state
+@noinline fer_returned_state(x, failed) = failed ? fer_error_state() : FERState(x .* x, x)
+mutable struct FERHolder
+    v::Any
+    w::Any
+end
+const FER_FIELD = Ref(:v)
+@noinline function fer_named_field(x, failed)
+    r = FERHolder(nothing, nothing)
+    failed ? (r.v = fer_fetched()) : setfield!(r, FER_FIELD[], x .* x)
+    return r.v
+end
 function fer_shared_memory(x, get)
     v = try
-        x[1] > 100 && throw(get === fer_state ? FERStateError(FERState(x, x)) : FERBoth(x, x, x[1], 2))
+        x[1] > 100 && throw(get in (fer_state, fer_returned_state) ? FERStateError(FERState(x, x)) : FERBoth(x, x, x[1], 2))
         get(x, false)
     catch
         get(x, true)
@@ -298,11 +310,31 @@ function fer_shared_memory(x, get)
 end
 
 @testset "memory for a part of an error or for something else: $get" for get in (
-        fer_ref_value, fer_called_array, fer_filled_array, fer_state,
+        fer_ref_value, fer_called_array, fer_filled_array, fer_state, fer_returned_state, fer_named_field,
     )
     dx = [0.0, 0.0]
     autodiff(Reverse, fer_shared_memory, Active, Duplicated([2.0, 3.0], dx), Const(get))
     @test dx == [12.0, 0.0]
+    @test_throws FERNoDerivative autodiff(Reverse, fer_shared_memory, Active, Duplicated([101.0, 3.0], dx), Const(get))
+end
+
+# The same if the other function is declared inactive: the array has no derivative then, but it is not of the error either.
+fer_ones!(y) = (fill!(y, 1.0); nothing)
+Enzyme.EnzymeRules.inactive(::typeof(fer_ones!), args...) = nothing
+@noinline function fer_inactive_array(x, failed)
+    y = similar(x)
+    failed ? copyto!(y, (fer_fetched()::FERBoth).a) : fer_ones!(y)
+    return y
+end
+@noinline function fer_inactive_looked_up(x, failed)
+    y = similar(x)
+    failed ? copyto!(y, (fer_fetched()::FERBoth).a) : Base.invokelatest(fer_ones!, y)
+    return y
+end
+@testset "an array that an inactive function fills: $get" for get in (fer_inactive_array, fer_inactive_looked_up)
+    dx = [0.0, 0.0]
+    autodiff(Reverse, fer_shared_memory, Active, Duplicated([2.0, 3.0], dx), Const(get))
+    @test dx == [0.0, 0.0]
     @test_throws FERNoDerivative autodiff(Reverse, fer_shared_memory, Active, Duplicated([101.0, 3.0], dx), Const(get))
 end
 
